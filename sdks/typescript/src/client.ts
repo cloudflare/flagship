@@ -1,16 +1,14 @@
 import type { EvaluationContext } from '@openfeature/core';
 import { buildEvaluationUrl, normalizeEvaluationContext } from './context.js';
-import {
-	FlagshipError,
-	FlagshipErrorCode,
-	FLAGSHIP_DEFAULT_BASE_URL,
-	type FlagshipBulkEvaluationResponse,
-	type FlagshipBulkEvaluationResult,
-	type FlagshipDefinitionsResponse,
-	type FlagshipEvaluationResponse,
-	type FlagshipEventStreamRequestOptions,
-	type FlagshipProviderOptions,
-	type FlagshipRequestOptions,
+import { FlagshipError, FlagshipErrorCode, FLAGSHIP_DEFAULT_BASE_URL } from './types.js';
+import type {
+	FlagshipBulkEvaluationResponse,
+	FlagshipBulkEvaluationResult,
+	FlagshipDefinitionsResponse,
+	FlagshipEvaluationResponse,
+	FlagshipEventStreamRequestOptions,
+	FlagshipProviderOptions,
+	FlagshipRequestOptions,
 } from './types.js';
 
 interface ResolvedOptions {
@@ -80,7 +78,7 @@ export class FlagshipClient {
 		const request = normalized.requiresPost
 			? buildPostRequest(this.options.endpoint, { flagKey, context: normalized.context }, this.options.fetchOptions)
 			: {
-					url: buildEvaluationUrl(this.options.endpoint, flagKey, normalized.context as EvaluationContext),
+					url: buildEvaluationUrl(this.options.endpoint, flagKey, normalized.context),
 					init: this.options.fetchOptions,
 				};
 		const signals = [options?.signal, this.options.signal].filter((signal): signal is AbortSignal => Boolean(signal));
@@ -97,7 +95,7 @@ export class FlagshipClient {
 	 *
 	 * @internal
 	 */
-	async evaluateAll(context: EvaluationContext, options?: FlagshipRequestOptions): Promise<FlagshipBulkEvaluationResult[]> {
+	async evaluateAll(context: EvaluationContext, options?: FlagshipRequestOptions): Promise<Array<FlagshipBulkEvaluationResult>> {
 		return (await this.evaluateAllResponse(context, undefined, options)).flags;
 	}
 
@@ -112,7 +110,9 @@ export class FlagshipClient {
 			throw new Error('Flagship: bulk evaluation requires an endpoint ending in /evaluate, or appId and accountId.');
 		}
 		const url = new URL(endpoint);
-		if (flagConfigEtag) url.searchParams.set('flagConfigEtag', flagConfigEtag);
+		if (flagConfigEtag) {
+			url.searchParams.set('flagConfigEtag', flagConfigEtag);
+		}
 		const request = buildPostRequest(
 			url.toString(),
 			{ context: normalizeEvaluationContext(context).context },
@@ -140,12 +140,17 @@ export class FlagshipClient {
 			throw new Error('Flagship: bulk evaluation requires an endpoint ending in /evaluate, or appId and accountId.');
 		}
 		const url = new URL(endpoint);
-		if (request.flagConfigEtag) url.searchParams.set('flagConfigEtag', request.flagConfigEtag);
-		if (request.flagConfigLastModified !== undefined)
+		if (request.flagConfigEtag) {
+			url.searchParams.set('flagConfigEtag', request.flagConfigEtag);
+		}
+		if (request.flagConfigLastModified !== undefined) {
 			url.searchParams.set('flagConfigLastModified', String(request.flagConfigLastModified));
+		}
 		const init = withEventStreamCapability(this.options.fetchOptions, request.requestEventStream ?? false, request.browserOrigin);
 		const headers = new Headers(init.headers);
-		if (request.ifNoneMatch && request.browserOrigin === undefined) headers.set('If-None-Match', request.ifNoneMatch);
+		if (request.ifNoneMatch && request.browserOrigin === undefined) {
+			headers.set('If-None-Match', request.ifNoneMatch);
+		}
 		const built = buildPostRequest(url.toString(), { context: normalizeEvaluationContext(context).context }, { ...init, headers });
 		const signals = [request.signal, this.options.signal].filter((signal): signal is AbortSignal => Boolean(signal));
 		const transport = request.fetch ?? this.options.fetch ?? globalThis.fetch.bind(globalThis);
@@ -180,10 +185,14 @@ export class FlagshipClient {
 			throw new Error('Flagship: definitions endpoint is not configured. Provide appId+accountId, or an endpoint ending in /evaluate.');
 		}
 		const url = new URL(endpoint);
-		if (flagConfigEtag) url.searchParams.set('flagConfigEtag', flagConfigEtag);
+		if (flagConfigEtag) {
+			url.searchParams.set('flagConfigEtag', flagConfigEtag);
+		}
 		const requestOptions = withEventStreamCapability(this.options.fetchOptions, requestEventStream, options?.browserOrigin);
 		const headers = new Headers(requestOptions.headers);
-		if (etag && options?.browserOrigin === undefined) headers.set('If-None-Match', etag);
+		if (etag && options?.browserOrigin === undefined) {
+			headers.set('If-None-Match', etag);
+		}
 		const request: EvaluationRequest = {
 			url: url.toString(),
 			init: { ...requestOptions, method: 'GET', headers },
@@ -202,7 +211,7 @@ export class FlagshipClient {
 		request: EvaluationRequest,
 		retriesLeft: number,
 		transport: typeof globalThis.fetch,
-		signals: AbortSignal[],
+		signals: Array<AbortSignal>,
 		parse: (response: Response) => Promise<T>,
 	): Promise<T> {
 		try {
@@ -230,7 +239,7 @@ export class FlagshipClient {
 		request: EvaluationRequest,
 		timeout: number,
 		transport: typeof globalThis.fetch,
-		signals: AbortSignal[],
+		signals: Array<AbortSignal>,
 		parse: (response: Response) => Promise<T>,
 	): Promise<T> {
 		const alreadyAborted = signals.find((signal) => signal.aborted);
@@ -267,7 +276,7 @@ export class FlagshipClient {
 				throw new FlagshipError(`Request timeout after ${timeout}ms`, FlagshipErrorCode.TIMEOUT_ERROR, error, true);
 			}
 
-			throw new FlagshipError(`Network error: ${error}`, FlagshipErrorCode.NETWORK_ERROR, error, true);
+			throw new FlagshipError(`Network error: ${String(error)}`, FlagshipErrorCode.NETWORK_ERROR, error, true);
 		} finally {
 			clearTimeout(timeoutId);
 			merged.dispose();
@@ -286,9 +295,13 @@ function withEventStreamCapability(options: RequestInit, enabled: boolean, brows
 		} catch {
 			// Invalid configuration must fail before sending an authenticated request.
 		}
-		if (!valid) throw new Error('Flagship: browserOrigin must be a canonical HTTPS origin or a loopback HTTP origin.');
+		if (!valid) {
+			throw new Error('Flagship: browserOrigin must be a canonical HTTPS origin or a loopback HTTP origin.');
+		}
 	}
-	if (!enabled && browserOrigin === undefined) return options;
+	if (!enabled && browserOrigin === undefined) {
+		return options;
+	}
 	const headers = new Headers(options.headers);
 	headers.set('Flagship-Event-Stream', 'sse');
 	if (browserOrigin !== undefined) {
@@ -299,7 +312,9 @@ function withEventStreamCapability(options: RequestInit, enabled: boolean, brows
 }
 
 async function parseEvaluationResponse(response: Response): Promise<FlagshipEvaluationResponse> {
-	if (!response.ok) throw await httpError(response);
+	if (!response.ok) {
+		throw await httpError(response);
+	}
 
 	const data = await response.json();
 
@@ -311,16 +326,22 @@ async function parseEvaluationResponse(response: Response): Promise<FlagshipEval
 }
 
 async function parseBulkResponse(response: Response): Promise<FlagshipBulkEvaluationResponse> {
-	if (!response.ok) throw await httpError(response);
-	const data = (await response.json()) as Omit<FlagshipBulkEvaluationResponse, 'etag'> | null;
-	if (!data || !Array.isArray(data.flags)) {
+	if (!response.ok) {
+		throw await httpError(response);
+	}
+
+	const data: unknown = await response.json();
+	if (!data || typeof data !== 'object' || !('flags' in data) || !Array.isArray(data.flags)) {
 		throw new FlagshipError('Invalid bulk evaluation response from Flagship API', FlagshipErrorCode.PARSE_ERROR, undefined, true);
 	}
-	return { ...data, etag: response.headers.get('etag') ?? undefined };
+
+	return { ...(data as Omit<FlagshipBulkEvaluationResponse, 'etag'>), etag: response.headers.get('etag') ?? undefined };
 }
 
 async function parseConditionalBulkResponse(response: Response): Promise<FlagshipBulkEvaluationResponse | 'not-modified'> {
-	if (response.status === 304) return 'not-modified';
+	if (response.status === 304) {
+		return 'not-modified';
+	}
 	if (response.status === 429) {
 		const error = await httpError(response);
 		throw new FlagshipError(error.message, error.code, response, false, error.errorCode);
@@ -337,10 +358,23 @@ async function parseConditionalBulkResponse(response: Response): Promise<Flagshi
  */
 export function retryAfterMs(error: unknown, now = Date.now()): number | undefined {
 	const response = error instanceof FlagshipError ? (error.cause as { status?: unknown; headers?: unknown } | undefined) : undefined;
-	if (response?.status !== 429 || !(response.headers instanceof Headers)) return undefined;
-	const value = response.headers.get('retry-after')?.trim();
-	if (!value) return undefined;
-	if (/^\d+$/.test(value)) return Number(value) * 1000;
+	if (
+		response?.status !== 429 ||
+		typeof response.headers !== 'object' ||
+		response.headers === null ||
+		!('get' in response.headers) ||
+		typeof response.headers.get !== 'function'
+	) {
+		return undefined;
+	}
+	const header: unknown = response.headers.get('retry-after');
+	const value = typeof header === 'string' ? header.trim() : undefined;
+	if (!value) {
+		return undefined;
+	}
+	if (/^\d+$/.test(value)) {
+		return Number(value) * 1000;
+	}
 	const date = Date.parse(value);
 	return Number.isNaN(date) ? undefined : Math.max(0, date - now);
 }
@@ -350,16 +384,18 @@ async function parseDefinitionsResponse(response: Response): Promise<FlagshipDef
 		return 'not-modified';
 	}
 
-	if (!response.ok) throw await httpError(response);
+	if (!response.ok) {
+		throw await httpError(response);
+	}
 
 	const data: unknown = await response.json();
 	if (
 		!data ||
 		typeof data !== 'object' ||
 		!('flags' in data) ||
-		typeof (data as { flags: unknown }).flags !== 'object' ||
-		(data as { flags: unknown }).flags === null ||
-		Array.isArray((data as { flags: unknown }).flags)
+		typeof data.flags !== 'object' ||
+		data.flags === null ||
+		Array.isArray(data.flags)
 	) {
 		throw new FlagshipError('Invalid definitions response from Flagship API', FlagshipErrorCode.PARSE_ERROR, undefined, true);
 	}
@@ -384,14 +420,20 @@ async function httpError(response: Response): Promise<FlagshipError> {
 	);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 async function readErrorBody(response: Response): Promise<{ message?: string; errorCode?: string }> {
 	try {
-		const body = (await response.json()) as Record<string, unknown> | null;
-		if (!body || typeof body !== 'object') return {};
+		const body: unknown = await response.json();
+		if (!isRecord(body)) {
+			return {};
+		}
 		const errors = Array.isArray(body.errors) ? (body.errors[0] as { message?: unknown } | undefined) : undefined;
 		const message = [body.errorMessage, body.errorDetails, body.error, errors?.message].find((value) => typeof value === 'string');
 		return {
-			message: message as string | undefined,
+			message,
 			errorCode: typeof body.errorCode === 'string' ? body.errorCode : undefined,
 		};
 	} catch {
@@ -401,7 +443,9 @@ async function readErrorBody(response: Response): Promise<{ message?: string; er
 
 function buildPostRequest(url: string, body: object, fetchOptions: RequestInit): EvaluationRequest {
 	const headers = new Headers(fetchOptions.headers);
-	if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+	if (!headers.has('Content-Type')) {
+		headers.set('Content-Type', 'application/json');
+	}
 	return {
 		url,
 		init: {
@@ -416,7 +460,9 @@ function buildPostRequest(url: string, body: object, fetchOptions: RequestInit):
 function resolveBulkEndpoint(endpoint: string): string | undefined {
 	const url = new URL(endpoint);
 	const path = url.pathname.replace(/\/+$/, '');
-	if (!path.endsWith('/evaluate')) return undefined;
+	if (!path.endsWith('/evaluate')) {
+		return undefined;
+	}
 	url.pathname = `${path.slice(0, -'/evaluate'.length)}/ofrep/v1/evaluate/flags`;
 	return url.toString();
 }
@@ -426,19 +472,31 @@ function abortedError(cause: unknown): FlagshipError {
 }
 
 function discardResponse(error: unknown): void {
-	if (!(error instanceof FlagshipError) || typeof error.cause !== 'object' || error.cause === null || !('body' in error.cause)) return;
+	if (!(error instanceof FlagshipError) || typeof error.cause !== 'object' || error.cause === null || !('body' in error.cause)) {
+		return;
+	}
 	const body = error.cause.body;
-	if (typeof body !== 'object' || body === null || !('cancel' in body) || typeof body.cancel !== 'function') return;
+	if (typeof body !== 'object' || body === null || !('cancel' in body) || typeof body.cancel !== 'function') {
+		return;
+	}
 
 	try {
 		void Promise.resolve(body.cancel()).catch(noop);
-	} catch {}
+	} catch {
+		// Response body cancellation is best effort.
+	}
 }
 
-function waitForRetry(delay: number, signals: AbortSignal[]): Promise<void> {
+function waitForRetry(delay: number, signals: Array<AbortSignal>): Promise<void> {
 	const alreadyAborted = signals.find((signal) => signal.aborted);
-	if (alreadyAborted) return Promise.reject(abortedError(alreadyAborted.reason));
-	if (signals.length === 0) return new Promise((resolve) => setTimeout(resolve, delay));
+	if (alreadyAborted) {
+		return Promise.reject(abortedError(alreadyAborted.reason));
+	}
+	if (signals.length === 0) {
+		return new Promise((resolve) => {
+			setTimeout(resolve, delay);
+		});
+	}
 
 	const merged = mergeSignals(signals);
 	return new Promise((resolve, reject) => {
@@ -456,7 +514,9 @@ function waitForRetry(delay: number, signals: AbortSignal[]): Promise<void> {
 			resolve();
 		}, delay);
 		merged.signal.addEventListener('abort', onAbort, { once: true });
-		if (merged.signal.aborted) onAbort();
+		if (merged.signal.aborted) {
+			onAbort();
+		}
 	});
 }
 
@@ -472,9 +532,9 @@ function isRetryableStatus(status: number): boolean {
  *
  * @internal Exported for tests; not part of the package's public API.
  */
-export function mergeSignals(signals: AbortSignal[]): { signal: AbortSignal; dispose: () => void } {
+export function mergeSignals(signals: Array<AbortSignal>): { signal: AbortSignal; dispose: () => void } {
 	if (signals.length === 1) {
-		return { signal: signals[0]!, dispose: noop };
+		return { signal: signals[0], dispose: noop };
 	}
 
 	if (typeof AbortSignal.any === 'function') {
@@ -520,7 +580,7 @@ function buildFetchOptions(options: FlagshipProviderOptions): RequestInit {
 		return fetchOptions;
 	}
 
-	const existingHeaders = new Headers(fetchOptions.headers as HeadersInit | undefined);
+	const existingHeaders = new Headers(fetchOptions.headers);
 
 	// Only inject the Authorization header when the caller hasn't already
 	// provided one explicitly — their value takes precedence.

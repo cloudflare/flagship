@@ -3,18 +3,13 @@ import { ErrorCode, OpenFeatureEventEmitter, ProviderEvents, ProviderFatalError 
 import { LRUCache } from 'lru-cache';
 import { FlagshipClient, isAuthFailure, resolveDefinitionsEndpoint } from './client.js';
 import { SseManager } from './sse-manager.js';
-import { normalizeEvaluationContext, type NormalizedContextValue } from './context.js';
-import { evaluateFlag, FlagConfigError, type EvalFlag } from './local/evaluate.js';
+import { normalizeEvaluationContext } from './context.js';
+import type { NormalizedContextValue } from './context.js';
+import { evaluateFlag, FlagConfigError } from './local/evaluate.js';
+import type { EvalFlag } from './local/evaluate.js';
 import { toFlagMetadata } from './metadata.js';
-import {
-	FlagshipError,
-	FlagshipErrorCode,
-	isBindingOptions,
-	type FlagshipBinding,
-	type FlagshipBindingEvaluationDetails,
-	type FlagshipEventStream,
-	type FlagshipServerProviderOptions,
-} from './types.js';
+import { FlagshipError, FlagshipErrorCode, isBindingOptions } from './types.js';
+import type { FlagshipBinding, FlagshipBindingEvaluationDetails, FlagshipEventStream, FlagshipServerProviderOptions } from './types.js';
 
 const DEFAULT_CACHE_MAX_SIZE = 1000;
 const DEFAULT_REFRESH_INTERVAL_MS = 30_000;
@@ -217,7 +212,9 @@ export class FlagshipServerProvider implements Provider {
 	 * the SDK produces no console output unless the caller opts in.
 	 */
 	private logger(logger: Logger): Logger {
-		if (this.logging) return logger;
+		if (this.logging) {
+			return logger;
+		}
 		return { debug: _noop, info: _noop, warn: _noop, error: _noop };
 	}
 
@@ -226,9 +223,13 @@ export class FlagshipServerProvider implements Provider {
 	 * Failure puts the OpenFeature provider in ERROR.
 	 */
 	async initialize(): Promise<void> {
-		if (!this.client) return;
+		if (!this.client) {
+			return;
+		}
 		if (!this.localEvaluation) {
-			if (this.configurationEvents) await this.initializeRemoteEvents();
+			if (this.configurationEvents) {
+				await this.initializeRemoteEvents();
+			}
 			return;
 		}
 		// Bump the epoch so any refresh still in flight from a prior session is
@@ -244,23 +245,31 @@ export class FlagshipServerProvider implements Provider {
 		const epoch = this.epoch;
 		await this.fetchAndApplySnapshot(/* initial */ true, undefined, epoch);
 		// Only mark ready if this initialize was not superseded by onClose/re-init.
-		if (epoch === this.epoch) this.localReady = true;
+		if (epoch === this.epoch) {
+			this.localReady = true;
+		}
 	}
 
 	private async initializeRemoteEvents(): Promise<void> {
 		const epoch = ++this.epoch;
 		const response = await this.client!.evaluateAllResponse({}, undefined, undefined, true);
-		if (epoch !== this.epoch) return;
+		if (epoch !== this.epoch) {
+			return;
+		}
 		this.connectRemoteSse(response.eventStreams, epoch);
 	}
 
-	private connectRemoteSse(streams: FlagshipEventStream[] | undefined, epoch: number): void {
-		if (!this.EventSourceImpl || !streams?.length || this.eventSse?.active) return;
+	private connectRemoteSse(streams: Array<FlagshipEventStream> | undefined, epoch: number): void {
+		if (!this.EventSourceImpl || !streams?.length || this.eventSse?.active) {
+			return;
+		}
 		this.eventSse ??= new SseManager(
 			{
 				onRefetch: (metadata, attempt) => this.refreshRemoteEvents(epoch, metadata?.etag, attempt === 0),
 				onReconnect: (reason, message) => {
-					if (reason === 'error') this.markStale(message);
+					if (reason === 'error') {
+						this.markStale(message);
+					}
 					return this.refreshRemoteEvents(epoch, undefined, false);
 				},
 			},
@@ -273,14 +282,20 @@ export class FlagshipServerProvider implements Provider {
 	private async refreshRemoteEvents(epoch: number, expectedVersion?: string, configurationEvent = true): Promise<string | undefined> {
 		try {
 			const response = await this.client!.evaluateAllResponse({}, expectedVersion, undefined, !this.eventSse?.active);
-			if (epoch !== this.epoch) return undefined;
+			if (epoch !== this.epoch) {
+				return undefined;
+			}
 			this.cache?.clear();
 			this.recover();
 			this.connectRemoteSse(response.eventStreams, epoch);
-			if (configurationEvent) this.events.emit(ProviderEvents.ConfigurationChanged);
+			if (configurationEvent) {
+				this.events.emit(ProviderEvents.ConfigurationChanged);
+			}
 			return response.metadata?.version;
 		} catch (error) {
-			if (epoch !== this.epoch) return undefined;
+			if (epoch !== this.epoch) {
+				return undefined;
+			}
 			this.markStale(error instanceof Error ? error.message : String(error));
 			return undefined;
 		}
@@ -371,19 +386,25 @@ export class FlagshipServerProvider implements Provider {
 
 		const result = await this.resolve(flagKey, defaultValue, context, expectedType, logger);
 		if (isCacheable(result)) {
-			this.cache.set(key, result as ResolutionDetails<unknown>);
+			this.cache.set(key, result);
 		}
 		return result;
 	}
 
 	private async maybeRefreshBindingVersion(): Promise<void> {
-		const getVersion = this.binding?.getConfigurationVersion;
-		if (!getVersion || this.bindingVersionCheckInterval <= 0) return;
-		if (Date.now() - this.bindingVersionCheckedAt < this.bindingVersionCheckInterval) return;
-		if (this.bindingVersionInFlight) return this.bindingVersionInFlight;
+		const binding = this.binding;
+		if (!binding?.getConfigurationVersion || this.bindingVersionCheckInterval <= 0) {
+			return;
+		}
+		if (Date.now() - this.bindingVersionCheckedAt < this.bindingVersionCheckInterval) {
+			return;
+		}
+		if (this.bindingVersionInFlight) {
+			return this.bindingVersionInFlight;
+		}
 		this.bindingVersionCheckedAt = Date.now();
 		const pending = (async () => {
-			const version = await getVersion.call(this.binding);
+			const version = await binding.getConfigurationVersion?.();
 			if (version && this.bindingVersion && version !== this.bindingVersion) {
 				this.cache?.clear();
 				this.events.emit(ProviderEvents.ConfigurationChanged);
@@ -394,7 +415,9 @@ export class FlagshipServerProvider implements Provider {
 		try {
 			await pending;
 		} finally {
-			if (this.bindingVersionInFlight === pending) this.bindingVersionInFlight = undefined;
+			if (this.bindingVersionInFlight === pending) {
+				this.bindingVersionInFlight = undefined;
+			}
 		}
 	}
 
@@ -512,8 +535,12 @@ export class FlagshipServerProvider implements Provider {
 	 * so a down API isn't hammered on every evaluate.
 	 */
 	private maybeRefresh(log: Logger): void {
-		if (!this.localReady || this.refreshInFlight) return;
-		if (Date.now() - this.lastFetch < this.refreshInterval) return;
+		if (!this.localReady || this.refreshInFlight) {
+			return;
+		}
+		if (Date.now() - this.lastFetch < this.refreshInterval) {
+			return;
+		}
 
 		const epoch = this.epoch;
 		const pending = this.fetchAndApplySnapshot(false, log, epoch).then(() => undefined);
@@ -521,7 +548,9 @@ export class FlagshipServerProvider implements Provider {
 		void pending.finally(() => {
 			// Only clear the slot if we still own it — a later initialize/onClose
 			// may have started a different fetch or cleared the pointer.
-			if (this.refreshInFlight === pending) this.refreshInFlight = undefined;
+			if (this.refreshInFlight === pending) {
+				this.refreshInFlight = undefined;
+			}
 		});
 	}
 
@@ -545,7 +574,9 @@ export class FlagshipServerProvider implements Provider {
 				requestStream,
 			);
 			// Stale session (closed or superseded by a newer initialize).
-			if (epoch !== this.epoch) return undefined;
+			if (epoch !== this.epoch) {
+				return undefined;
+			}
 
 			if (result === 'not-modified') {
 				this.lastFetch = Date.now();
@@ -572,23 +603,31 @@ export class FlagshipServerProvider implements Provider {
 			}
 			return this.version;
 		} catch (error) {
-			if (epoch !== this.epoch) return undefined;
+			if (epoch !== this.epoch) {
+				return undefined;
+			}
 			this.lastFetch = Date.now();
 			const message = error instanceof Error ? error.message : String(error);
-			if (initial) throw isAuthFailure(error) ? new ProviderFatalError(message) : error;
+			if (initial) {
+				throw isAuthFailure(error) ? new ProviderFatalError(message) : error;
+			}
 			this.markStale(message);
 			log?.warn(`[Flagship] Definitions refresh failed; keeping last good snapshot: ${message}`);
 			return undefined;
 		}
 	}
 
-	private connectLocalSse(streams: FlagshipEventStream[] | undefined, epoch: number): void {
-		if (!this.configurationEvents || !this.EventSourceImpl || !streams?.length || this.eventSse?.active) return;
+	private connectLocalSse(streams: Array<FlagshipEventStream> | undefined, epoch: number): void {
+		if (!this.configurationEvents || !this.EventSourceImpl || !streams?.length || this.eventSse?.active) {
+			return;
+		}
 		this.eventSse ??= new SseManager(
 			{
 				onRefetch: (metadata, attempt) => this.fetchAndApplySnapshot(false, undefined, epoch, metadata?.etag, attempt === 0),
 				onReconnect: (reason, message) => {
-					if (reason === 'error') this.markStale(message);
+					if (reason === 'error') {
+						this.markStale(message);
+					}
 					return this.fetchAndApplySnapshot(false, undefined, epoch);
 				},
 			},
@@ -599,13 +638,17 @@ export class FlagshipServerProvider implements Provider {
 	}
 
 	private markStale(message: string): void {
-		if (this.stale) return;
+		if (this.stale) {
+			return;
+		}
 		this.stale = true;
 		this.events.emit(ProviderEvents.Stale, { message });
 	}
 
 	private recover(): void {
-		if (!this.stale) return;
+		if (!this.stale) {
+			return;
+		}
 		this.stale = false;
 		this.events.emit(ProviderEvents.Ready);
 	}
@@ -639,7 +682,9 @@ export class FlagshipServerProvider implements Provider {
 			// The binding returns `metadata` at runtime even though the published workers-types omit it.
 			return finalizeEvaluation(flagKey, defaultValue, expectedType, details, log);
 		} catch (error) {
-			if (error instanceof FlagshipError) return this.handleHttpError(flagKey, defaultValue, error, log);
+			if (error instanceof FlagshipError) {
+				return this.handleHttpError(flagKey, defaultValue, error, log);
+			}
 			const errorMessage = error instanceof Error ? error.message : String(error);
 			log.error(`[Flagship] Flag "${flagKey}" binding evaluation failed (GENERAL): ${errorMessage}`);
 			return { value: defaultValue, errorCode: ErrorCode.GENERAL, errorMessage, reason: 'ERROR' };
@@ -722,17 +767,25 @@ function finalizeEvaluation<T>(
  * `null` maps to `'object'` (typeof null === 'object'), treating it as a
  * JSON null which belongs to the object/structure category.
  */
-function changedDefinitionKeys(previous: Record<string, EvalFlag> | undefined, next: Record<string, EvalFlag>): string[] {
-	if (!previous) return [];
+function changedDefinitionKeys(previous: Record<string, EvalFlag> | undefined, next: Record<string, EvalFlag>): Array<string> {
+	if (!previous) {
+		return [];
+	}
 	return [...new Set([...Object.keys(previous), ...Object.keys(next)])].filter(
 		(key) => JSON.stringify(previous[key]) !== JSON.stringify(next[key]),
 	);
 }
 
 function getValueType(value: unknown): ExpectedType {
-	if (typeof value === 'boolean') return 'boolean';
-	if (typeof value === 'string') return 'string';
-	if (typeof value === 'number') return 'number';
+	if (typeof value === 'boolean') {
+		return 'boolean';
+	}
+	if (typeof value === 'string') {
+		return 'string';
+	}
+	if (typeof value === 'number') {
+		return 'number';
+	}
 	return 'object';
 }
 
@@ -751,7 +804,7 @@ function buildCacheKey(flagKey: string, expectedType: ExpectedType, context: Eva
 
 function serializeContextValue(value: NormalizedContextValue): string {
 	// Sort object keys at every depth so semantically equal objects share a cache key.
-	return JSON.stringify(value, (_key, val) =>
+	return JSON.stringify(value, (_key, val: unknown) =>
 		val !== null && typeof val === 'object' && !Array.isArray(val)
 			? Object.fromEntries(Object.entries(val).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
 			: val,

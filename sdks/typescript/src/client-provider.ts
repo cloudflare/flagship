@@ -1,9 +1,11 @@
 import type { Provider, ResolutionDetails, EvaluationContext, JsonValue, ProviderMetadata, Logger } from '@openfeature/web-sdk';
 import { ErrorCode, OpenFeatureEventEmitter, ProviderEvents, ProviderFatalError, ProviderStatus } from '@openfeature/web-sdk';
-import { FlagshipClient, isAuthFailure, retryAfterMs, type BulkFetchOptions } from './client.js';
+import { FlagshipClient, isAuthFailure, retryAfterMs } from './client.js';
+import type { BulkFetchOptions } from './client.js';
 import { toFlagMetadata } from './metadata.js';
-import { SseManager, type RefetchMetadata } from './sse-manager.js';
-import { type FlagshipBulkEvaluationResponse, type FlagshipClientProviderOptions, type CachedFlag } from './types.js';
+import { SseManager } from './sse-manager.js';
+import type { RefetchMetadata } from './sse-manager.js';
+import type { FlagshipBulkEvaluationResponse, FlagshipClientProviderOptions, CachedFlag } from './types.js';
 
 const ERROR_CODES = new Set<string>(Object.values(ErrorCode));
 /** The OFREP static-context provider guideline's default request timeout. */
@@ -83,7 +85,9 @@ export class FlagshipClientProvider implements Provider {
 
 	async initialize(context: EvaluationContext = {}): Promise<void> {
 		this.installVisibility();
-		if (await this.load(context, 'initialization')) this.events.emit(ProviderEvents.Ready);
+		if (await this.load(context, 'initialization')) {
+			this.events.emit(ProviderEvents.Ready);
+		}
 	}
 
 	async onClose(): Promise<void> {
@@ -91,7 +95,9 @@ export class FlagshipClientProvider implements Provider {
 		clearTimeout(this.timer);
 		this.sse?.disconnect();
 		this.sse = undefined;
-		if (this.visibility && typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.visibility);
+		if (this.visibility && typeof document !== 'undefined') {
+			document.removeEventListener('visibilitychange', this.visibility);
+		}
 		this.visibility = undefined;
 		this.cache.clear();
 		this.currentVersion = undefined;
@@ -149,8 +155,12 @@ export class FlagshipClientProvider implements Provider {
 		this.revalidating = undefined;
 		try {
 			const response = await this.fetchAll('discover', phase);
-			if (epoch !== this.epoch) return false;
-			if (response === 'not-modified') throw new Error('Flagship: unexpected 304 for an unconditional bulk evaluation');
+			if (epoch !== this.epoch) {
+				return false;
+			}
+			if (response === 'not-modified') {
+				throw new Error('Flagship: unexpected 304 for an unconditional bulk evaluation');
+			}
 			this.apply(response);
 			this.currentStatus = ProviderStatus.READY;
 			this.reconcileStreams(response, true);
@@ -171,20 +181,28 @@ export class FlagshipClientProvider implements Provider {
 	 * healthy stream and connect only when none is open.
 	 */
 	private reconcileStreams(response: FlagshipBulkEvaluationResponse, contextChanged: boolean): void {
-		if (this.changeDetection !== 'sse' || !this.EventSourceImpl) return;
-		const streams = response.eventStreams ?? [];
-		if (streams.length === 0) {
-			if (contextChanged) this.sse?.disconnect();
+		if (this.changeDetection !== 'sse' || !this.EventSourceImpl) {
 			return;
 		}
-		if (this.sse?.active && (!contextChanged || this.sse.matches(streams))) return;
+		const streams = response.eventStreams ?? [];
+		if (streams.length === 0) {
+			if (contextChanged) {
+				this.sse?.disconnect();
+			}
+			return;
+		}
+		if (this.sse?.active && (!contextChanged || this.sse.matches(streams))) {
+			return;
+		}
 		this.sse ??= new SseManager(
 			{
 				onRefetch: (metadata, attempt) => this.refresh('hint', metadata, attempt === 0),
 				// Both reasons need a fresh single-use ticket, which a 304 cannot carry, and
 				// a resume after inactivity must refetch unconditionally.
 				onReconnect: (reason, message) => {
-					if (reason === 'error') this.markStale(message);
+					if (reason === 'error') {
+						this.markStale(message);
+					}
 					return this.refresh('discover');
 				},
 			},
@@ -195,12 +213,27 @@ export class FlagshipClientProvider implements Provider {
 	}
 
 	private schedulePoll(epoch: number): void {
-		if (this.changeDetection === 'none' || this.pollInterval <= 0) return;
-		this.timer = setTimeout(async () => {
-			if (epoch !== this.epoch) return;
+		if (this.changeDetection === 'none' || this.pollInterval <= 0) {
+			return;
+		}
+		const poll = async () => {
+			if (epoch !== this.epoch) {
+				return;
+			}
 			// In SSE mode, timer polling is a fallback for when no stream is connected.
-			if (!(this.changeDetection === 'sse' && this.sse?.active)) await this.refresh('revalidate');
-			if (epoch === this.epoch && this.currentStatus !== ProviderStatus.FATAL) this.schedulePoll(epoch);
+			if (!(this.changeDetection === 'sse' && this.sse?.active)) {
+				await this.refresh('revalidate');
+			}
+			if (epoch === this.epoch && this.currentStatus !== ProviderStatus.FATAL) {
+				this.schedulePoll(epoch);
+			}
+		};
+		this.timer = setTimeout(() => {
+			poll().catch((error: unknown) => {
+				if (this.logging) {
+					console.warn(`[Flagship] Failed to poll for flag updates: ${String(error)}`);
+				}
+			});
 		}, this.pollInterval);
 	}
 
@@ -209,18 +242,28 @@ export class FlagshipClientProvider implements Provider {
 	 * stream already covers change detection and handles its own resumption.
 	 */
 	private installVisibility(): void {
-		if (this.visibility || this.changeDetection === 'none' || typeof document === 'undefined') return;
+		if (this.visibility || this.changeDetection === 'none' || typeof document === 'undefined') {
+			return;
+		}
 		this.visibility = () => {
-			if (document.visibilityState !== 'visible') return;
-			if (this.currentStatus === ProviderStatus.NOT_READY || this.currentStatus === ProviderStatus.FATAL) return;
-			if (this.changeDetection === 'sse' && this.sse?.managing) return;
+			if (document.visibilityState !== 'visible') {
+				return;
+			}
+			if (this.currentStatus === ProviderStatus.NOT_READY || this.currentStatus === ProviderStatus.FATAL) {
+				return;
+			}
+			if (this.changeDetection === 'sse' && this.sse?.managing) {
+				return;
+			}
 			void this.refresh('revalidate');
 		};
 		document.addEventListener('visibilitychange', this.visibility);
 	}
 
 	private refresh(kind: RefreshKind, metadata?: RefetchMetadata, configurationEvent = false): Promise<string | undefined> {
-		if (kind !== 'revalidate') return this.applyRefresh(kind, metadata, configurationEvent);
+		if (kind !== 'revalidate') {
+			return this.applyRefresh(kind, metadata, configurationEvent);
+		}
 		// Coalesce overlapping poll and foreground refreshes.
 		this.revalidating ??= this.applyRefresh(kind, undefined, false).finally(() => (this.revalidating = undefined));
 		return this.revalidating;
@@ -231,13 +274,19 @@ export class FlagshipClientProvider implements Provider {
 		metadata: RefetchMetadata | undefined,
 		configurationEvent: boolean,
 	): Promise<string | undefined> {
-		if (this.currentStatus === ProviderStatus.FATAL) return undefined;
+		if (this.currentStatus === ProviderStatus.FATAL) {
+			return undefined;
+		}
 		const epoch = this.epoch;
 		try {
 			const response = await this.fetchAll(kind, 'refresh', metadata);
-			if (epoch !== this.epoch) return undefined;
+			if (epoch !== this.epoch) {
+				return undefined;
+			}
 			this.recover();
-			if (response === 'not-modified') return this.currentVersion;
+			if (response === 'not-modified') {
+				return this.currentVersion;
+			}
 			const previous = this.cache;
 			const previousVersion = this.currentVersion;
 			this.apply(response);
@@ -249,10 +298,15 @@ export class FlagshipClientProvider implements Provider {
 			}
 			return this.currentVersion;
 		} catch (error) {
-			if (epoch !== this.epoch) return undefined;
+			if (epoch !== this.epoch) {
+				return undefined;
+			}
 			const message = error instanceof Error ? error.message : String(error);
-			if (error instanceof ProviderFatalError) this.fail(message);
-			else this.markStale(message);
+			if (error instanceof ProviderFatalError) {
+				this.fail(message);
+			} else {
+				this.markStale(message);
+			}
 			return undefined;
 		}
 	}
@@ -264,13 +318,17 @@ export class FlagshipClientProvider implements Provider {
 	}
 
 	private markStale(message: string): void {
-		if (this.currentStatus !== ProviderStatus.READY) return;
+		if (this.currentStatus !== ProviderStatus.READY) {
+			return;
+		}
 		this.currentStatus = ProviderStatus.STALE;
 		this.events.emit(ProviderEvents.Stale, { message });
 	}
 
 	private recover(): void {
-		if (this.currentStatus !== ProviderStatus.STALE) return;
+		if (this.currentStatus !== ProviderStatus.STALE) {
+			return;
+		}
 		this.currentStatus = ProviderStatus.READY;
 		this.events.emit(ProviderEvents.Ready);
 	}
@@ -295,7 +353,9 @@ export class FlagshipClientProvider implements Provider {
 		phase: string,
 		metadata?: RefetchMetadata,
 	): Promise<FlagshipBulkEvaluationResponse | 'not-modified'> {
-		if (Date.now() < this.blockedUntil) throw new Error('Flagship: bulk evaluation is rate limited until the Retry-After time');
+		if (Date.now() < this.blockedUntil) {
+			throw new Error('Flagship: bulk evaluation is rate limited until the Retry-After time');
+		}
 		const wantsStream = this.changeDetection === 'sse' && this.EventSourceImpl !== undefined && !this.sse?.active;
 		const request: BulkFetchOptions =
 			kind === 'discover'
@@ -307,9 +367,13 @@ export class FlagshipClientProvider implements Provider {
 			return await this.client.fetchBulk(this.context, request);
 		} catch (error) {
 			const wait = retryAfterMs(error);
-			if (wait !== undefined) this.blockedUntil = Date.now() + wait;
+			if (wait !== undefined) {
+				this.blockedUntil = Date.now() + wait;
+			}
 			const message = error instanceof Error ? error.message : String(error);
-			if (this.logging) console.warn(`[Flagship] Failed to evaluate flags during ${phase}: ${message}`);
+			if (this.logging) {
+				console.warn(`[Flagship] Failed to evaluate flags during ${phase}: ${message}`);
+			}
 			throw isAuthFailure(error) ? new ProviderFatalError(message) : error;
 		}
 	}
@@ -372,9 +436,15 @@ export class FlagshipClientProvider implements Provider {
 	}
 
 	private getValueType(value: unknown): string {
-		if (typeof value === 'boolean') return 'boolean';
-		if (typeof value === 'string') return 'string';
-		if (typeof value === 'number') return 'number';
+		if (typeof value === 'boolean') {
+			return 'boolean';
+		}
+		if (typeof value === 'string') {
+			return 'string';
+		}
+		if (typeof value === 'number') {
+			return 'number';
+		}
 		return 'object';
 	}
 }
@@ -391,16 +461,21 @@ function resolveOfrepOptions(options: FlagshipClientProviderOptions): FlagshipCl
 		new Headers(rest.fetchOptions?.headers).forEach((value, key) => merged.set(key, value));
 		resolved = { ...rest, fetchOptions: { ...rest.fetchOptions, headers: merged } };
 	}
-	if (ofrepBaseUrl === undefined) return resolved;
-	if (rest.appId || rest.endpoint) throw new Error('Flagship: provide only one of "ofrepBaseUrl", "appId", or "endpoint"');
+	if (ofrepBaseUrl === undefined) {
+		return resolved;
+	}
+	if (rest.appId || rest.endpoint) {
+		throw new Error('Flagship: provide only one of "ofrepBaseUrl", "appId", or "endpoint"');
+	}
 	let url: URL;
 	try {
 		url = new URL(ofrepBaseUrl);
 	} catch {
 		throw new Error(`Flagship: invalid ofrepBaseUrl: ${ofrepBaseUrl}`);
 	}
-	if (url.protocol !== 'https:' && url.protocol !== 'http:')
+	if (url.protocol !== 'https:' && url.protocol !== 'http:') {
 		throw new Error(`Flagship: ofrepBaseUrl must use http or https: ${ofrepBaseUrl}`);
+	}
 	url.search = '';
 	url.hash = '';
 	url.pathname = `${url.pathname.replace(/\/+$/, '')}/evaluate`;
@@ -409,7 +484,9 @@ function resolveOfrepOptions(options: FlagshipClientProviderOptions): FlagshipCl
 
 function resolveRelativeEndpoint(options: FlagshipClientProviderOptions): FlagshipClientProviderOptions {
 	const { endpoint } = options;
-	if (!endpoint || !endpoint.startsWith('/')) return options;
+	if (!endpoint || !endpoint.startsWith('/')) {
+		return options;
+	}
 
 	if (typeof window === 'undefined' || !window.location?.origin) {
 		throw new Error(`Flagship: relative endpoint "${endpoint}" requires a browser context with window.location.origin`);
@@ -422,7 +499,7 @@ function toCache(response: FlagshipBulkEvaluationResponse): Map<string, CachedFl
 	return new Map(response.flags.map(({ key, ...flag }) => [key, flag]));
 }
 
-function changedKeys(previous: Map<string, CachedFlag>, next: Map<string, CachedFlag>): string[] {
+function changedKeys(previous: Map<string, CachedFlag>, next: Map<string, CachedFlag>): Array<string> {
 	return [...new Set([...previous.keys(), ...next.keys()])].filter(
 		(key) => JSON.stringify(previous.get(key)) !== JSON.stringify(next.get(key)),
 	);

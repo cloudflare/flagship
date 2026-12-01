@@ -166,7 +166,7 @@ export interface FlagshipClientProviderOptions extends FlagshipProviderOptions {
 	 * @deprecated Ignored. The provider evaluates every flag in a single request
 	 * during `initialize()` and on every `onContextChange()`.
 	 */
-	prefetchFlags?: string[];
+	prefetchFlags?: Array<string>;
 	/**
 	 * Base URL of any OFREP-compatible flag management system, up to but not
 	 * including the `/ofrep` path segment. Mutually exclusive with `appId` and
@@ -218,16 +218,18 @@ export interface FlagshipEventStream {
 }
 
 export interface FlagshipBulkEvaluationResponse {
-	flags: FlagshipBulkEvaluationResult[];
-	eventStreams?: FlagshipEventStream[];
+	flags: Array<FlagshipBulkEvaluationResult>;
+	eventStreams?: Array<FlagshipEventStream>;
 	metadata?: { version?: string };
 	etag?: string;
 }
 
 export interface FlagshipDefinitionsResponse {
+	// Definitions are validated as EvalFlag objects at the local-evaluation boundary.
+	// oxlint-disable-next-line quality/no-unsafe-dictionary-type
 	flags: Record<string, unknown>;
 	etag: string;
-	eventStreams?: FlagshipEventStream[];
+	eventStreams?: Array<FlagshipEventStream>;
 	metadata?: { version?: string };
 }
 

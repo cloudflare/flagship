@@ -3,14 +3,15 @@ import type { Logger } from '@openfeature/web-sdk';
 import { ErrorCode, ProviderEvents, ProviderStatus } from '@openfeature/web-sdk';
 import { FlagshipClientProvider } from '../src/client-provider.js';
 import { FlagshipClient } from '../src/client.js';
-import { FlagshipError, FlagshipErrorCode, type FlagshipBulkEvaluationResult } from '../src/types.js';
+import { FlagshipError, FlagshipErrorCode } from '../src/types.js';
+import type { FlagshipBulkEvaluationResponse, FlagshipBulkEvaluationResult } from '../src/types.js';
 
 const noopLogger: Logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
 const spyLogger = (): Logger => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() });
 const endpoint = 'https://api.example.com/evaluate';
 
 class FakeEventSource {
-	static instances: FakeEventSource[] = [];
+	static instances: Array<FakeEventSource> = [];
 	closed = false;
 	private readonly listeners = new Map<string, Array<(event: Event | MessageEvent) => void>>();
 	constructor(readonly url: string | URL) {
@@ -27,30 +28,39 @@ class FakeEventSource {
 	}
 	emit(type: string, data?: string): void {
 		const event = type === 'message' ? new MessageEvent(type, { data }) : new Event(type);
-		for (const listener of this.listeners.get(type) ?? []) listener(event);
+		for (const listener of this.listeners.get(type) ?? []) {
+			listener(event);
+		}
 	}
 }
 
-vi.mock('../src/client.js', async (importOriginal) => ({
-	...(await importOriginal<typeof import('../src/client.js')>()),
-	FlagshipClient: vi.fn().mockImplementation(function () {
-		return { fetchBulk: vi.fn().mockResolvedValue({ flags: [] }) };
-	}),
+vi.mock(import('../src/client.js'), async (importOriginal) => ({
+	...(await importOriginal()),
+	FlagshipClient: vi.fn(
+		class {
+			fetchBulk = vi.fn().mockResolvedValue({ flags: [] });
+		},
+	),
 }));
 
-function mockBulk(...responses: Array<FlagshipBulkEvaluationResult[] | Error>) {
+function mockBulk(...responses: Array<Array<FlagshipBulkEvaluationResult> | Error>) {
 	const evaluateAll = vi.fn();
 	for (const response of responses) {
-		if (response instanceof Error) evaluateAll.mockRejectedValueOnce(response);
-		else evaluateAll.mockResolvedValueOnce({ flags: response });
+		if (response instanceof Error) {
+			evaluateAll.mockRejectedValueOnce(response);
+		} else {
+			evaluateAll.mockResolvedValueOnce({ flags: response });
+		}
 	}
-	(FlagshipClient as any).mockImplementation(function () {
-		return { fetchBulk: evaluateAll };
-	});
+	(FlagshipClient as any).mockImplementation(
+		class {
+			fetchBulk = evaluateAll;
+		},
+	);
 	return evaluateAll;
 }
 
-async function initialized(flags: FlagshipBulkEvaluationResult[], options: { logging?: boolean } = {}) {
+async function initialized(flags: Array<FlagshipBulkEvaluationResult>, options: { logging?: boolean } = {}) {
 	mockBulk(flags);
 	const provider = new FlagshipClientProvider({ endpoint, ...options });
 	await provider.initialize({});
@@ -270,7 +280,7 @@ describe('FlagshipClientProvider', () => {
 		});
 
 		it('logs warnings through the injected logger only when logging is enabled', async () => {
-			const entries: FlagshipBulkEvaluationResult[] = [{ key: 'f', value: 'x', reason: 'DEFAULT', variant: 'v' }];
+			const entries: Array<FlagshipBulkEvaluationResult> = [{ key: 'f', value: 'x', reason: 'DEFAULT', variant: 'v' }];
 			const quiet = spyLogger();
 			const loud = spyLogger();
 
@@ -305,9 +315,13 @@ describe('FlagshipClientProvider', () => {
 		});
 
 		it('discards an in-flight initialize on close without emitting READY', async () => {
-			let resolveEvaluate!: (response: { flags: FlagshipBulkEvaluationResult[] }) => void;
+			let resolveEvaluate!: (response: { flags: Array<FlagshipBulkEvaluationResult> }) => void;
 			const evaluateAll = mockBulk();
-			evaluateAll.mockReturnValueOnce(new Promise((resolve) => (resolveEvaluate = resolve)));
+			evaluateAll.mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveEvaluate = resolve;
+				}),
+			);
 			const provider = new FlagshipClientProvider({ endpoint });
 			const onReady = vi.fn();
 			provider.events.addHandler(ProviderEvents.Ready, onReady);
@@ -343,15 +357,17 @@ describe('FlagshipClientProvider', () => {
 					metadata: { version: 'v2' },
 					eventStreams: [{ type: 'sse', url: 'https://events.example.com/ticket-2' }],
 				});
-			(FlagshipClient as any).mockImplementation(function () {
-				return { fetchBulk };
-			});
+			(FlagshipClient as any).mockImplementation(
+				class {
+					fetchBulk = fetchBulk;
+				},
+			);
 			const provider = new FlagshipClientProvider({ endpoint, eventSource: FakeEventSource as unknown as typeof EventSource });
 			const onChanged = vi.fn();
 			provider.events.addHandler(ProviderEvents.ConfigurationChanged, onChanged);
 			await provider.initialize({ targetingKey: 'user' });
 
-			FakeEventSource.instances[0]!.emit('message', JSON.stringify({ type: 'refetchEvaluation', etag: 'v2' }));
+			FakeEventSource.instances[0].emit('message', JSON.stringify({ type: 'refetchEvaluation', etag: 'v2' }));
 			await vi.waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
 
 			// The healthy stream is kept: no new ticket is requested and no reconnect happens.
@@ -369,18 +385,20 @@ describe('FlagshipClientProvider', () => {
 				.fn()
 				.mockResolvedValueOnce({ flags: [], metadata: { version: 'v1' }, eventStreams: stream('ticket-1') })
 				.mockResolvedValueOnce({ flags: [], metadata: { version: 'v1' }, eventStreams: stream('ticket-2') });
-			(FlagshipClient as any).mockImplementation(function () {
-				return { fetchBulk };
-			});
+			(FlagshipClient as any).mockImplementation(
+				class {
+					fetchBulk = fetchBulk;
+				},
+			);
 			const provider = new FlagshipClientProvider({ endpoint, eventSource: FakeEventSource as unknown as typeof EventSource });
 			await provider.initialize({});
 
-			FakeEventSource.instances[0]!.emit('error');
+			FakeEventSource.instances[0].emit('error');
 			await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(2));
 
-			expect(FakeEventSource.instances[0]!.closed).toBe(true);
+			expect(FakeEventSource.instances[0].closed).toBe(true);
 			expect(fetchBulk).toHaveBeenLastCalledWith({}, { requestEventStream: true });
-			expect(String(FakeEventSource.instances[1]!.url)).toBe('https://events.example.com/ticket-2');
+			expect(String(FakeEventSource.instances[1].url)).toBe('https://events.example.com/ticket-2');
 			await provider.onClose();
 		});
 
@@ -398,17 +416,19 @@ describe('FlagshipClientProvider', () => {
 					metadata: { version: 'v2' },
 					eventStreams: [{ type: 'sse', url: 'https://events.example.com/second-ticket' }],
 				});
-			(FlagshipClient as any).mockImplementation(function () {
-				return { fetchBulk };
-			});
+			(FlagshipClient as any).mockImplementation(
+				class {
+					fetchBulk = fetchBulk;
+				},
+			);
 			const provider = new FlagshipClientProvider({ endpoint, eventSource: FakeEventSource as unknown as typeof EventSource });
 			await provider.initialize({});
-			FakeEventSource.instances[0]!.emit('error');
-			expect(FakeEventSource.instances[0]!.closed).toBe(true);
+			FakeEventSource.instances[0].emit('error');
+			expect(FakeEventSource.instances[0].closed).toBe(true);
 			await vi.waitFor(() => expect(provider.status).toBe(ProviderStatus.STALE));
-			FakeEventSource.instances[0]!.emit('open');
+			FakeEventSource.instances[0].emit('open');
 			expect(provider.status).toBe(ProviderStatus.STALE);
-			await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(2), { timeout: 5_000 });
+			await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(2), { timeout: 5000 });
 			expect(fetchBulk).toHaveBeenCalledTimes(3);
 			await provider.onClose();
 		});
@@ -421,16 +441,18 @@ describe('FlagshipClientProvider', () => {
 					.mockResolvedValueOnce({ flags: [], metadata: { version: 'v1' }, eventStreams: [{ type: 'sse', url: 'https://e.example/t' }] })
 					.mockResolvedValueOnce({ flags: [], metadata: { version: 'v1' } })
 					.mockResolvedValueOnce({ flags: [{ key: 'f', value: true, reason: 'DEFAULT', variant: 'on' }], metadata: { version: 'v2' } });
-				(FlagshipClient as any).mockImplementation(function () {
-					return { fetchBulk };
-				});
+				(FlagshipClient as any).mockImplementation(
+					class {
+						fetchBulk = fetchBulk;
+					},
+				);
 				const provider = new FlagshipClientProvider({ endpoint, eventSource: FakeEventSource as unknown as typeof EventSource });
 				await provider.initialize({});
 
-				FakeEventSource.instances[0]!.emit('message', JSON.stringify({ type: 'refetchEvaluation', etag: 'v2' }));
+				FakeEventSource.instances[0].emit('message', JSON.stringify({ type: 'refetchEvaluation', etag: 'v2' }));
 				await vi.advanceTimersByTimeAsync(100);
 				expect(fetchBulk).toHaveBeenCalledTimes(2);
-				await vi.advanceTimersByTimeAsync(1_000);
+				await vi.advanceTimersByTimeAsync(1000);
 				expect(fetchBulk).toHaveBeenCalledTimes(3);
 				await vi.advanceTimersByTimeAsync(60_000);
 				expect(fetchBulk).toHaveBeenCalledTimes(3);
@@ -447,9 +469,11 @@ describe('FlagshipClientProvider', () => {
 				metadata: { version: 'v1' },
 				eventStreams: [{ type: 'sse', url: 'https://events.example.com/ticket' }],
 			});
-			(FlagshipClient as any).mockImplementation(function () {
-				return { fetchBulk };
-			});
+			(FlagshipClient as any).mockImplementation(
+				class {
+					fetchBulk = fetchBulk;
+				},
+			);
 			await new FlagshipClientProvider({
 				endpoint,
 				changeDetection: 'none',
@@ -461,12 +485,20 @@ describe('FlagshipClientProvider', () => {
 
 	describe('OFREP static-context conformance', () => {
 		const es = FakeEventSource as unknown as typeof EventSource;
-		const streams = (...tickets: string[]) => tickets.map((ticket) => ({ type: 'sse', url: `https://events.example.com/${ticket}` }));
-		const bulk = (overrides: Record<string, unknown> = {}) => ({ flags: [], metadata: { version: 'v1' }, etag: '"e1"', ...overrides });
-		const withClient = (fetchBulk: ReturnType<typeof vi.fn>) =>
-			(FlagshipClient as any).mockImplementation(function () {
-				return { fetchBulk };
-			});
+		const streams = (...tickets: Array<string>) => tickets.map((ticket) => ({ type: 'sse', url: `https://events.example.com/${ticket}` }));
+		const bulk = (overrides: Partial<FlagshipBulkEvaluationResponse> = {}): FlagshipBulkEvaluationResponse => ({
+			flags: [],
+			metadata: { version: 'v1' },
+			etag: '"e1"',
+			...overrides,
+		});
+		const withClient = (fetchBulk: ReturnType<typeof vi.fn>): void => {
+			(FlagshipClient as any).mockImplementation(
+				class {
+					fetchBulk = fetchBulk;
+				},
+			);
+		};
 
 		class FakeDocument {
 			visibilityState: 'visible' | 'hidden' = 'visible';
@@ -479,7 +511,9 @@ describe('FlagshipClientProvider', () => {
 			}
 			set(state: 'visible' | 'hidden'): void {
 				this.visibilityState = state;
-				for (const listener of this.listeners) listener();
+				for (const listener of this.listeners) {
+					listener();
+				}
 			}
 		}
 
@@ -492,8 +526,8 @@ describe('FlagshipClientProvider', () => {
 			new FlagshipClientProvider({ endpoint });
 			expect(FlagshipClient).toHaveBeenLastCalledWith(expect.objectContaining({ timeout: 10_000 }));
 
-			new FlagshipClientProvider({ endpoint, timeout: 2_000 });
-			expect(FlagshipClient).toHaveBeenLastCalledWith(expect.objectContaining({ timeout: 2_000 }));
+			new FlagshipClientProvider({ endpoint, timeout: 2000 });
+			expect(FlagshipClient).toHaveBeenLastCalledWith(expect.objectContaining({ timeout: 2000 }));
 		});
 
 		it('accepts a generic OFREP base URL and headers', () => {
@@ -521,11 +555,11 @@ describe('FlagshipClientProvider', () => {
 			const provider = new FlagshipClientProvider({ endpoint, eventSource: es });
 			await provider.initialize({});
 
-			FakeEventSource.instances[0]!.emit('message', JSON.stringify({ type: 'refetchEvaluation', etag: 'v2', lastModified: 1771622898 }));
+			FakeEventSource.instances[0].emit('message', JSON.stringify({ type: 'refetchEvaluation', etag: 'v2', lastModified: 1_771_622_898 }));
 			await vi.waitFor(() => expect(fetchBulk).toHaveBeenCalledTimes(2));
-			expect(fetchBulk).toHaveBeenLastCalledWith({}, { ifNoneMatch: '"e1"', flagConfigEtag: 'v2', flagConfigLastModified: 1771622898 });
+			expect(fetchBulk).toHaveBeenLastCalledWith({}, { ifNoneMatch: '"e1"', flagConfigEtag: 'v2', flagConfigLastModified: 1_771_622_898 });
 
-			FakeEventSource.instances[0]!.emit(
+			FakeEventSource.instances[0].emit(
 				'message',
 				JSON.stringify({ type: 'refetchEvaluation', etag: 'v3', lastModified: '2026-02-20T21:28:18Z' }),
 			);
@@ -546,8 +580,8 @@ describe('FlagshipClientProvider', () => {
 			const provider = new FlagshipClientProvider({ endpoint, eventSource: es });
 			await provider.initialize({});
 
-			FakeEventSource.instances[0]!.emit('message', JSON.stringify({ type: 'fullConfig', etag: 'v9' }));
-			FakeEventSource.instances[0]!.emit('message', JSON.stringify({ type: 'refetchEvaluation', etag: 'v2', lastModified: 'not a date' }));
+			FakeEventSource.instances[0].emit('message', JSON.stringify({ type: 'fullConfig', etag: 'v9' }));
+			FakeEventSource.instances[0].emit('message', JSON.stringify({ type: 'refetchEvaluation', etag: 'v2', lastModified: 'not a date' }));
 			await vi.waitFor(() => expect(fetchBulk).toHaveBeenCalledTimes(2));
 			expect(fetchBulk.mock.calls[1][1].flagConfigLastModified).toBeUndefined();
 			await provider.onClose();
@@ -574,9 +608,13 @@ describe('FlagshipClientProvider', () => {
 				'https://events.example.com/global',
 				'https://user.example.com/stream?ch=1',
 			]);
-			for (const source of FakeEventSource.instances) source.emit('message', JSON.stringify({ type: 'refetchEvaluation', etag: 'v2' }));
+			for (const source of FakeEventSource.instances) {
+				source.emit('message', JSON.stringify({ type: 'refetchEvaluation', etag: 'v2' }));
+			}
 			await vi.waitFor(() => expect(fetchBulk).toHaveBeenCalledTimes(2));
-			await new Promise((resolve) => setTimeout(resolve, 100));
+			await new Promise<void>((resolve) => {
+				setTimeout(resolve, 100);
+			});
 			expect(fetchBulk).toHaveBeenCalledTimes(2);
 			await provider.onClose();
 		});
@@ -588,12 +626,12 @@ describe('FlagshipClientProvider', () => {
 				.mockResolvedValueOnce(bulk({ flags: [{ key: 'f', value: true, reason: 'DEFAULT', variant: 'on' }] }))
 				.mockResolvedValueOnce('not-modified');
 			withClient(fetchBulk);
-			const provider = new FlagshipClientProvider({ endpoint, pollInterval: 1_000, changeDetection: 'polling' });
+			const provider = new FlagshipClientProvider({ endpoint, pollInterval: 1000, changeDetection: 'polling' });
 			const onChanged = vi.fn();
 			provider.events.addHandler(ProviderEvents.ConfigurationChanged, onChanged);
 			await provider.initialize({});
 
-			await vi.advanceTimersByTimeAsync(1_000);
+			await vi.advanceTimersByTimeAsync(1000);
 
 			expect(fetchBulk).toHaveBeenLastCalledWith({}, { ifNoneMatch: '"e1"', requestEventStream: false });
 			expect(onChanged).not.toHaveBeenCalled();
@@ -613,7 +651,7 @@ describe('FlagshipClientProvider', () => {
 			await provider.onContextChange({ targetingKey: 'a' }, { targetingKey: 'b' });
 
 			expect(fetchBulk).toHaveBeenLastCalledWith({ targetingKey: 'b' }, { requestEventStream: false });
-			expect(FakeEventSource.instances[0]!.closed).toBe(true);
+			expect(FakeEventSource.instances[0].closed).toBe(true);
 			await provider.onClose();
 		});
 
@@ -629,12 +667,12 @@ describe('FlagshipClientProvider', () => {
 
 			await provider.onContextChange({ targetingKey: 'a' }, { targetingKey: 'b' });
 			expect(FakeEventSource.instances).toHaveLength(1);
-			expect(FakeEventSource.instances[0]!.closed).toBe(false);
+			expect(FakeEventSource.instances[0].closed).toBe(false);
 
 			await provider.onContextChange({ targetingKey: 'b' }, { targetingKey: 'c' });
 			expect(FakeEventSource.instances).toHaveLength(2);
-			expect(FakeEventSource.instances[0]!.closed).toBe(true);
-			expect(String(FakeEventSource.instances[1]!.url)).toBe('https://events.example.com/user-c');
+			expect(FakeEventSource.instances[0].closed).toBe(true);
+			expect(String(FakeEventSource.instances[1].url)).toBe('https://events.example.com/user-c');
 			await provider.onClose();
 		});
 
@@ -645,7 +683,7 @@ describe('FlagshipClientProvider', () => {
 				.mockResolvedValueOnce(bulk())
 				.mockRejectedValueOnce(new FlagshipError('HTTP 401', FlagshipErrorCode.NETWORK_ERROR, { status: 401 }));
 			withClient(fetchBulk);
-			const provider = new FlagshipClientProvider({ endpoint, pollInterval: 1_000 });
+			const provider = new FlagshipClientProvider({ endpoint, pollInterval: 1000 });
 			const onError = vi.fn();
 			provider.events.addHandler(ProviderEvents.Error, onError);
 			await provider.initialize({});
@@ -666,14 +704,14 @@ describe('FlagshipClientProvider', () => {
 			);
 			const fetchBulk = vi.fn().mockResolvedValueOnce(bulk()).mockRejectedValueOnce(limited).mockResolvedValue('not-modified');
 			withClient(fetchBulk);
-			const provider = new FlagshipClientProvider({ endpoint, pollInterval: 1_000 });
+			const provider = new FlagshipClientProvider({ endpoint, pollInterval: 1000 });
 			await provider.initialize({});
 
-			await vi.advanceTimersByTimeAsync(1_000);
+			await vi.advanceTimersByTimeAsync(1000);
 			expect(fetchBulk).toHaveBeenCalledTimes(2);
-			await vi.advanceTimersByTimeAsync(4_000);
+			await vi.advanceTimersByTimeAsync(4000);
 			expect(fetchBulk).toHaveBeenCalledTimes(2);
-			await vi.advanceTimersByTimeAsync(1_000);
+			await vi.advanceTimersByTimeAsync(1000);
 			expect(fetchBulk).toHaveBeenCalledTimes(3);
 			await provider.onClose();
 		});
@@ -682,10 +720,10 @@ describe('FlagshipClientProvider', () => {
 			vi.useFakeTimers();
 			const fetchBulk = vi.fn().mockResolvedValue(bulk({ eventStreams: streams('t1') }));
 			withClient(fetchBulk);
-			const provider = new FlagshipClientProvider({ endpoint, eventSource: es, pollInterval: 1_000 });
+			const provider = new FlagshipClientProvider({ endpoint, eventSource: es, pollInterval: 1000 });
 			await provider.initialize({});
 
-			await vi.advanceTimersByTimeAsync(5_000);
+			await vi.advanceTimersByTimeAsync(5000);
 
 			expect(fetchBulk).toHaveBeenCalledTimes(1);
 			await provider.onClose();
@@ -711,7 +749,9 @@ describe('FlagshipClientProvider', () => {
 			await withStream.initialize({});
 			doc.set('hidden');
 			doc.set('visible');
-			await new Promise((resolve) => setTimeout(resolve, 20));
+			await new Promise<void>((resolve) => {
+				setTimeout(resolve, 20);
+			});
 			expect(streamed).toHaveBeenCalledTimes(1);
 			await withStream.onClose();
 
@@ -721,9 +761,44 @@ describe('FlagshipClientProvider', () => {
 			await disabled.initialize({});
 			doc.set('hidden');
 			doc.set('visible');
-			await new Promise((resolve) => setTimeout(resolve, 20));
+			await new Promise<void>((resolve) => {
+				setTimeout(resolve, 20);
+			});
 			expect(none).toHaveBeenCalledTimes(1);
 			await disabled.onClose();
+		});
+
+		it('does not request a fresh ticket when closed before queued stream recovery starts', async () => {
+			vi.useFakeTimers();
+			const fetchBulk = vi.fn().mockResolvedValue(bulk({ eventStreams: streams('t1') }));
+			withClient(fetchBulk);
+			const provider = new FlagshipClientProvider({ endpoint, eventSource: es });
+			await provider.initialize({});
+
+			FakeEventSource.instances[0].emit('error');
+			await provider.onClose();
+			await vi.advanceTimersByTimeAsync(60_000);
+
+			expect(fetchBulk).toHaveBeenCalledTimes(1);
+			expect(FakeEventSource.instances).toHaveLength(1);
+			expect(FakeEventSource.instances[0].closed).toBe(true);
+			expect(provider.status).toBe(ProviderStatus.NOT_READY);
+		});
+
+		it('does not refetch when closed before queued change refresh starts', async () => {
+			vi.useFakeTimers();
+			const fetchBulk = vi.fn().mockResolvedValue(bulk({ eventStreams: streams('t1') }));
+			withClient(fetchBulk);
+			const provider = new FlagshipClientProvider({ endpoint, eventSource: es });
+			await provider.initialize({});
+
+			FakeEventSource.instances[0].emit('message', JSON.stringify({ type: 'refetchEvaluation', etag: 'v2' }));
+			vi.advanceTimersByTime(50);
+			await provider.onClose();
+			await vi.advanceTimersByTimeAsync(60_000);
+
+			expect(fetchBulk).toHaveBeenCalledTimes(1);
+			expect(provider.status).toBe(ProviderStatus.NOT_READY);
 		});
 
 		it('closes an idle stream and resumes with an unconditional refetch and a fresh ticket', async () => {
@@ -742,15 +817,15 @@ describe('FlagshipClientProvider', () => {
 
 			doc.set('hidden');
 			await vi.advanceTimersByTimeAsync(29_000);
-			expect(FakeEventSource.instances[0]!.closed).toBe(false);
-			await vi.advanceTimersByTimeAsync(1_000);
-			expect(FakeEventSource.instances[0]!.closed).toBe(true);
+			expect(FakeEventSource.instances[0].closed).toBe(false);
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(FakeEventSource.instances[0].closed).toBe(true);
 
 			doc.set('visible');
 			await vi.advanceTimersByTimeAsync(0);
 
 			expect(fetchBulk).toHaveBeenLastCalledWith({}, { requestEventStream: true });
-			expect(String(FakeEventSource.instances[1]!.url)).toBe('https://events.example.com/t2');
+			expect(String(FakeEventSource.instances[1].url)).toBe('https://events.example.com/t2');
 			expect(onStale).not.toHaveBeenCalled();
 			await provider.onClose();
 		});

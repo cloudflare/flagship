@@ -169,6 +169,22 @@ const client = OpenFeature.getClient();
 const darkMode = client.getBooleanValue('dark-mode', false);
 ```
 
+## Public (auth-less) evaluations
+
+Set `publicEvaluations: true` to evaluate without credentials, for example from a browser. The SDK never sends an `Authorization` header (one set via `fetchOptions` is dropped) and sets `credentials: 'omit'` unless you override it.
+
+```typescript
+await OpenFeature.setProviderAndWait(
+  new FlagshipClientProvider({ appId: 'your-app-id', accountId: 'your-account-id', publicEvaluations: true }),
+);
+```
+
+- Only flags with `public: true` can be evaluated. A 401 means the flag was not found or is not public, so it resolves to `FLAG_NOT_FOUND` and is never retried. In `FlagshipClientProvider`, a bulk 401 means the app has no public flags: the provider is ready with an empty cache (enable `logging` to see a warning), and a later poll that gets a 401 clears the cache.
+- Single-flag requests (`FlagshipServerProvider` / `FlagshipClient.evaluate`) go to `https://api.cloudflare.com/client/v4/accounts/{accountId}/flagship/apps/{appId}/public/evaluate`, and `FlagshipClientProvider` bulk requests go to `.../public/ofrep/v1/evaluate/flags` (derived automatically from `appId` or a custom `.../public/evaluate` `endpoint`). `baseUrl` overrides the host. A custom `endpoint` must end in `/public/evaluate`.
+- The flag key, app ID and account ID become the only secret. The routes are rate limited per IP.
+- In public mode, both bulk POST requests and structured-context `evaluate()` POST requests are sent as `text/plain` so browsers need no CORS preflight. Custom headers add a preflight, and the server only allows `Content-Type` and `If-None-Match`.
+- Incompatible with `authToken`, `localEvaluation` and `binding`.
+
 ## Features
 
 | Feature               | Description                                                                    |
@@ -180,6 +196,7 @@ const darkMode = client.getBooleanValue('dark-mode', false);
 | Local evaluation      | In-process evaluation from downloaded definitions (`localEvaluation: true`)    |
 | All flag types        | Boolean, string, number, and object (JSON)                                     |
 | Authentication        | `authToken` option adds `Authorization: Bearer` to every request (HTTP only)   |
+| Public evaluations    | `publicEvaluations: true` evaluates `public: true` flags with no credentials   |
 | Logging               | `logging` option surfaces fetch errors and cache misses (off by default)       |
 | Response caching      | Opt-in per-context TTL + LRU cache via `cacheTtl` (off by default)             |
 | Retries + timeouts    | Configurable retry logic with `AbortController`-based timeouts (HTTP only)     |

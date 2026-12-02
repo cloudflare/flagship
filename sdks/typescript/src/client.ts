@@ -14,6 +14,7 @@ interface ResolvedOptions {
 	timeout: number;
 	retries: number;
 	retryDelay: number;
+	publicEvaluations: boolean;
 }
 
 interface EvaluationRequest {
@@ -36,7 +37,8 @@ export class FlagshipClient {
 		const endpoint = resolveEndpoint(options);
 		this.options = {
 			endpoint,
-			definitionsEndpoint: tryResolveDefinitionsEndpoint(options),
+			// There is no public definitions endpoint, so local evaluation cannot work in public mode.
+			definitionsEndpoint: options.publicEvaluations ? undefined : tryResolveDefinitionsEndpoint(options),
 			bulkEndpoint: resolveBulkEndpoint(endpoint),
 			fetchOptions,
 			signal: fetchOptions.signal ?? undefined,
@@ -44,6 +46,7 @@ export class FlagshipClient {
 			timeout: options.timeout || 5000,
 			retries: Math.min(options.retries !== undefined ? options.retries : 1, 10),
 			retryDelay: Math.min(options.retryDelay !== undefined ? options.retryDelay : 1000, 30_000),
+			publicEvaluations: options.publicEvaluations === true,
 		};
 	}
 
@@ -60,7 +63,12 @@ export class FlagshipClient {
 	async evaluate(flagKey: string, context: EvaluationContext, options?: FlagshipRequestOptions): Promise<FlagshipEvaluationResponse> {
 		const normalized = normalizeEvaluationContext(context);
 		const request = normalized.requiresPost
-			? buildPostRequest(this.options.endpoint, { flagKey, context: normalized.context }, this.options.fetchOptions)
+			? buildPostRequest(
+					this.options.endpoint,
+					{ flagKey, context: normalized.context },
+					this.options.fetchOptions,
+					this.options.publicEvaluations ? 'text/plain;charset=UTF-8' : undefined,
+				)
 			: {
 					url: buildEvaluationUrl(this.options.endpoint, flagKey, normalized.context),
 					init: this.options.fetchOptions,
@@ -85,7 +93,13 @@ export class FlagshipClient {
 			throw new Error('Flagship: bulk evaluation requires an endpoint ending in /evaluate, or appId and accountId.');
 		}
 
-		const request = buildPostRequest(endpoint, { context: normalizeEvaluationContext(context).context }, this.options.fetchOptions);
+		// A text/plain body keeps the browser request "simple" (no CORS preflight). The server parses JSON regardless.
+		const request = buildPostRequest(
+			endpoint,
+			{ context: normalizeEvaluationContext(context).context },
+			this.options.fetchOptions,
+			this.options.publicEvaluations ? 'text/plain;charset=UTF-8' : undefined,
+		);
 		const signals = [options?.signal, this.options.signal].filter((signal): signal is AbortSignal => Boolean(signal));
 		const transport = options?.fetch ?? this.options.fetch ?? globalThis.fetch.bind(globalThis);
 
@@ -263,8 +277,16 @@ async function parseDefinitionsResponse(response: Response): Promise<{ etag: str
 	return { etag, flags: (data as { flags: Record<string, unknown> }).flags };
 }
 
+export function getHttpStatus(error: unknown): number | undefined {
+	if (!(error instanceof FlagshipError)) {
+		return undefined;
+	}
+	const status = (error.cause as { status?: unknown } | undefined)?.status;
+	return typeof status === 'number' ? status : undefined;
+}
+
 export function isAuthFailure(error: unknown): boolean {
-	const status = error instanceof FlagshipError ? (error.cause as { status?: unknown } | undefined)?.status : undefined;
+	const status = getHttpStatus(error);
 	return status === 401 || status === 403;
 }
 
@@ -300,10 +322,10 @@ async function readErrorBody(response: Response): Promise<{ message?: string; er
 	}
 }
 
-function buildPostRequest(url: string, body: object, fetchOptions: RequestInit): EvaluationRequest {
+function buildPostRequest(url: string, body: object, fetchOptions: RequestInit, contentType = 'application/json'): EvaluationRequest {
 	const headers = new Headers(fetchOptions.headers);
 	if (!headers.has('Content-Type')) {
-		headers.set('Content-Type', 'application/json');
+		headers.set('Content-Type', contentType);
 	}
 	return {
 		url,
@@ -431,9 +453,21 @@ export function mergeSignals(signals: Array<AbortSignal>): { signal: AbortSignal
  * 2. A value derived from `authToken`
  *
  * All other `fetchOptions` fields are spread as-is.
+ *
+ * With `publicEvaluations`, `authToken` is rejected, any `Authorization` header
+ * is dropped, and `credentials` defaults to `'omit'`.
  */
 function buildFetchOptions(options: FlagshipProviderOptions): RequestInit {
 	const { authToken, fetchOptions = {} } = options;
+
+	if (options.publicEvaluations) {
+		if (authToken) {
+			throw new Error('Flagship: "authToken" cannot be used with "publicEvaluations"');
+		}
+		const headers = new Headers(fetchOptions.headers);
+		headers.delete('Authorization');
+		return { ...fetchOptions, credentials: fetchOptions.credentials ?? 'omit', headers };
+	}
 
 	if (!authToken) {
 		return fetchOptions;
@@ -465,25 +499,42 @@ function resolveEndpoint(options: FlagshipProviderOptions): string {
 	}
 
 	if (endpoint) {
+		let url: URL;
 		try {
-			return new URL(endpoint).toString();
+			url = new URL(endpoint);
 		} catch {
 			throw new Error(`Flagship: invalid endpoint URL: ${endpoint}`);
 		}
+		if (options.publicEvaluations && !url.pathname.replace(/\/+$/, '').endsWith('/public/evaluate')) {
+			throw new Error('Flagship: with "publicEvaluations", the endpoint path must end in "/public/evaluate"');
+		}
+		return url.toString();
 	}
 
 	if (!accountId) {
 		throw new Error('Flagship: "accountId" is required when using "appId"');
 	}
 
-	const base = (baseUrl || FLAGSHIP_DEFAULT_BASE_URL).replace(/\/+$/, '');
-	const resolved = `${base}/client/v4/accounts/${encodeURIComponent(accountId)}/flagship/apps/${encodeURIComponent(appId!)}/evaluate`;
+	const resolved = buildAppEvaluateUrl(options.publicEvaluations === true, baseUrl, accountId, appId!);
 
 	try {
 		return new URL(resolved).toString();
 	} catch {
 		throw new Error(`Flagship: resolved endpoint is not a valid URL: ${resolved}`);
 	}
+}
+
+/**
+ * Single place that builds the `appId` evaluate URL, so the public route form can change later.
+ * - Private: `{base}/client/v4/accounts/{account}/flagship/apps/{app}/evaluate`
+ * - Public: `{base}/client/v4/accounts/{account}/flagship/apps/{app}/public/evaluate`
+ */
+function buildAppEvaluateUrl(isPublic: boolean, baseUrl: string | undefined, accountId: string, appId: string): string {
+	const account = encodeURIComponent(accountId);
+	const app = encodeURIComponent(appId);
+	const base = (baseUrl || FLAGSHIP_DEFAULT_BASE_URL).replace(/\/+$/, '');
+	const suffix = isPublic ? 'public/evaluate' : 'evaluate';
+	return `${base}/client/v4/accounts/${account}/flagship/apps/${app}/${suffix}`;
 }
 
 /**

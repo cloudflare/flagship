@@ -1,6 +1,6 @@
 import type { Provider, ResolutionDetails, EvaluationContext, JsonValue, ProviderMetadata, Logger } from '@openfeature/web-sdk';
 import { ErrorCode, OpenFeatureEventEmitter, ProviderEvents, ProviderFatalError, ProviderStatus } from '@openfeature/web-sdk';
-import { FlagshipClient, isAuthFailure } from './client.js';
+import { FlagshipClient, getHttpStatus, isAuthFailure } from './client.js';
 import { toFlagMetadata } from './metadata.js';
 import type { FlagshipClientProviderOptions, CachedFlag } from './types.js';
 
@@ -44,6 +44,7 @@ export class FlagshipClientProvider implements Provider {
 	private cache: Map<string, CachedFlag> = new Map();
 	private client: FlagshipClient;
 	private readonly logging: boolean;
+	private readonly publicEvaluations: boolean;
 	private readonly pollInterval: number;
 	private timer?: ReturnType<typeof setTimeout>;
 	private currentStatus: ProviderStatus = ProviderStatus.NOT_READY;
@@ -53,6 +54,7 @@ export class FlagshipClientProvider implements Provider {
 		this.metadata = { name: 'Flagship Client Provider' };
 		this.client = new FlagshipClient(resolveRelativeEndpoint(options));
 		this.logging = options.logging ?? false;
+		this.publicEvaluations = options.publicEvaluations === true;
 		this.pollInterval = options.pollInterval ?? 0;
 	}
 
@@ -172,6 +174,9 @@ export class FlagshipClientProvider implements Provider {
 	/**
 	 * Evaluates every flag for `context`. Throws when the request fails, with
 	 * `PROVIDER_FATAL` on a 401 or 403.
+	 *
+	 * In public mode a 401 is a definitive "no public flags for this app" and
+	 * resolves to an empty map instead. A 403 stays fatal.
 	 */
 	private async fetchAll(context: EvaluationContext, phase: string): Promise<Map<string, CachedFlag>> {
 		try {
@@ -179,6 +184,12 @@ export class FlagshipClientProvider implements Provider {
 			return new Map(flags.map(({ key, ...flag }) => [key, flag]));
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
+			if (this.publicEvaluations && getHttpStatus(error) === 401) {
+				if (this.logging) {
+					console.warn('[Flagship] No public flags are available for this app (HTTP 401)');
+				}
+				return new Map();
+			}
 			if (this.logging) {
 				console.warn(`[Flagship] Failed to evaluate flags during ${phase}: ${message}`);
 			}

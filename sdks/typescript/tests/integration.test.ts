@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { OpenFeature } from '@openfeature/server-sdk';
+import { OpenFeature as WebOpenFeature } from '@openfeature/web-sdk';
+import { FlagshipClientProvider } from '../src/client-provider.js';
 import { FlagshipServerProvider } from '../src/server-provider.js';
 
 /**
@@ -294,5 +296,70 @@ describe('Flagship Integration Tests', () => {
 				'X-Custom-Header': 'custom-value',
 			});
 		});
+	});
+});
+
+describe('Public evaluations integration', () => {
+	const base = 'https://api.cloudflare.com/client/v4/accounts/acct-1/flagship/apps/app-1/public';
+	// Only serves the public paths and rejects anything that carries credentials.
+	const publicOnlyFetch = vi.fn(async (url: string, init?: RequestInit) => {
+		const headers = new Headers(init?.headers);
+		if (headers.has('Authorization') || init?.credentials !== 'omit') {
+			return Response.json({ error: 'credentials sent' }, { status: 400 });
+		}
+		if (url.startsWith(`${base}/evaluate`)) {
+			return url.includes('flagKey=public-flag')
+				? Response.json({ flagKey: 'public-flag', value: true, variant: 'on', reason: 'TARGETING_MATCH' })
+				: Response.json({ success: false, error: 'Unauthorized' }, { status: 401 });
+		}
+		if (url === `${base}/ofrep/v1/evaluate/flags`) {
+			return Response.json({ flags: [{ key: 'public-flag', value: 'yes', variant: 'a', reason: 'STATIC' }], metadata: { version: 'v1' } });
+		}
+		return new Response(null, { status: 404 });
+	});
+
+	beforeEach(async () => {
+		publicOnlyFetch.mockClear();
+		await OpenFeature.clearProviders();
+		await WebOpenFeature.clearProviders();
+	});
+
+	it('evaluates a public flag and reports FLAG_NOT_FOUND for others through the server SDK', async () => {
+		await OpenFeature.setProviderAndWait(
+			new FlagshipServerProvider({
+				appId: 'app-1',
+				accountId: 'acct-1',
+				publicEvaluations: true,
+				fetch: publicOnlyFetch as unknown as typeof fetch,
+				fetchOptions: { headers: { Authorization: 'Bearer leaked' } },
+			}),
+		);
+		const client = OpenFeature.getClient();
+
+		expect(await client.getBooleanValue('public-flag', false, { targetingKey: 'u1' })).toBe(true);
+		const missing = await client.getBooleanDetails('private-flag', false, { targetingKey: 'u1' });
+
+		expect(missing).toMatchObject({ value: false, reason: 'ERROR', errorCode: 'FLAG_NOT_FOUND' });
+		expect(publicOnlyFetch).toHaveBeenCalledTimes(2);
+		expect(publicOnlyFetch.mock.calls[0][0]).toBe(`${base}/evaluate?flagKey=public-flag&targetingKey=u1`);
+	});
+
+	it('loads bulk flags through the web SDK with text/plain and no credentials', async () => {
+		await WebOpenFeature.setProviderAndWait(
+			new FlagshipClientProvider({
+				appId: 'app-1',
+				accountId: 'acct-1',
+				publicEvaluations: true,
+				fetch: publicOnlyFetch as unknown as typeof fetch,
+			}),
+		);
+
+		expect(WebOpenFeature.getClient().getStringValue('public-flag', 'no')).toBe('yes');
+		const [url, init] = publicOnlyFetch.mock.calls[0];
+		expect(url).toBe(`${base}/ofrep/v1/evaluate/flags`);
+		expect(init?.credentials).toBe('omit');
+		expect(new Headers(init?.headers).get('Content-Type')).toBe('text/plain;charset=UTF-8');
+		expect(new Headers(init?.headers).has('Authorization')).toBe(false);
+		await WebOpenFeature.clearProviders();
 	});
 });

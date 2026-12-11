@@ -1048,3 +1048,336 @@ describe('FlagshipClient', () => {
 		});
 	});
 });
+
+describe('FlagshipClient public evaluations', () => {
+	const publicUrl = 'https://api.cloudflare.com/client/v4/accounts/acct-1/flagship/apps/app-1/public/evaluate';
+	const okBody = { flagKey: 'f', value: true, variant: 'on', reason: 'TARGETING_MATCH', metadata: { a: 1 } };
+	const transportFor = (response: () => Response) => vi.fn(async (..._args: Parameters<typeof fetch>) => response());
+	const headersOf = (transport: { mock: { calls: Array<Array<any>> } }, call = 0) => new Headers(transport.mock.calls[call][1]?.headers);
+
+	describe('URL building', () => {
+		it('uses the default base URL with appId and accountId', async () => {
+			const transport = transportFor(() => Response.json(okBody));
+			await new FlagshipClient({ appId: 'app-1', accountId: 'acct-1', publicEvaluations: true, fetch: transport }).evaluate('f', {});
+
+			expect(transport.mock.calls[0][0]).toBe(`${publicUrl}?flagKey=f`);
+		});
+
+		it('escapes appId and accountId', async () => {
+			const transport = transportFor(() => Response.json(okBody));
+			await new FlagshipClient({ appId: 'a/b c', accountId: 'x?y', publicEvaluations: true, fetch: transport }).evaluate('f', {});
+
+			expect(transport.mock.calls[0][0]).toBe(
+				'https://api.cloudflare.com/client/v4/accounts/x%3Fy/flagship/apps/a%2Fb%20c/public/evaluate?flagKey=f',
+			);
+		});
+
+		it('lets baseUrl override the base and strips trailing slashes', async () => {
+			const transport = transportFor(() => Response.json(okBody));
+			await new FlagshipClient({
+				appId: 'app-1',
+				accountId: 'acct-1',
+				baseUrl: 'http://localhost:8787//',
+				publicEvaluations: true,
+				fetch: transport,
+			}).evaluate('f', {});
+
+			expect(transport.mock.calls[0][0]).toBe(
+				'http://localhost:8787/client/v4/accounts/acct-1/flagship/apps/app-1/public/evaluate?flagKey=f',
+			);
+		});
+
+		it('uses a custom endpoint as given when it ends in /public/evaluate', async () => {
+			const transport = transportFor(() => Response.json(okBody));
+			await new FlagshipClient({
+				endpoint: 'https://proxy.example.com/v1/a/apps/b/public/evaluate/',
+				publicEvaluations: true,
+				fetch: transport,
+			}).evaluate('f', {});
+
+			expect(transport.mock.calls[0][0]).toBe('https://proxy.example.com/v1/a/apps/b/public/evaluate/?flagKey=f');
+		});
+
+		it.each(['https://api.example.com/v1/a/apps/b/evaluate', 'https://api.example.com/public/evaluate/x'])(
+			'rejects a custom endpoint %s that does not end in /public/evaluate',
+			(endpoint) => {
+				expect(() => new FlagshipClient({ endpoint, publicEvaluations: true })).toThrow('must end in "/public/evaluate"');
+			},
+		);
+
+		it('keeps private URLs unchanged when the option is unset', async () => {
+			const transport = transportFor(() => Response.json(okBody));
+			await new FlagshipClient({ appId: 'app-1', accountId: 'acct-1', fetch: transport }).evaluate('f', {});
+
+			expect(transport.mock.calls[0][0]).toBe(
+				'https://api.cloudflare.com/client/v4/accounts/acct-1/flagship/apps/app-1/evaluate?flagKey=f',
+			);
+			expect(transport.mock.calls[0][1]?.credentials).toBeUndefined();
+		});
+
+		it('derives the OFREP bulk URL from the public evaluate URL', async () => {
+			const transport = transportFor(() => Response.json({ flags: [] }));
+			await new FlagshipClient({ appId: 'app-1', accountId: 'acct-1', publicEvaluations: true, fetch: transport }).evaluateAll({});
+
+			expect(transport.mock.calls[0][0]).toBe(
+				'https://api.cloudflare.com/client/v4/accounts/acct-1/flagship/apps/app-1/public/ofrep/v1/evaluate/flags',
+			);
+		});
+
+		it('does not derive a definitions endpoint', async () => {
+			const transport = transportFor(() => Response.json({ flags: {} }));
+			const client = new FlagshipClient({ appId: 'app-1', accountId: 'acct-1', publicEvaluations: true, fetch: transport });
+
+			await expect(client.fetchDefinitions()).rejects.toThrow(/definitions endpoint is not configured/);
+			expect(transport).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('credentials', () => {
+		it('rejects authToken together with publicEvaluations', () => {
+			expect(() => new FlagshipClient({ appId: 'a', accountId: 'b', publicEvaluations: true, authToken: 'secret' })).toThrow(
+				'"authToken" cannot be used with "publicEvaluations"',
+			);
+		});
+
+		it('sends no Authorization header and omits credentials by default', async () => {
+			const transport = transportFor(() => Response.json(okBody));
+			await new FlagshipClient({ appId: 'app-1', accountId: 'acct-1', publicEvaluations: true, fetch: transport }).evaluate('f', {});
+
+			expect(headersOf(transport).has('Authorization')).toBe(false);
+			expect(transport.mock.calls[0][1]?.credentials).toBe('omit');
+		});
+
+		it.each([
+			['plain object', { authorization: 'Bearer leaked', 'X-Custom': 'keep' }],
+			['Headers instance', new Headers({ Authorization: 'Bearer leaked', 'X-Custom': 'keep' })],
+			[
+				'tuple array',
+				[
+					['AUTHORIZATION', 'Bearer leaked'],
+					['X-Custom', 'keep'],
+				] as Array<[string, string]>,
+			],
+		])('drops an Authorization header from fetchOptions (%s) and keeps other headers', async (_name, headers) => {
+			const transport = vi.fn(async (url: string) => Response.json(url.includes('/ofrep/') ? { flags: [] } : okBody));
+			const client = new FlagshipClient({
+				appId: 'app-1',
+				accountId: 'acct-1',
+				publicEvaluations: true,
+				fetchOptions: { headers },
+				fetch: transport,
+			});
+
+			await client.evaluate('f', {});
+			await client.evaluate('f', { nested: { a: 1 } });
+			await client.evaluateAll({});
+
+			for (let call = 0; call < 3; call++) {
+				expect(headersOf(transport, call).has('Authorization')).toBe(false);
+				expect(headersOf(transport, call).get('X-Custom')).toBe('keep');
+			}
+		});
+
+		it('lets an explicit credentials value in fetchOptions win', async () => {
+			const transport = transportFor(() => Response.json(okBody));
+			await new FlagshipClient({
+				appId: 'app-1',
+				accountId: 'acct-1',
+				publicEvaluations: true,
+				fetchOptions: { credentials: 'include' },
+				fetch: transport,
+			}).evaluate('f', {});
+
+			expect(transport.mock.calls[0][1]?.credentials).toBe('include');
+		});
+
+		it('defaults credentials to omit when fetchOptions.credentials is explicitly undefined', async () => {
+			const transport = transportFor(() => Response.json(okBody));
+			await new FlagshipClient({
+				appId: 'app-1',
+				accountId: 'acct-1',
+				publicEvaluations: true,
+				fetchOptions: { credentials: undefined },
+				fetch: transport,
+			}).evaluate('f', {});
+
+			expect(transport.mock.calls[0][1]?.credentials).toBe('omit');
+		});
+	});
+
+	describe('requests', () => {
+		it('sends structured context as a text/plain POST with a JSON payload to the public route', async () => {
+			const transport = transportFor(() => Response.json(okBody));
+			await new FlagshipClient({ appId: 'app-1', accountId: 'acct-1', publicEvaluations: true, fetch: transport }).evaluate('f', {
+				targetingKey: 'u',
+				nested: { a: 1 },
+			});
+
+			const [url, init] = transport.mock.calls[0];
+			expect(url).toBe(publicUrl);
+			expect(init?.method).toBe('POST');
+			expect(new Headers(init?.headers).get('Content-Type')).toBe('text/plain;charset=UTF-8');
+			expect(JSON.parse(init?.body as string)).toMatchObject({ flagKey: 'f' });
+		});
+
+		it('keeps a user-supplied Content-Type for structured context POSTs in public mode', async () => {
+			const transport = transportFor(() => Response.json(okBody));
+			await new FlagshipClient({
+				appId: 'app-1',
+				accountId: 'acct-1',
+				publicEvaluations: true,
+				fetchOptions: { headers: { 'content-type': 'application/json' } },
+				fetch: transport,
+			}).evaluate('f', { targetingKey: 'u', nested: { a: 1 } });
+
+			expect(headersOf(transport).get('Content-Type')).toBe('application/json');
+		});
+
+		it('sends the bulk body as text/plain with a JSON payload', async () => {
+			const transport = transportFor(() => Response.json({ flags: [] }));
+			await new FlagshipClient({ appId: 'app-1', accountId: 'acct-1', publicEvaluations: true, fetch: transport }).evaluateAll({
+				targetingKey: 'u',
+			});
+
+			const init = transport.mock.calls[0][1];
+			expect(init?.method).toBe('POST');
+			expect(new Headers(init?.headers).get('Content-Type')).toBe('text/plain;charset=UTF-8');
+			expect(JSON.parse(init?.body as string)).toEqual({ context: { targetingKey: 'u' } });
+		});
+
+		it('keeps a user-supplied Content-Type for the bulk body', async () => {
+			const transport = transportFor(() => Response.json({ flags: [] }));
+			await new FlagshipClient({
+				appId: 'app-1',
+				accountId: 'acct-1',
+				publicEvaluations: true,
+				fetchOptions: { headers: { 'content-type': 'application/json' } },
+				fetch: transport,
+			}).evaluateAll({});
+
+			expect(headersOf(transport).get('Content-Type')).toBe('application/json');
+		});
+
+		it('keeps application/json for the bulk body when the option is unset', async () => {
+			const transport = transportFor(() => Response.json({ flags: [] }));
+			await new FlagshipClient({ appId: 'app-1', accountId: 'acct-1', fetch: transport }).evaluateAll({});
+
+			expect(headersOf(transport).get('Content-Type')).toBe('application/json');
+		});
+
+		it('parses a 200 response identically to the authenticated route', async () => {
+			const body = { ...okBody };
+			const publicClient = new FlagshipClient({
+				appId: 'a',
+				accountId: 'b',
+				publicEvaluations: true,
+				fetch: transportFor(() => Response.json(body)),
+			});
+			const privateClient = new FlagshipClient({ appId: 'a', accountId: 'b', fetch: transportFor(() => Response.json(body)) });
+
+			expect(await publicClient.evaluate('f', {})).toEqual(await privateClient.evaluate('f', {}));
+			expect(await publicClient.evaluate('f', {})).toEqual(body);
+		});
+	});
+
+	describe('errors', () => {
+		const make = (response: () => Response, retries = 3) => {
+			const transport = transportFor(response);
+			const client = new FlagshipClient({ appId: 'a', accountId: 'b', publicEvaluations: true, fetch: transport, retries, retryDelay: 0 });
+			return { transport, client };
+		};
+
+		it('does not retry a 401 and exposes it as a non-retryable error', async () => {
+			const { transport, client } = make(() => Response.json({ success: false, error: 'Unauthorized' }, { status: 401 }));
+
+			const error = await client.evaluate('f', {}).catch((error_) => error_);
+
+			expect(transport).toHaveBeenCalledTimes(1);
+			expect(error).toBeInstanceOf(FlagshipError);
+			expect(error.retryable).toBe(false);
+			expect(error.message).toBe('HTTP 401: Unauthorized');
+			expect((error.cause as Response).status).toBe(401);
+			expect(error.errorCode).toBeUndefined();
+		});
+
+		it('does not retry a bulk 401 with an OFREP-shaped body', async () => {
+			const { transport, client } = make(() => Response.json({ errorCode: 'GENERAL', errorDetails: 'Unauthorized' }, { status: 401 }));
+
+			await expect(client.evaluateAll({})).rejects.toMatchObject({ retryable: false, message: 'HTTP 401: Unauthorized' });
+			expect(transport).toHaveBeenCalledTimes(1);
+		});
+
+		it.each([400, 413])('does not retry a %i', async (status) => {
+			const { transport, client } = make(() =>
+				Response.json({ success: false, error: 'bad request', errorCode: 'INVALID_CONTEXT' }, { status }),
+			);
+
+			await expect(client.evaluate('f', {})).rejects.toMatchObject({ retryable: false, errorCode: 'INVALID_CONTEXT' });
+			expect(transport).toHaveBeenCalledTimes(1);
+		});
+
+		it('retries a 429 per the existing rules and ignores Retry-After', async () => {
+			vi.useFakeTimers();
+			try {
+				const { transport, client } = make(
+					() =>
+						Response.json(
+							{ success: false, error: 'Too many requests', errorCode: 'GENERAL' },
+							{ status: 429, headers: { 'Retry-After': '60' } },
+						),
+					2,
+				);
+				const settled = client.evaluate('f', {}).catch((error_) => error_);
+
+				// retryDelay is 0, so a 60s Retry-After must not be waited for.
+				await vi.advanceTimersByTimeAsync(1000);
+				const error = await settled;
+
+				expect(transport).toHaveBeenCalledTimes(3);
+				expect(error).toMatchObject({ retryable: true, errorCode: 'GENERAL', message: 'HTTP 429: Too many requests' });
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it('retries a bulk 429 with an evaluate-style body and ignores Retry-After', async () => {
+			vi.useFakeTimers();
+			try {
+				const { transport, client } = make(
+					() =>
+						Response.json(
+							{ success: false, error: 'Too many requests', errorCode: 'GENERAL' },
+							{ status: 429, headers: { 'Retry-After': '60' } },
+						),
+					2,
+				);
+				const settled = client.evaluateAll({}).catch((error_) => error_);
+
+				// retryDelay is 0, so a 60s Retry-After must not be waited for.
+				await vi.advanceTimersByTimeAsync(1000);
+				const error = await settled;
+
+				expect(transport).toHaveBeenCalledTimes(3);
+				expect(error).toMatchObject({ retryable: true, errorCode: 'GENERAL', message: 'HTTP 429: Too many requests' });
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it('reads error and errorCode from a bulk 503 with an evaluate-style body', async () => {
+			const { transport, client } = make(
+				() => Response.json({ success: false, error: 'Rate limiter unavailable', errorCode: 'GENERAL' }, { status: 503 }),
+				0,
+			);
+
+			const error = await client.evaluateAll({}).catch((error_) => error_);
+
+			expect(transport).toHaveBeenCalledTimes(1);
+			expect(error).toMatchObject({
+				retryable: true,
+				errorCode: 'GENERAL',
+				message: 'HTTP 503: Rate limiter unavailable',
+			});
+		});
+	});
+});

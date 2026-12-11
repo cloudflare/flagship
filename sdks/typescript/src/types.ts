@@ -66,16 +66,29 @@ export interface FlagshipProviderOptions {
 	 * the explicit header takes precedence and `authToken` is ignored for
 	 * that header slot.
 	 *
+	 * Not allowed with `publicEvaluations`, which never sends credentials.
+	 *
 	 * @example
 	 * { appId: 'app-abc123', accountId: 'my-account', authToken: 'my-secret-token' }
 	 */
 	authToken?: string;
 
 	/**
+	 * Evaluate without credentials against the public routes. Only flags with
+	 * `public: true` can be evaluated. A 401 from a public route means the flag
+	 * was not found or is not public. Incompatible with `authToken`,
+	 * `localEvaluation` and `binding`. With `endpoint`, the path must end in
+	 * `/public/evaluate`.
+	 * @default false
+	 */
+	publicEvaluations?: boolean;
+
+	/**
 	 * Custom fetch options applied to every request (e.g. custom headers).
 	 * Headers provided here are merged with any headers derived from other
 	 * options (e.g. `authToken`), with values in `fetchOptions.headers`
-	 * taking precedence.
+	 * taking precedence. With `publicEvaluations`, any `Authorization` header
+	 * here is dropped and `credentials` defaults to `'omit'`.
 	 *
 	 * A `signal` provided here is merged with the request timeout and with any
 	 * per-call signal — it is never dropped.

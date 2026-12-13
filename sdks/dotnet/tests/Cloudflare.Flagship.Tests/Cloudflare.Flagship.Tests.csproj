@@ -10,5 +10,7 @@
     <PackageReference Include="xunit.v3.mtp-off" Version="4.0.4" />
     <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2" PrivateAssets="all" />
     <ProjectReference Include="../../src/Cloudflare.Flagship.OpenFeature/Cloudflare.Flagship.OpenFeature.csproj" />
+    <!-- Shared local-evaluation conformance vectors, also run by the other SDKs. -->
+    <None Include="../../../../spec/local-evaluation/cases.json" Link="cases.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

@@ -4,7 +4,7 @@
 
 Cloudflare Flagship SDKs — OpenFeature-compatible SDKs for Cloudflare's Flagship feature flag platform.
 
-This is a **pnpm monorepo** with SDKs organized by implementation language under `sdks/<language>/`. The TypeScript SDK is the recommended SDK, especially for Cloudflare Workers because it supports the native Flagship Workers binding. The Python, Go, and Rust SDKs support HTTP evaluation and local evaluation, but not the Workers binding.
+This is a **pnpm monorepo** with SDKs organized by implementation language under `sdks/<language>/`. The TypeScript SDK is the recommended SDK, especially for Cloudflare Workers because it supports the native Flagship Workers binding. The Python, Go, Rust, and .NET SDKs support HTTP evaluation and local evaluation, but not the Workers binding.
 
 ## Repository Structure
 
@@ -43,6 +43,12 @@ sdks/
     Cargo.toml       # Crate metadata, features, and MSRV
     Cargo.lock       # Rust dependency lockfile
 
+  dotnet/            # Cloudflare.Flagship + Cloudflare.Flagship.OpenFeature (NuGet) — C# 10 client and OpenFeature provider (HTTP and local evaluation)
+    src/             # Core client and local evaluator; OpenFeature provider in its own package
+    tests/           # xUnit v3 tests, including the shared local-evaluation vectors
+    examples/        # Remote and local OpenFeature examples
+    package.json     # Private Changesets package; Directory.Build.props reads its version
+
 .changeset/          # Changeset config and pending changesets
 .github/             # CI workflows (pull-request, release, publish-pypi, bonk, semgrep), issue templates
 ```
@@ -68,7 +74,7 @@ Run from the repo root:
 | `pnpm run format`    | Format all files with oxfmt                        |
 | `pnpm run typecheck` | TypeScript type checking across packages           |
 
-Root pnpm commands cover the repo-level TypeScript/JavaScript workspace. Python, Go, and Rust checks are run separately from their SDK directories.
+Root pnpm commands cover the repo-level TypeScript/JavaScript workspace. Python, Go, Rust, and .NET checks are run separately from their SDK directories.
 
 Package-level (run from `sdks/typescript/`):
 
@@ -105,6 +111,14 @@ Rust SDK (run from `sdks/rust/`):
 | `cargo clippy --locked --all-targets --all-features -- -D warnings` | Run Clippy                   |
 | `cargo test --locked --all-features`                                | Run Rust tests               |
 | `cargo publish --dry-run --locked`                                  | Package and verify the crate |
+
+.NET SDK (run from `sdks/dotnet/`):
+
+| Command                                            | What it does                    |
+| -------------------------------------------------- | ------------------------------- |
+| `dotnet format Flagship.sln --verify-no-changes`   | Check C# formatting             |
+| `dotnet test Flagship.sln -c Release`              | Run tests on .NET 8 and .NET 10 |
+| `dotnet pack Flagship.sln -c Release -o artifacts` | Build both NuGet packages       |
 
 ## SDK Architecture
 
@@ -155,6 +169,15 @@ The Rust SDK is published to crates.io as `cloudflare-flagship` and supports HTT
 - `FlagshipServerProvider` implements the `open-feature` 0.3 `FeatureProvider` trait, with remote, cached, and local evaluation.
 - `open-feature` 0.3 has no provider initialization, shutdown, or event callbacks and never passes a default value to the provider. Local providers are started and stopped explicitly, and disabled flags resolve to the served value.
 - Native Cloudflare Workers binding mode is not available in Rust.
+
+### .NET
+
+The .NET SDK is published to nuget.org as `Cloudflare.Flagship` (no dependencies) and `Cloudflare.Flagship.OpenFeature`, written in C# 10 for .NET 8 and .NET 10.
+
+- `FlagshipClient` handles endpoint construction, auth headers, retries, timeouts, response parsing, definitions download, and static in-process evaluation (`EvaluateLocally`).
+- `FlagshipServerProvider` implements the OpenFeature .NET `FeatureProvider`. With `LocalEvaluation` enabled, it downloads definitions in `InitializeAsync`, evaluates in-process, and refreshes definitions in the background.
+- Publication to nuget.org runs from `publish-nuget.yml` and is skipped until the `NUGET_API_KEY` secret is configured. See `sdks/dotnet/PUBLISHING.md`.
+- Native Cloudflare Workers binding mode is not available in .NET.
 
 ## Code Standards
 
@@ -278,6 +301,7 @@ Changesets should remain the only release intent file. Do not add release-please
 - **Python:** format, lint, typecheck, test, build.
 - **Go:** format, vet, test.
 - **Rust:** format, Clippy, tests across TLS feature sets, docs, and a publish dry run on stable, plus check and test on the 1.88 MSRV.
+- **.NET:** format, tests on .NET 8 and .NET 10, and NuGet packing.
 
 A `CI Success` aggregator job depends on all of the above and is the single required status check for branch protection on `main`.
 
@@ -294,6 +318,7 @@ Publishing is split across two workflows; `pull-request.yml` is the source of tr
 - For Python SDK changes, also run `uv run ruff format --check .`, `uv run ruff check .`, `uv run --group dev ty check`, and `uv run --group dev pytest` from `sdks/python/`
 - For Go SDK changes, also run `gofmt`, `go vet ./...`, and `go test ./...` from `sdks/go/`
 - For Rust SDK changes, also run `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, and `cargo test --locked --all-features` from `sdks/rust/`
+- For .NET SDK changes, also run `dotnet format Flagship.sln --verify-no-changes` and `dotnet test Flagship.sln -c Release` from `sdks/dotnet/`
 - Keep OpenFeature peer dependencies optional
 - Use `import type` for type-only imports
 

@@ -10,6 +10,7 @@ public enum FlagshipErrorCode
     NetworkError,
     TimeoutError,
     ParseError,
+    ProviderNotReady,
     General
 }
 
@@ -19,11 +20,15 @@ public sealed class FlagshipException : Exception
     public FlagshipErrorCode Code { get; }
     public HttpStatusCode? StatusCode { get; }
 
+    /// <summary>The OpenFeature-style errorCode from an HTTP error body, such as FLAG_NOT_FOUND, when present.</summary>
+    public string? ServerErrorCode { get; }
+
     public FlagshipException(FlagshipErrorCode code, string message,
-        HttpStatusCode? statusCode = null, Exception? innerException = null)
+        HttpStatusCode? statusCode = null, Exception? innerException = null, string? serverErrorCode = null)
         : base(message, innerException)
     {
         Code = code;
         StatusCode = statusCode;
+        ServerErrorCode = serverErrorCode;
     }
 }

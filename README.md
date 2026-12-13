@@ -152,8 +152,8 @@ The Go SDK supports HTTP evaluation only.
 
 ## .NET (C# 10)
 
-The [.NET SDK](sdks/dotnet) includes a standalone HTTP client and an optional OpenFeature server provider,
-with support for .NET 8 and .NET 10. See its README for local NuGet packaging and the runnable example.
+The [.NET SDK](sdks/dotnet) includes a standalone HTTP client and an optional OpenFeature server provider
+with HTTP and local evaluation, for .NET 8 and .NET 10. See its README for NuGet packaging and the runnable examples.
 
 ## Rust
 

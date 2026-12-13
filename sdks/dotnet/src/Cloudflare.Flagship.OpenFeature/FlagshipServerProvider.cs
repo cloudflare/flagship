@@ -5,14 +5,68 @@ using OpenFeature.Model;
 
 namespace Cloudflare.Flagship.OpenFeature;
 
-/// <summary>OpenFeature server provider using per-evaluation HTTP requests.</summary>
+/// <summary>
+/// OpenFeature server provider. Evaluates with one HTTP request per evaluation, or in-process from
+/// periodically refreshed flag definitions when <see cref="FlagshipOptions.LocalEvaluation"/> is set.
+/// </summary>
 public sealed class FlagshipServerProvider : FeatureProvider, IDisposable
 {
     private readonly FlagshipClient _client;
+    private readonly FlagshipOptions _options;
+    private readonly object _lifecycle = new();
+    private CancellationTokenSource? _refresh;
+    private Task _refreshLoop = Task.CompletedTask;
+    private volatile FlagDefinitions? _definitions;
 
     public FlagshipServerProvider(FlagshipOptions options, HttpClient? httpClient = null)
     {
         _client = new FlagshipClient(options, httpClient);
+        _options = options;
+    }
+
+    /// <summary>In local evaluation mode, downloads definitions (failing initialization on error) and starts refreshing them.</summary>
+    public override async Task InitializeAsync(EvaluationContext context, CancellationToken cancellationToken = default)
+    {
+        if (!_options.LocalEvaluation) return;
+        var definitions = await _client.FetchDefinitionsAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+        lock (_lifecycle)
+        {
+            StopRefresh();
+            _definitions = definitions;
+            _refresh = new CancellationTokenSource();
+            _refreshLoop = RefreshLoopAsync(_refresh.Token);
+        }
+    }
+
+    private async Task RefreshLoopAsync(CancellationToken cancellationToken)
+    {
+        using var timer = new PeriodicTimer(_options.RefreshInterval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            {
+                try
+                {
+                    var updated = await _client.FetchDefinitionsAsync(_definitions?.ETag, cancellationToken).ConfigureAwait(false);
+                    if (updated is not null && !cancellationToken.IsCancellationRequested) _definitions = updated;
+                }
+                catch (Exception ex) when (ex is FlagshipException or ObjectDisposedException)
+                {
+                    // Keep serving the last good snapshot; the next tick retries.
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+    }
+
+    private void StopRefresh()
+    {
+        _refresh?.Cancel();
+        _refresh?.Dispose();
+        _refresh = null;
+        _definitions = null;
     }
 
     public override Metadata GetMetadata() => new("flagship");
@@ -76,15 +130,19 @@ public sealed class FlagshipServerProvider : FeatureProvider, IDisposable
         try
         {
             var attributes = context?.AsDictionary()
-                .ToDictionary(pair => pair.Key, pair => pair.Value.AsObject);
+                .ToDictionary(pair => pair.Key, pair => ToContextValue(pair.Value));
 
-            var response = await _client
-                .EvaluateAsync(flagKey, attributes, cancellationToken)
-                .ConfigureAwait(false);
+            var response = _options.LocalEvaluation
+                ? EvaluateLocally(flagKey, attributes)
+                : await _client.EvaluateAsync(flagKey, attributes, cancellationToken).ConfigureAwait(false);
+
+            var metadata = response.Metadata is null
+                ? null
+                : new ImmutableMetadata(response.Metadata.ToDictionary(pair => pair.Key, pair => pair.Value));
 
             if (response.Reason == Reason.Disabled)
             {
-                return new ResolutionDetails<T>(flagKey, defaultValue, reason: Reason.Disabled);
+                return new ResolutionDetails<T>(flagKey, defaultValue, reason: Reason.Disabled, flagMetadata: metadata);
             }
 
             T value;
@@ -100,10 +158,11 @@ public sealed class FlagshipServerProvider : FeatureProvider, IDisposable
                     defaultValue,
                     ErrorType.TypeMismatch,
                     Reason.Error,
-                    errorMessage: "Flag value does not match the requested type.");
+                    errorMessage: "Flag value does not match the requested type.",
+                    flagMetadata: metadata);
             }
 
-            return new ResolutionDetails<T>(flagKey, value, reason: response.Reason, variant: response.Variant);
+            return new ResolutionDetails<T>(flagKey, value, reason: response.Reason, variant: response.Variant, flagMetadata: metadata);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -111,12 +170,24 @@ public sealed class FlagshipServerProvider : FeatureProvider, IDisposable
         }
         catch (FlagshipException ex)
         {
-            var error = ex.Code switch
+            var error = ex.ServerErrorCode switch
             {
-                FlagshipErrorCode.FlagNotFound => ErrorType.FlagNotFound,
-                FlagshipErrorCode.InvalidContext => ErrorType.InvalidContext,
-                FlagshipErrorCode.ParseError => ErrorType.ParseError,
-                _ => ErrorType.General
+                "PROVIDER_NOT_READY" => ErrorType.ProviderNotReady,
+                "PROVIDER_FATAL" => ErrorType.ProviderFatal,
+                "FLAG_NOT_FOUND" => ErrorType.FlagNotFound,
+                "PARSE_ERROR" => ErrorType.ParseError,
+                "TYPE_MISMATCH" => ErrorType.TypeMismatch,
+                "TARGETING_KEY_MISSING" => ErrorType.TargetingKeyMissing,
+                "INVALID_CONTEXT" => ErrorType.InvalidContext,
+                not null => ErrorType.General,
+                null => ex.Code switch
+                {
+                    FlagshipErrorCode.FlagNotFound => ErrorType.FlagNotFound,
+                    FlagshipErrorCode.InvalidContext => ErrorType.InvalidContext,
+                    FlagshipErrorCode.ParseError => ErrorType.ParseError,
+                    FlagshipErrorCode.ProviderNotReady => ErrorType.ProviderNotReady,
+                    _ => ErrorType.General
+                }
             };
 
             return new ResolutionDetails<T>(flagKey, defaultValue, error, Reason.Error, errorMessage: ex.Message);
@@ -131,6 +202,21 @@ public sealed class FlagshipServerProvider : FeatureProvider, IDisposable
                 errorMessage: "Flagship provider has been shut down.");
         }
     }
+
+    private EvaluationResponse EvaluateLocally(string flagKey, IReadOnlyDictionary<string, object?>? attributes)
+    {
+        var definitions = _definitions ?? throw new FlagshipException(
+            FlagshipErrorCode.ProviderNotReady, "Flagship local evaluation is not ready: definitions have not been loaded.");
+
+        return FlagshipClient.EvaluateLocally(flagKey, definitions, attributes, _options.AccountId!);
+    }
+
+    private static object? ToContextValue(Value value) => value switch
+    {
+        { IsStructure: true } => value.AsStructure!.AsDictionary().ToDictionary(pair => pair.Key, pair => ToContextValue(pair.Value)),
+        { IsList: true } => value.AsList!.Select(ToContextValue).ToList(),
+        _ => value.AsObject
+    };
 
     private static int ToInteger(JsonElement value)
     {
@@ -165,12 +251,28 @@ public sealed class FlagshipServerProvider : FeatureProvider, IDisposable
         _ => throw new FormatException()
     };
 
-    public override Task ShutdownAsync(CancellationToken cancellationToken = default)
+    public override async Task ShutdownAsync(CancellationToken cancellationToken = default)
     {
-        Dispose();
+        Task loop;
 
-        return Task.CompletedTask;
+        lock (_lifecycle)
+        {
+            StopRefresh();
+            loop = _refreshLoop;
+        }
+
+        await loop.ConfigureAwait(false);
+        Dispose();
+        _definitions = null; // A refresh that finished during shutdown must not revive the snapshot.
     }
 
-    public void Dispose() => _client.Dispose();
+    public void Dispose()
+    {
+        lock (_lifecycle)
+        {
+            StopRefresh();
+        }
+
+        _client.Dispose();
+    }
 }

@@ -2,4 +2,7 @@
   <PropertyGroup>
     <Description>HTTP evaluation client for Cloudflare Flagship feature flags.</Description>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Cloudflare.Flagship.Tests" />
+  </ItemGroup>
 </Project>

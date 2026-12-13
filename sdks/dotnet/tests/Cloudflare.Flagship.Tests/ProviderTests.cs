@@ -191,7 +191,7 @@ public sealed class ProviderTests
         using var provider = new FlagshipServerProvider(ClientTests.Options, http);
 
         var context = EvaluationContext.Builder()
-            .Set("nested", new Value(Structure.Empty))
+            .Set("nested", new Value(new Structure(new Dictionary<string, Value> { ["score"] = new Value(double.NaN) })))
             .Build();
 
         var result = await provider.ResolveBooleanValueAsync(
@@ -211,6 +211,195 @@ public sealed class ProviderTests
 
         Assert.Equal(ErrorType.ProviderNotReady, afterShutdown.ErrorType);
         Assert.Equal(0, handler.Calls);
+    }
+
+    [Fact]
+    public async Task StructuredContextIsPostedAndMetadataBecomesFlagMetadata()
+    {
+        using var handler = new TestHandler(async (request, token) =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            using var body = System.Text.Json.JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            var user = body.RootElement.GetProperty("context").GetProperty("user");
+
+            Assert.Equal("pro", user.GetProperty("plan").GetString());
+            Assert.Equal("a", user.GetProperty("tags")[0].GetString());
+
+            return TestHandler.Json(
+                "{\"flagKey\":\"flag\",\"value\":true,\"reason\":\"STATIC\",\"metadata\":{\"team\":\"web\",\"tier\":2}}");
+        });
+        using var http = new HttpClient(handler);
+        using var provider = new FlagshipServerProvider(ClientTests.Options, http);
+
+        var context = EvaluationContext.Builder()
+            .Set("user", new Value(new Structure(new Dictionary<string, Value>
+            {
+                ["plan"] = new Value("pro"),
+                ["tags"] = new Value(new List<Value> { new("a") })
+            })))
+            .Build();
+
+        var result = await provider.ResolveBooleanValueAsync(
+            "flag",
+            false,
+            context,
+            cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.True(result.Value);
+        Assert.Equal(Reason.Static, result.Reason);
+        Assert.Equal("web", result.FlagMetadata!.GetString("team"));
+        Assert.Equal(2, result.FlagMetadata.GetInt("tier"));
+    }
+
+    [Theory]
+    [InlineData("TYPE_MISMATCH", ErrorType.TypeMismatch)]
+    [InlineData("TARGETING_KEY_MISSING", ErrorType.TargetingKeyMissing)]
+    [InlineData("PROVIDER_NOT_READY", ErrorType.ProviderNotReady)]
+    [InlineData("SOMETHING_NEW", ErrorType.General)]
+    public async Task MapsServerErrorCodes(string code, ErrorType expected)
+    {
+        using var handler = new TestHandler((_, _) => Task.FromResult(
+            TestHandler.Json($"{{\"errorCode\":\"{code}\"}}", HttpStatusCode.NotFound)));
+        using var http = new HttpClient(handler);
+        using var provider = new FlagshipServerProvider(ClientTests.Options, http);
+
+        var result = await provider.ResolveBooleanValueAsync(
+            "flag",
+            false,
+            cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal(expected, result.ErrorType);
+    }
+
+    private const string Definitions =
+        "{\"flags\":{\"rollout\":{\"key\":\"rollout\",\"enabled\":true,\"default_variation\":\"off\",\"variations\":{\"off\":\"control\",\"on\":\"treatment\"},\"metadata\":{\"team\":\"growth\"},\"rules\":[{\"conditions\":[{\"attribute\":\"user.plan\",\"operator\":\"equals\",\"value\":\"pro\"}],\"serve_variation\":\"on\"}]},\"disabled\":{\"key\":\"disabled\",\"enabled\":false,\"default_variation\":\"off\",\"variations\":{\"off\":false}},\"broken\":{\"key\":\"broken\",\"enabled\":true,\"default_variation\":\"missing\",\"variations\":{},\"rules\":[]}}}";
+
+    private static FlagshipOptions LocalOptions => ClientTests.Options with
+    {
+        AccountId = "account",
+        LocalEvaluation = true,
+        RefreshInterval = TimeSpan.FromMilliseconds(20)
+    };
+
+    [Fact]
+    public async Task LocalEvaluationResolvesFromDownloadedDefinitions()
+    {
+        var conditionalRequests = 0;
+
+        using var handler = new TestHandler((request, _) =>
+        {
+            Assert.Equal("https://example.com/definitions", request.RequestUri!.AbsoluteUri);
+
+            if (request.Headers.IfNoneMatch.Count > 0)
+            {
+                Interlocked.Increment(ref conditionalRequests);
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotModified));
+            }
+
+            var response = TestHandler.Json(Definitions);
+            response.Headers.ETag = new System.Net.Http.Headers.EntityTagHeaderValue("\"v1\"");
+
+            return Task.FromResult(response);
+        });
+
+        using var http = new HttpClient(handler);
+        var api = OpenFeatureFactory.CreateIsolated();
+
+        await api.SetProviderAsync(new FlagshipServerProvider(LocalOptions, http), TestContext.Current.CancellationToken);
+
+        try
+        {
+            var client = api.GetClient();
+            var context = EvaluationContext.Builder()
+                .SetTargetingKey("u1")
+                .Set("user", new Value(new Structure(new Dictionary<string, Value> { ["plan"] = new Value("pro") })))
+                .Build();
+
+            var match = await client.GetStringDetailsAsync("rollout", "fallback", context, cancellationToken: TestContext.Current.CancellationToken);
+
+            Assert.Equal("treatment", match.Value);
+            Assert.Equal(Reason.TargetingMatch, match.Reason);
+            Assert.Equal("on", match.Variant);
+            Assert.Equal("growth", match.FlagMetadata!.GetString("team"));
+
+            var miss = await client.GetStringDetailsAsync("rollout", "fallback", cancellationToken: TestContext.Current.CancellationToken);
+
+            Assert.Equal("control", miss.Value);
+            Assert.Equal(Reason.Default, miss.Reason);
+
+            var disabled = await client.GetBooleanDetailsAsync("disabled", true, cancellationToken: TestContext.Current.CancellationToken);
+
+            Assert.True(disabled.Value);
+            Assert.Equal(Reason.Disabled, disabled.Reason);
+
+            var missing = await client.GetBooleanDetailsAsync("missing", true, cancellationToken: TestContext.Current.CancellationToken);
+
+            Assert.Equal(ErrorType.FlagNotFound, missing.ErrorType);
+
+            var broken = await client.GetBooleanDetailsAsync("broken", true, cancellationToken: TestContext.Current.CancellationToken);
+
+            Assert.Equal(ErrorType.ParseError, broken.ErrorType);
+
+            for (var i = 0; i < 200 && Volatile.Read(ref conditionalRequests) == 0; i++)
+            {
+                await Task.Delay(10, TestContext.Current.CancellationToken);
+            }
+
+            Assert.True(Volatile.Read(ref conditionalRequests) > 0);
+
+            // A 304 keeps the current snapshot.
+            Assert.Equal("treatment", await client.GetStringValueAsync("rollout", "fallback", context, cancellationToken: TestContext.Current.CancellationToken));
+        }
+        finally
+        {
+            await api.ShutdownAsync();
+        }
+    }
+
+    [Fact]
+    public async Task LocalEvaluationIsNotReadyBeforeInitializationAndFailsInitializationOnError()
+    {
+        using var handler = new TestHandler((_, _) =>
+            Task.FromResult(TestHandler.Json("{}", HttpStatusCode.Forbidden)));
+        using var http = new HttpClient(handler);
+        using var provider = new FlagshipServerProvider(LocalOptions, http);
+
+        var result = await provider.ResolveBooleanValueAsync("flag", true, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal(ErrorType.ProviderNotReady, result.ErrorType);
+        Assert.Equal(0, handler.Calls);
+
+        await Assert.ThrowsAsync<FlagshipException>(
+            () => provider.InitializeAsync(EvaluationContext.Empty, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task FailedDefinitionsDownloadPutsOfficialClientInErrorState()
+    {
+        using var handler = new TestHandler((_, _) =>
+            Task.FromResult(TestHandler.Json("{}", HttpStatusCode.Forbidden)));
+        using var http = new HttpClient(handler);
+        var api = OpenFeatureFactory.CreateIsolated();
+
+        await api.SetProviderAsync(new FlagshipServerProvider(LocalOptions, http), TestContext.Current.CancellationToken);
+
+        try
+        {
+            var client = api.GetClient();
+
+            Assert.Equal(ProviderStatus.Error, client.ProviderStatus);
+
+            var result = await client.GetBooleanDetailsAsync("flag", true, cancellationToken: TestContext.Current.CancellationToken);
+
+            Assert.True(result.Value);
+            Assert.Equal(Reason.Error, result.Reason);
+            Assert.NotEqual(ErrorType.None, result.ErrorType);
+        }
+        finally
+        {
+            await api.ShutdownAsync();
+        }
     }
 
     [Fact]

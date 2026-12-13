@@ -61,7 +61,6 @@ public sealed class ClientTests
             Assert.Contains("amount=1.25", query);
             Assert.Contains("active=true", query);
             Assert.Contains("date=2026-01-02T03%3A04%3A05.0000000Z", query);
-            Assert.DoesNotContain("missing", query);
             Assert.DoesNotContain("attacker", query);
             Assert.Equal("Bearer dynamic", request.Headers.Authorization!.ToString());
             Assert.Equal("yes", Assert.Single(request.Headers.GetValues("X-Custom")));
@@ -97,7 +96,6 @@ public sealed class ClientTests
                 ["amount"] = 1.25,
                 ["active"] = true,
                 ["date"] = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc),
-                ["missing"] = null,
                 ["flagKey"] = "attacker"
             }, TestContext.Current.CancellationToken);
 
@@ -179,13 +177,20 @@ public sealed class ClientTests
     }
 
     [Fact]
-    public async Task RejectsComplexAndNonFiniteContextBeforeSending()
+    public async Task RejectsUnsupportedAndNonFiniteContextBeforeSending()
     {
         using var handler = new TestHandler((_, _) => Task.FromResult(TestHandler.Json(Success)));
         using var http = new HttpClient(handler);
         using var client = new FlagshipClient(Options, http);
 
-        foreach (var value in new object[] { new[] { 1 }, new { plan = "pro" }, double.NaN, double.PositiveInfinity })
+        foreach (var value in new object[]
+        {
+            new { plan = "pro" },
+            double.NaN,
+            double.PositiveInfinity,
+            new Dictionary<string, object?> { ["nested"] = new List<object?> { float.NaN } },
+            new Dictionary<int, string> { [1] = "numeric key" }
+        })
         {
             var error = await Assert.ThrowsAsync<FlagshipException>(
                 () => client.EvaluateAsync(
@@ -197,6 +202,154 @@ public sealed class ClientTests
         }
 
         Assert.Equal(0, handler.Calls);
+    }
+
+    [Fact]
+    public async Task StructuredOrNullContextIsSentAsJsonBody()
+    {
+        using var handler = new TestHandler(async (request, token) =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal("https://example.com/evaluate", request.RequestUri!.AbsoluteUri);
+            Assert.Equal("application/json", request.Content!.Headers.ContentType!.MediaType);
+
+            var body = await request.Content.ReadAsStringAsync(token);
+
+            Assert.Equal(
+                "{\"flagKey\":\"flag\",\"context\":{\"targetingKey\":\"u1\",\"user\":{\"plan\":\"pro\",\"tags\":[\"a\",1]},\"missing\":null}}",
+                body);
+
+            return TestHandler.Json(Success);
+        });
+
+        using var http = new HttpClient(handler);
+        using var client = new FlagshipClient(Options, http);
+
+        var response = await client.EvaluateAsync("flag", new Dictionary<string, object?>
+        {
+            ["targetingKey"] = "u1",
+            ["user"] = new Dictionary<string, object?> { ["plan"] = "pro", ["tags"] = new object[] { "a", 1 } },
+            ["missing"] = null
+        }, TestContext.Current.CancellationToken);
+
+        Assert.True(response.Value.GetBoolean());
+    }
+
+    [Fact]
+    public async Task ReadsPrimitiveMetadataAndDropsTheRest()
+    {
+        using var handler = new TestHandler((_, _) => Task.FromResult(TestHandler.Json(
+            "{\"flagKey\":\"flag\",\"value\":true,\"metadata\":{\"team\":\"web\",\"tier\":2,\"ratio\":0.5,\"beta\":true,\"nested\":{},\"none\":null}}")));
+        using var http = new HttpClient(handler);
+        using var client = new FlagshipClient(Options, http);
+
+        var response = await client.EvaluateAsync("flag", cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal(new Dictionary<string, object> { ["team"] = "web", ["tier"] = 2, ["ratio"] = 0.5, ["beta"] = true }, response.Metadata);
+    }
+
+    [Theory]
+    [InlineData("{\"flagKey\":\"flag\",\"value\":true}")]
+    [InlineData("{\"flagKey\":\"flag\",\"value\":true,\"metadata\":\"bad\"}")]
+    public async Task MissingOrMalformedMetadataIsNull(string json)
+    {
+        using var handler = new TestHandler((_, _) => Task.FromResult(TestHandler.Json(json)));
+        using var http = new HttpClient(handler);
+        using var client = new FlagshipClient(Options, http);
+
+        var response = await client.EvaluateAsync("flag", cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Null(response.Metadata);
+    }
+
+    [Fact]
+    public async Task ExposesServerErrorCodeWithoutCopyingTheBody()
+    {
+        using var handler = new TestHandler((_, _) => Task.FromResult(TestHandler.Json(
+            "{\"errorCode\":\"TYPE_MISMATCH\",\"errorDetails\":\"secret\"}", HttpStatusCode.UnprocessableEntity)));
+        using var http = new HttpClient(handler);
+        using var client = new FlagshipClient(Options, http);
+
+        var error = await Assert.ThrowsAsync<FlagshipException>(
+            () => client.EvaluateAsync("flag", cancellationToken: TestContext.Current.CancellationToken));
+
+        Assert.Equal("TYPE_MISMATCH", error.ServerErrorCode);
+        Assert.DoesNotContain("secret", error.Message);
+    }
+
+    [Fact]
+    public void DerivesDefinitionsEndpointAndValidatesLocalEvaluation()
+    {
+        using var byApp = new FlagshipClient(new FlagshipOptions { AccountId = "acc", AppId = "app" });
+        Assert.Equal("https://api.cloudflare.com/client/v4/accounts/acc/flagship/apps/app/definitions", byApp.DefinitionsEndpoint!.AbsoluteUri);
+
+        using var byEndpoint = new FlagshipClient(Options with { Endpoint = new Uri("https://example.com/x/evaluate/?a=1") });
+        Assert.Equal("https://example.com/x/definitions", byEndpoint.DefinitionsEndpoint!.AbsoluteUri);
+
+        using var custom = new FlagshipClient(Options with { Endpoint = new Uri("https://example.com/flags") });
+        Assert.Null(custom.DefinitionsEndpoint);
+
+        Assert.Throws<ArgumentException>(() => new FlagshipClient(Options with { LocalEvaluation = true }));
+        Assert.Throws<ArgumentException>(() => new FlagshipClient(Options with
+        {
+            Endpoint = new Uri("https://example.com/flags"),
+            AccountId = "acc",
+            LocalEvaluation = true
+        }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FlagshipClient(Options with
+        {
+            AccountId = "acc",
+            LocalEvaluation = true,
+            RefreshInterval = TimeSpan.Zero
+        }));
+    }
+
+    [Fact]
+    public async Task FetchesDefinitionsWithConditionalRequests()
+    {
+        using var handler = new TestHandler((request, _) =>
+        {
+            Assert.Equal("https://example.com/definitions", request.RequestUri!.AbsoluteUri);
+
+            if (request.Headers.IfNoneMatch.Count > 0)
+            {
+                Assert.Equal("\"v1\"", request.Headers.IfNoneMatch.Single().ToString());
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotModified));
+            }
+
+            var response = TestHandler.Json("{\"flags\":{\"flag\":{\"key\":\"flag\"}}}");
+            response.Headers.ETag = new System.Net.Http.Headers.EntityTagHeaderValue("\"v1\"");
+
+            return Task.FromResult(response);
+        });
+
+        using var http = new HttpClient(handler);
+        using var client = new FlagshipClient(Options, http);
+
+        var definitions = await client.FetchDefinitionsAsync(cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal("\"v1\"", definitions!.ETag);
+        Assert.True(definitions.Flags.TryGetProperty("flag", out _));
+        Assert.Null(await client.FetchDefinitionsAsync(definitions.ETag, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public void EvaluatesLocallyWithoutOpenFeature()
+    {
+        using var document = System.Text.Json.JsonDocument.Parse(
+            "{\"flag\":{\"key\":\"flag\",\"enabled\":true,\"default_variation\":\"off\",\"variations\":{\"off\":1,\"on\":2}," +
+            "\"rules\":[{\"conditions\":[{\"attribute\":\"tags\",\"operator\":\"has\",\"value\":\"beta\"}],\"serve_variation\":\"on\"}]}}");
+        var definitions = new FlagDefinitions(document.RootElement.Clone(), null);
+
+        var match = FlagshipClient.EvaluateLocally("flag", definitions, new Dictionary<string, object?> { ["tags"] = new[] { "beta" } }, "acc");
+
+        Assert.Equal(2, match.Value.GetInt32());
+        Assert.Equal("TARGETING_MATCH", match.Reason);
+
+        var error = Assert.Throws<FlagshipException>(() => FlagshipClient.EvaluateLocally("missing", definitions, null, "acc"));
+
+        Assert.Equal(FlagshipErrorCode.FlagNotFound, error.Code);
     }
 
     [Fact]

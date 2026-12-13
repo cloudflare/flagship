@@ -243,8 +243,8 @@ jobs:
       run:
         working-directory: sdks/dotnet
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: |
             8.0.x
@@ -253,7 +253,7 @@ jobs:
       - run: dotnet format Flagship.sln --verify-no-changes --no-restore
       - run: dotnet test Flagship.sln -c Release --no-restore
       - run: dotnet pack Flagship.sln -c Release --no-build -o artifacts
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dotnet-packages
           path: sdks/dotnet/artifacts/*.nupkg

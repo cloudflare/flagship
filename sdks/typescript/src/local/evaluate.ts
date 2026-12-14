@@ -29,6 +29,8 @@ export interface EvalRule {
 	conditions: Array<Condition>;
 	serve_variation: string;
 	rollout?: { percentage: number; attribute?: string };
+	/** When `false`, string, membership and array operators compare case-insensitively. Absent or `true` is case-sensitive. */
+	case_sensitive?: boolean;
 }
 
 export interface EvalFlag {
@@ -122,15 +124,19 @@ function getContextValue(context: EvaluationContext, attribute: string): unknown
 type StringOperator = 'equals' | 'not_equals' | 'contains' | 'starts_with' | 'ends_with';
 type OrderingOperator = 'greater_than' | 'less_than' | 'greater_than_or_equals' | 'less_than_or_equals';
 
-function evaluateStringOperator(operator: StringOperator, attrValue: unknown, target: unknown): boolean {
+function evaluateStringOperator(operator: StringOperator, attrValue: unknown, target: unknown, caseInsensitive: boolean): boolean {
 	if (attrValue === null) {
 		return operator === 'not_equals';
 	}
 	if (!isScalar(attrValue) || !isPrimitive(target)) {
 		return false;
 	}
-	const actual = String(attrValue);
-	const expected = String(target);
+	let actual = String(attrValue);
+	let expected = String(target);
+	if (caseInsensitive) {
+		actual = actual.toLowerCase();
+		expected = expected.toLowerCase();
+	}
 
 	switch (operator) {
 		case 'equals':
@@ -198,7 +204,18 @@ function evaluateOrderingOperator(operator: OrderingOperator, attrValue: unknown
 	}
 }
 
-function containsValue(values: Array<unknown>, target: unknown): boolean {
+// The case-insensitive and default loops are split, rather than sharing a normalizing callback,
+// so the default hot path stays allocation- and closure-free.
+function containsValue(values: Array<unknown>, target: unknown, caseInsensitive: boolean): boolean {
+	if (caseInsensitive) {
+		const expected = String(target).toLowerCase();
+		for (const value of values) {
+			if (value !== null && String(value).toLowerCase() === expected) {
+				return true;
+			}
+		}
+		return false;
+	}
 	const expected = String(target);
 	for (const value of values) {
 		if (value !== null && String(value) === expected) {
@@ -208,7 +225,17 @@ function containsValue(values: Array<unknown>, target: unknown): boolean {
 	return false;
 }
 
-function containsPrimitiveValue(values: Array<unknown>, target: unknown): boolean {
+// Split loops for the same reason as containsValue.
+function containsPrimitiveValue(values: Array<unknown>, target: unknown, caseInsensitive: boolean): boolean {
+	if (caseInsensitive) {
+		const expected = String(target).toLowerCase();
+		for (const value of values) {
+			if (isScalar(value) && String(value).toLowerCase() === expected) {
+				return true;
+			}
+		}
+		return false;
+	}
 	const expected = String(target);
 	for (const value of values) {
 		if (isScalar(value) && String(value) === expected) {
@@ -268,19 +295,19 @@ export function murmurhash3(str: string, seed: number): number {
 	return h >>> 0;
 }
 
-function evaluateCondition(condition: Condition, context: EvaluationContext): boolean {
+function evaluateCondition(condition: Condition, context: EvaluationContext, caseInsensitive: boolean): boolean {
 	if ('logical_operator' in condition) {
 		const { logical_operator, clauses } = condition;
 		if (logical_operator === 'AND') {
 			for (const clause of clauses) {
-				if (!evaluateCondition(clause, context)) {
+				if (!evaluateCondition(clause, context, caseInsensitive)) {
 					return false;
 				}
 			}
 			return true;
 		}
 		for (const clause of clauses) {
-			if (evaluateCondition(clause, context)) {
+			if (evaluateCondition(clause, context, caseInsensitive)) {
 				return true;
 			}
 		}
@@ -299,7 +326,7 @@ function evaluateCondition(condition: Condition, context: EvaluationContext): bo
 		case 'contains':
 		case 'starts_with':
 		case 'ends_with':
-			return evaluateStringOperator(operator, attrValue, target);
+			return evaluateStringOperator(operator, attrValue, target, caseInsensitive);
 		case 'greater_than':
 		case 'less_than':
 		case 'greater_than_or_equals':
@@ -316,13 +343,15 @@ function evaluateCondition(condition: Condition, context: EvaluationContext): bo
 			if (!isScalar(attrValue)) {
 				return false;
 			}
-			return operator === 'in' ? containsValue(target, attrValue) : !containsValue(target, attrValue);
+			return operator === 'in' ? containsValue(target, attrValue, caseInsensitive) : !containsValue(target, attrValue, caseInsensitive);
 		case 'has':
 		case 'not_has':
 			if (!Array.isArray(attrValue) || !isPrimitive(target)) {
 				return false;
 			}
-			return operator === 'has' ? containsPrimitiveValue(attrValue, target) : !containsPrimitiveValue(attrValue, target);
+			return operator === 'has'
+				? containsPrimitiveValue(attrValue, target, caseInsensitive)
+				: !containsPrimitiveValue(attrValue, target, caseInsensitive);
 		default:
 			return false;
 	}
@@ -357,10 +386,12 @@ export function evaluateFlag(
 
 	for (let i = 0; i < flagDef.rules.length; i++) {
 		const rule = flagDef.rules[i];
+		// Strict check: only an explicit `false` opts in, so absent, `true`, and malformed values stay case-sensitive.
+		const caseInsensitive = rule.case_sensitive === false;
 		let ruleMatches = true;
 
 		for (const condition of rule.conditions) {
-			if (!evaluateCondition(condition, context)) {
+			if (!evaluateCondition(condition, context, caseInsensitive)) {
 				ruleMatches = false;
 				break;
 			}

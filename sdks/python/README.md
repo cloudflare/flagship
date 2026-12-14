@@ -165,6 +165,8 @@ Notes:
 - `account_id` is always required in local mode, including when `endpoint` is used.
 - With `endpoint`, the URL path must end in `/evaluate` so `/definitions` can be derived.
 - Local evaluations do **not** appear in server-side analytics.
+- Rules with boolean `case_sensitive: false` compare `equals`, `not_equals`, `contains`, `starts_with`, `ends_with`, `in`, `not_in`, `has` and `not_has` conditions case-insensitively. Any other value, or no value, is case-sensitive, and ordering operators and rollout bucketing are unaffected.
+- Case-insensitive matching lowercases both sides like JavaScript `toLowerCase()`, with no full case folding, so `STRASSE` does not match `straße`.
 - Use `set_provider_and_wait` (or call `provider.initialize` yourself) so the first definitions fetch completes before evaluating flags.
 - See [`examples/local_evaluation.py`](examples/local_evaluation.py).
 

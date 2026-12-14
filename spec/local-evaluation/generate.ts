@@ -82,6 +82,7 @@ type EvalFlag = {
 		conditions: Array<unknown>;
 		serve_variation: string;
 		rollout?: { percentage: number; attribute?: string };
+		case_sensitive?: boolean;
 	}>;
 };
 
@@ -636,6 +637,77 @@ cases.push(
 			rules: [{ conditions: [base('x', 'equals', '1')], serve_variation: 'b' }],
 		}),
 		{ x: '1' },
+	),
+);
+
+// --- rule case_sensitive ---
+function caseRule(conditions: Array<unknown>, caseSensitive?: boolean, extra: Partial<EvalFlag['rules'][number]> = {}) {
+	const rule: EvalFlag['rules'][number] = { conditions, serve_variation: 'hit', ...extra };
+	if (caseSensitive !== undefined) {
+		rule.case_sensitive = caseSensitive;
+	}
+	return flag('case', { variations: { none: 'none', hit: 'hit' }, default_variation: 'none', rules: [rule] });
+}
+
+cases.push(
+	caseOf('case-default-sensitive', caseRule([base('email', 'equals', 'Alice@Example.com')]), { email: 'alice@example.com' }),
+	caseOf('case-true-sensitive', caseRule([base('email', 'equals', 'Alice@Example.com')], true), { email: 'alice@example.com' }),
+	caseOf('case-true-exact', caseRule([base('email', 'equals', 'Alice@Example.com')], true), { email: 'Alice@Example.com' }),
+	caseOf('case-false-equals', caseRule([base('email', 'equals', 'Alice@Example.com')], false), { email: 'ALICE@example.COM' }),
+	caseOf('case-false-not-equals-same', caseRule([base('plan', 'not_equals', 'Pro')], false), { plan: 'PRO' }),
+	caseOf('case-false-not-equals-diff', caseRule([base('plan', 'not_equals', 'Pro')], false), { plan: 'free' }),
+	caseOf('case-false-not-equals-null', caseRule([base('plan', 'not_equals', 'Pro')], false), { plan: null }),
+	caseOf('case-false-contains', caseRule([base('ua', 'contains', 'CHROME')], false), { ua: 'Mozilla/5.0 chrome/120' }),
+	caseOf('case-false-starts-with', caseRule([base('path', 'starts_with', '/ADMIN')], false), { path: '/admin/users' }),
+	caseOf('case-false-ends-with', caseRule([base('email', 'ends_with', '@EXAMPLE.COM')], false), { email: 'bob@example.com' }),
+	caseOf('case-false-in', caseRule([base('country', 'in', ['US', 'CA'])], false), { country: 'ca' }),
+	caseOf('case-false-not-in-member', caseRule([base('country', 'not_in', ['US', 'CA'])], false), { country: 'ca' }),
+	caseOf('case-false-not-in-nonmember', caseRule([base('country', 'not_in', ['US', 'CA'])], false), { country: 'mx' }),
+	caseOf('case-sensitive-not-in-member', caseRule([base('country', 'not_in', ['US', 'CA'])]), { country: 'ca' }),
+	caseOf('case-false-in-skips-null', caseRule([base('v', 'in', [null, 'X'])], false), { v: 'null' }),
+	caseOf('case-false-has', caseRule([base('tags', 'has', 'BETA')], false), { tags: ['alpha', 'beta'] }),
+	caseOf('case-false-not-has-member', caseRule([base('tags', 'not_has', 'BETA')], false), { tags: ['beta'] }),
+	caseOf('case-false-not-has-nonmember', caseRule([base('tags', 'not_has', 'BETA')], false), { tags: ['gamma'] }),
+	caseOf('case-false-has-skips-nonscalar', caseRule([base('tags', 'has', 'X')], false), { tags: [['x'], { x: 1 }] }),
+	caseOf('case-false-boolean-string', caseRule([base('flag', 'equals', 'TRUE')], false), { flag: true }),
+	caseOf('case-false-number', caseRule([base('n', 'equals', '1E3')], false), { n: '1e3' }),
+	caseOf(
+		'case-false-nested-and-or',
+		caseRule([and(base('plan', 'equals', 'PRO'), or(base('region', 'equals', 'EU'), base('x', 'equals', 'y')))], false),
+		{
+			plan: 'pro',
+			region: 'eu',
+		},
+	),
+	caseOf('case-false-ordering-unaffected', caseRule([base('v', 'greater_than', 'B')], false), { v: 'a' }),
+	// Lowercasing "Infinity" would make it NaN, so this only matches if ordering skips case folding.
+	caseOf('case-false-ordering-infinity', caseRule([base('v', 'greater_than', '5')], false), { v: 'Infinity' }),
+	caseOf('case-false-unicode-lower', caseRule([base('name', 'equals', 'ÄBC')], false), { name: 'äbc' }),
+	caseOf('case-false-unicode-no-folding', caseRule([base('street', 'equals', 'STRASSE')], false), { street: 'straße' }),
+	// toLowerCase() maps a word-final capital sigma to final ς, so it does not equal medial σ.
+	caseOf('case-false-final-sigma', caseRule([base('word', 'equals', 'ΟΔΟΣ')], false), { word: 'οδοσ' }),
+	caseOf('case-false-final-sigma-match', caseRule([base('word', 'equals', 'ΟΔΟΣ')], false), { word: 'οδος' }),
+	caseOf(
+		'case-false-rollout-bucket-upper',
+		caseRule([base('plan', 'equals', 'PRO')], false, { rollout: { percentage: 50, attribute: 'targetingKey' } }),
+		{ plan: 'pro', targetingKey: 'USER-1' },
+	),
+	caseOf(
+		'case-false-rollout-bucket-lower',
+		caseRule([base('plan', 'equals', 'PRO')], false, { rollout: { percentage: 50, attribute: 'targetingKey' } }),
+		{ plan: 'pro', targetingKey: 'user-1' },
+	),
+	caseOf(
+		'case-false-only-affects-own-rule',
+		flag('case', {
+			variations: { none: 'none', strict: 'strict', loose: 'loose' },
+			default_variation: 'none',
+			rules: [
+				{ conditions: [base('plan', 'equals', 'PRO')], serve_variation: 'strict' },
+				{ conditions: [base('plan', 'equals', 'PRO')], serve_variation: 'loose', case_sensitive: false },
+			],
+		}),
+		{ plan: 'pro' },
 	),
 );
 

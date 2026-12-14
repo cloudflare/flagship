@@ -524,22 +524,38 @@ fn compare_values(actual: &Value, expected: &Value) -> Option<Ordering> {
     cache.compare_values(actual, expected)
 }
 
+/// Lowercases like JavaScript `toLowerCase()` when `case_insensitive`; borrows otherwise.
+///
+/// This is simple lowercasing, not Unicode case folding, so `ß` does not equal `SS`.
+/// Final sigma is handled like JavaScript (`ΣΑΣ` lowercases to `σας`).
+pub(crate) fn fold_case(value: Cow<'_, str>, case_insensitive: bool) -> Cow<'_, str> {
+    if case_insensitive {
+        Cow::Owned(value.to_lowercase())
+    } else {
+        value
+    }
+}
+
 /// `in`/`not_in`: any non-null element string-equals the target.
-pub(crate) fn contains_value(values: &[Value], target: &Value) -> bool {
-    let expected = js_string(target);
+pub(crate) fn contains_value(values: &[Value], target: &Value, case_insensitive: bool) -> bool {
+    let expected = fold_case(js_string(target), case_insensitive);
 
     values
         .iter()
-        .any(|value| !value.is_null() && js_string(value) == expected)
+        .any(|value| !value.is_null() && fold_case(js_string(value), case_insensitive) == expected)
 }
 
 /// `has`/`not_has`: any scalar element string-equals the target.
-pub(crate) fn contains_primitive_value(values: &[Value], target: &Value) -> bool {
-    let expected = js_string(target);
+pub(crate) fn contains_primitive_value(
+    values: &[Value],
+    target: &Value,
+    case_insensitive: bool,
+) -> bool {
+    let expected = fold_case(js_string(target), case_insensitive);
 
     values
         .iter()
-        .any(|value| is_scalar(value) && js_string(value) == expected)
+        .any(|value| is_scalar(value) && fold_case(js_string(value), case_insensitive) == expected)
 }
 
 #[cfg(test)]
@@ -852,11 +868,17 @@ mod tests {
         let values = json!(["US", 1, true, null, ["a", "b"], {"x": 1}]);
         let values = values.as_array().unwrap_or_else(|| unreachable!());
 
-        assert!(contains_value(values, &json!("1")));
-        assert!(contains_value(values, &json!("a,b")));
-        assert!(contains_value(values, &json!("[object Object]")));
-        assert!(!contains_value(values, &Value::Null));
-        assert!(contains_primitive_value(values, &json!("true")));
-        assert!(!contains_primitive_value(values, &json!("a,b")));
+        assert!(contains_value(values, &json!("1"), false));
+        assert!(contains_value(values, &json!("a,b"), false));
+        assert!(contains_value(values, &json!("[object Object]"), false));
+        assert!(!contains_value(values, &Value::Null, false));
+        assert!(contains_primitive_value(values, &json!("true"), false));
+        assert!(!contains_primitive_value(values, &json!("a,b"), false));
+        assert!(!contains_value(values, &json!("us"), false));
+        assert!(contains_value(values, &json!("us"), true));
+        assert!(contains_value(values, &json!("TRUE"), true));
+        assert!(!contains_value(values, &Value::Null, true));
+        assert!(contains_primitive_value(values, &json!("us"), true));
+        assert!(!contains_primitive_value(values, &json!("A,B"), true));
     }
 }

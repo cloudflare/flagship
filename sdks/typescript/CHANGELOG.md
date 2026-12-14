@@ -1,5 +1,11 @@
 # @cloudflare/flagship
 
+## 0.7.2
+
+### Patch Changes
+
+- [#67](https://github.com/cloudflare/flagship/pull/67) [`ef09a0c`](https://github.com/cloudflare/flagship/commit/ef09a0c7eed1b8b5aa00fa0d6b1ed40287f487ae) Thanks [@00z5a](https://github.com/00z5a)! - Local evaluation: parse ISO-8601 timestamps with any number of fractional-second digits on Python 3.10, matching `Date.parse`.
+
 ## 0.7.1
 
 ### Patch Changes

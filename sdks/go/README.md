@@ -132,6 +132,7 @@ Requirements and constraints:
 - `Endpoint`, when set, must end in `/evaluate` so the definitions URL can be derived.
 - Incompatible with `CacheTTL` — there is nothing to cache per evaluation.
 - Local evaluations do **not** appear in server-side analytics.
+- A rule with `case_sensitive: false` compares every condition in that rule, including nested AND/OR clauses, case-insensitively for `equals`, `not_equals`, `contains`, `starts_with`, `ends_with`, `in`, `not_in`, `has` and `not_has`. Both sides are lowercased the way JavaScript `toLowerCase()` does, not with full case folding. Ordering operators and rollout bucketing are unaffected. Absent or `true` means case-sensitive.
 - Init fails (and puts the OpenFeature provider in `ERROR`) if the first definitions fetch fails. Later refresh failures keep the last good snapshot.
 
 See `examples/local` for a full program.

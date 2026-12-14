@@ -8,8 +8,8 @@ use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap, error::Error, fmt};
 use serde_json::{Map, Value};
 
 use super::coercion::{
-    CoercionCache, contains_primitive_value, contains_value, is_primitive, is_scalar, js_number,
-    js_string,
+    CoercionCache, contains_primitive_value, contains_value, fold_case, is_primitive, is_scalar,
+    js_number, js_string,
 };
 use super::murmur::{rollout_bucket, rollout_seed};
 use crate::types::EvaluationReason;
@@ -193,9 +193,10 @@ pub(crate) fn evaluate_flag_with_random<R: BucketRandom + ?Sized>(
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let mut matches = conditions
-            .iter()
-            .all(|condition| evaluate_condition_with_cache(condition, context, &mut coercions));
+        let case_insensitive = rule.get("case_sensitive").and_then(Value::as_bool) == Some(false);
+        let mut matches = conditions.iter().all(|condition| {
+            evaluate_condition_with_cache(condition, context, case_insensitive, &mut coercions)
+        });
         let rollout = parse_rollout(rule.get("rollout"));
         let is_split = rollout.is_some_and(|rollout| rollout.percentage < 100.0);
 
@@ -334,23 +335,34 @@ fn context_value<'a>(context: &'a BTreeMap<String, Value>, attribute: &str) -> C
 
 #[cfg(test)]
 fn evaluate_condition(condition: &Value, context: &BTreeMap<String, Value>) -> bool {
+    evaluate_condition_case(condition, context, false)
+}
+
+#[cfg(test)]
+fn evaluate_condition_case(
+    condition: &Value,
+    context: &BTreeMap<String, Value>,
+    case_insensitive: bool,
+) -> bool {
     let mut coercions = CoercionCache::default();
 
-    evaluate_condition_with_cache(condition, context, &mut coercions)
+    evaluate_condition_with_cache(condition, context, case_insensitive, &mut coercions)
 }
 
 fn evaluate_condition_with_cache(
     condition: &Value,
     context: &BTreeMap<String, Value>,
+    case_insensitive: bool,
     coercions: &mut CoercionCache,
 ) -> bool {
-    evaluate_condition_at_depth(condition, context, 0, coercions)
+    evaluate_condition_at_depth(condition, context, 0, case_insensitive, coercions)
 }
 
 fn evaluate_condition_at_depth(
     condition: &Value,
     context: &BTreeMap<String, Value>,
     group_depth: usize,
+    case_insensitive: bool,
     coercions: &mut CoercionCache,
 ) -> bool {
     let Some(condition) = condition.as_object() else {
@@ -370,10 +382,22 @@ fn evaluate_condition_at_depth(
 
         return match logical_operator.as_str() {
             Some("AND") => clauses.iter().all(|clause| {
-                evaluate_condition_at_depth(clause, context, group_depth + 1, coercions)
+                evaluate_condition_at_depth(
+                    clause,
+                    context,
+                    group_depth + 1,
+                    case_insensitive,
+                    coercions,
+                )
             }),
             Some("OR") => clauses.iter().any(|clause| {
-                evaluate_condition_at_depth(clause, context, group_depth + 1, coercions)
+                evaluate_condition_at_depth(
+                    clause,
+                    context,
+                    group_depth + 1,
+                    case_insensitive,
+                    coercions,
+                )
             }),
             _ => false,
         };
@@ -392,18 +416,23 @@ fn evaluate_condition_at_depth(
 
     match operator {
         "equals" | "not_equals" | "contains" | "starts_with" | "ends_with" => {
-            evaluate_string_operator(operator, actual, target)
+            evaluate_string_operator(operator, actual, target, case_insensitive)
         }
         "greater_than" | "less_than" | "greater_than_or_equals" | "less_than_or_equals" => {
             evaluate_ordering_operator(operator, actual, target, coercions)
         }
-        "in" | "not_in" => evaluate_in_operator(operator, actual, target),
-        "has" | "not_has" => evaluate_has_operator(operator, actual, target),
+        "in" | "not_in" => evaluate_in_operator(operator, actual, target, case_insensitive),
+        "has" | "not_has" => evaluate_has_operator(operator, actual, target, case_insensitive),
         _ => false,
     }
 }
 
-fn evaluate_string_operator(operator: &str, actual: &Value, target: &Value) -> bool {
+fn evaluate_string_operator(
+    operator: &str,
+    actual: &Value,
+    target: &Value,
+    case_insensitive: bool,
+) -> bool {
     if actual.is_null() {
         return operator == "not_equals";
     }
@@ -411,8 +440,8 @@ fn evaluate_string_operator(operator: &str, actual: &Value, target: &Value) -> b
         return false;
     }
 
-    let actual = js_string(actual);
-    let target = js_string(target);
+    let actual = fold_case(js_string(actual), case_insensitive);
+    let target = fold_case(js_string(target), case_insensitive);
 
     match operator {
         "equals" => actual == target,
@@ -443,7 +472,12 @@ fn evaluate_ordering_operator(
     }
 }
 
-fn evaluate_in_operator(operator: &str, actual: &Value, target: &Value) -> bool {
+fn evaluate_in_operator(
+    operator: &str,
+    actual: &Value,
+    target: &Value,
+    case_insensitive: bool,
+) -> bool {
     let Some(target) = target.as_array() else {
         return false;
     };
@@ -454,7 +488,7 @@ fn evaluate_in_operator(operator: &str, actual: &Value, target: &Value) -> bool 
         return false;
     }
 
-    let contained = contains_value(target, actual);
+    let contained = contains_value(target, actual, case_insensitive);
 
     if operator == "in" {
         contained
@@ -463,7 +497,12 @@ fn evaluate_in_operator(operator: &str, actual: &Value, target: &Value) -> bool 
     }
 }
 
-fn evaluate_has_operator(operator: &str, actual: &Value, target: &Value) -> bool {
+fn evaluate_has_operator(
+    operator: &str,
+    actual: &Value,
+    target: &Value,
+    case_insensitive: bool,
+) -> bool {
     let Some(actual) = actual.as_array() else {
         return false;
     };
@@ -471,7 +510,7 @@ fn evaluate_has_operator(operator: &str, actual: &Value, target: &Value) -> bool
         return false;
     }
 
-    let contained = contains_primitive_value(actual, target);
+    let contained = contains_primitive_value(actual, target, case_insensitive);
 
     if operator == "has" {
         contained
@@ -863,6 +902,186 @@ mod tests {
 
         assert!(evaluate_condition(&structured_target, &scalar_context));
         assert!(!evaluate_condition(&scalar_target, &object_context));
+    }
+
+    #[test]
+    fn case_insensitive_mode_lowercases_both_sides_of_every_affected_operator() {
+        let ctx = context(json!({
+            "name": "ÄBC",
+            "n": null,
+            "tags": ["Beta", null, {"x": "ALPHA"}],
+            "flag": true
+        }));
+        let cases = [
+            ("name", "equals", json!("äbc"), true),
+            ("name", "not_equals", json!("äbc"), false),
+            ("name", "contains", json!("Ä"), true),
+            ("name", "starts_with", json!("äB"), true),
+            ("name", "ends_with", json!("bC"), true),
+            ("name", "in", json!(["x", "äBC"]), true),
+            ("name", "not_in", json!(["x", "äBC"]), false),
+            ("tags", "has", json!("BETA"), true),
+            ("tags", "has", json!("alpha"), false),
+            ("tags", "not_has", json!("beta"), false),
+            ("flag", "equals", json!("TRUE"), true),
+            ("n", "not_equals", json!("x"), true),
+            ("n", "equals", json!("null"), false),
+            ("n", "not_in", json!(["x"]), true),
+            ("n", "in", json!(["NULL"]), false),
+        ];
+
+        for (attribute, operator, value, expected) in cases {
+            let condition = json!({"attribute": attribute, "operator": operator, "value": value});
+            assert_eq!(
+                evaluate_condition_case(&condition, &ctx, true),
+                expected,
+                "{attribute} {operator} {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn case_insensitive_mode_does_not_apply_full_case_folding() {
+        let ctx = context(json!({"word": "STRASSE", "greek": "ΣΑΣ"}));
+        let condition = json!({"attribute": "word", "operator": "equals", "value": "straße"});
+        assert!(!evaluate_condition_case(&condition, &ctx, true));
+
+        let condition = json!({"attribute": "greek", "operator": "equals", "value": "σας"});
+        assert!(evaluate_condition_case(&condition, &ctx, true));
+    }
+
+    #[test]
+    fn case_insensitive_mode_keeps_in_skipping_null_entries_and_non_scalar_rejection() {
+        let in_null = json!({"attribute": "x", "operator": "in", "value": [null, "A"]});
+        assert!(!evaluate_condition_case(
+            &in_null,
+            &context(json!({"x": "null"})),
+            true
+        ));
+        assert!(!evaluate_condition_case(
+            &json!({"attribute": "x", "operator": "equals", "value": "a"}),
+            &context(json!({"x": ["A"]})),
+            true
+        ));
+        assert!(!evaluate_condition_case(
+            &json!({"attribute": "x", "operator": "equals", "value": ["a"]}),
+            &context(json!({"x": "A"})),
+            true
+        ));
+    }
+
+    #[test]
+    fn rule_case_sensitive_absent_true_and_non_false_values_stay_case_sensitive() {
+        let ctx = context(json!({"plan": "PRO"}));
+        let condition = json!({"attribute": "plan", "operator": "equals", "value": "pro"});
+        let mut never = || panic!("RNG must not be called");
+        let mut evaluate = |rule_flag: Option<Value>| {
+            let mut rule = json!({"conditions": [condition], "serve_variation": "on"});
+            if let Some(rule_flag) = rule_flag {
+                rule["case_sensitive"] = rule_flag;
+            }
+            evaluate_flag_with_random(&flag_with_rule(&rule), &ctx, "account", &mut never)
+                .unwrap_or_else(|_| unreachable!())
+                .variant
+        };
+
+        assert_eq!(evaluate(None), "off");
+        assert_eq!(evaluate(Some(json!(true))), "off");
+        for malformed in [
+            json!(null),
+            json!("no"),
+            json!("false"),
+            json!(0),
+            json!([]),
+            json!({}),
+        ] {
+            assert_eq!(evaluate(Some(malformed.clone())), "off", "{malformed}");
+        }
+        assert_eq!(evaluate(Some(json!(false))), "on");
+    }
+
+    #[test]
+    fn rule_case_sensitive_applies_to_nested_groups_but_not_ordering_operands() {
+        let mut never = || panic!("RNG must not be called");
+        let rule = json!({
+            "case_sensitive": false,
+            "conditions": [{
+                "logical_operator": "AND",
+                "clauses": [
+                    {"logical_operator": "OR", "clauses": [
+                        {"attribute": "plan", "operator": "equals", "value": "nope"},
+                        {"attribute": "plan", "operator": "starts_with", "value": "p"}
+                    ]},
+                    {"attribute": "age", "operator": "greater_than", "value": "10"}
+                ]
+            }],
+            "serve_variation": "on"
+        });
+        let result = evaluate_flag_with_random(
+            &flag_with_rule(&rule),
+            &context(json!({"plan": "PRO", "age": 11})),
+            "account",
+            &mut never,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(result.variant, "on");
+
+        // "Infinity" is numeric, but a lowercased "infinity" is NaN and would not match.
+        let ordering = json!({"attribute": "v", "operator": "greater_than", "value": "5"});
+        let ctx = context(json!({"v": "Infinity"}));
+        assert!(evaluate_condition_case(&ordering, &ctx, true));
+        assert!(evaluate_condition_case(&ordering, &ctx, false));
+    }
+
+    #[test]
+    fn rule_case_sensitive_false_buckets_rollouts_by_the_raw_attribute() {
+        // With seed("account", "test") and a 50% rollout, the raw and lowercased forms
+        // of these ids land in buckets on opposite sides of 50.
+        // "User-0-ABC": raw bucket ~1.6 (in), lowercased ~98.0 (out).
+        // "User-4-ABC": raw bucket ~92.6 (out), lowercased ~37.4 (in).
+        let mut never = || panic!("RNG must not be called");
+        let mut variant_and_reason = |case_sensitive: bool, id: &str| {
+            let rule = json!({
+                "case_sensitive": case_sensitive,
+                "conditions": [],
+                "rollout": {"percentage": 50, "attribute": "id"},
+                "serve_variation": "on"
+            });
+            let result = evaluate_flag_with_random(
+                &flag_with_rule(&rule),
+                &context(json!({"id": id})),
+                "account",
+                &mut never,
+            )
+            .unwrap_or_else(|_| unreachable!());
+
+            (result.variant, result.reason)
+        };
+        let served = |reason| ("on".to_owned(), reason);
+        let default = ("off".to_owned(), EvaluationReason::DEFAULT);
+
+        for case_sensitive in [false, true] {
+            assert_eq!(
+                variant_and_reason(case_sensitive, "User-0-ABC"),
+                served(EvaluationReason::SPLIT),
+                "case_sensitive={case_sensitive}"
+            );
+            assert_eq!(
+                variant_and_reason(case_sensitive, "user-0-abc"),
+                default,
+                "case_sensitive={case_sensitive}"
+            );
+            assert_eq!(
+                variant_and_reason(case_sensitive, "User-4-ABC"),
+                default,
+                "case_sensitive={case_sensitive}"
+            );
+            assert_eq!(
+                variant_and_reason(case_sensitive, "user-4-abc"),
+                served(EvaluationReason::SPLIT),
+                "case_sensitive={case_sensitive}"
+            );
+        }
     }
 
     #[test]

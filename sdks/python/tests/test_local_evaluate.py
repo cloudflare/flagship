@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -189,3 +190,86 @@ def test_iso_date_truncates_fractional_seconds_like_date_parse() -> None:
     result = evaluate_flag(flag_def, {"t": "2023-01-01T00:00:00.124Z"}, "acct")
     assert result["reason"] == "TARGETING_MATCH"
     assert result["value"] == "hit"
+
+
+# --- rule-level case_sensitive ----------------------------------------------
+
+_UNSET = object()
+
+
+def _case_flag(condition: dict[str, Any], case_sensitive: object = _UNSET) -> dict[str, Any]:
+    rule: dict[str, Any] = {"conditions": [condition], "serve_variation": "hit"}
+    if case_sensitive is not _UNSET:
+        rule["case_sensitive"] = case_sensitive
+    return {
+        "key": "f",
+        "enabled": True,
+        "default_variation": "miss",
+        "variations": {"hit": "hit", "miss": "miss"},
+        "rules": [rule],
+    }
+
+
+def _variant(flag: dict[str, Any], context: dict[str, Any]) -> str:
+    return evaluate_flag(flag, context, "acct")["variant"]
+
+
+def _plan_equals_pro() -> dict[str, Any]:
+    return {"attribute": "plan", "operator": "equals", "value": "Pro"}
+
+
+@pytest.mark.parametrize(
+    ("operator", "target", "hit_value", "miss_value"),
+    [
+        ("equals", "Pro", "pro", "free"),
+        ("not_equals", "Pro", "free", "PRO"),
+        ("contains", "Pro", "super-PRO-plan", "free"),
+        ("starts_with", "Pro", "PROfessional", "free"),
+        ("ends_with", "Pro", "super-PRO", "free"),
+        ("in", ["Pro", "Team"], "TEAM", "free"),
+        ("not_in", ["Pro", "Team"], "free", "TEAM"),
+        ("has", "Pro", ["free", "PRO"], ["free"]),
+        ("not_has", "Pro", ["free"], ["free", "PRO"]),
+    ],
+)
+def test_case_sensitive_false_operators_in_nested_group(
+    operator: str, target: object, hit_value: object, miss_value: object
+) -> None:
+    condition = {
+        "logical_operator": "AND",
+        "clauses": [
+            {
+                "logical_operator": "OR",
+                "clauses": [
+                    {"attribute": "plan", "operator": operator, "value": target},
+                    {"attribute": "never", "operator": "equals", "value": "x"},
+                ],
+            },
+            {"attribute": "region", "operator": "equals", "value": "EU"},
+        ],
+    }
+    flag = _case_flag(condition, False)
+    assert _variant(flag, {"plan": hit_value, "region": "EU"}) == "hit"
+    assert _variant(flag, {"plan": miss_value, "region": "EU"}) == "miss"
+
+
+@pytest.mark.parametrize("malformed", [0, 1, None, "false", "False", [], {}, 0.0])
+def test_non_boolean_case_sensitive_stays_case_sensitive(malformed: object) -> None:
+    """Only the boolean ``False`` opts out; ``0`` and other non-booleans must not."""
+    assert _variant(_case_flag(_plan_equals_pro(), malformed), {"plan": "pro"}) == "miss"
+    not_equals = {"attribute": "plan", "operator": "not_equals", "value": "Pro"}
+    assert _variant(_case_flag(not_equals, malformed), {"plan": "pro"}) == "hit"
+
+
+def test_case_sensitive_false_matches_case_insensitively() -> None:
+    condition = _plan_equals_pro()
+    assert _variant(_case_flag(condition, False), {"plan": "pro"}) == "hit"
+    assert _variant(_case_flag(condition, True), {"plan": "pro"}) == "miss"
+    assert _variant(_case_flag(condition), {"plan": "pro"}) == "miss"
+
+
+def test_case_sensitive_false_does_not_case_fold() -> None:
+    strasse = {"attribute": "plan", "operator": "equals", "value": "STRASSE"}
+    assert _variant(_case_flag(strasse, False), {"plan": "straße"}) == "miss"
+    umlaut = {"attribute": "plan", "operator": "equals", "value": "ÄBC"}
+    assert _variant(_case_flag(umlaut, False), {"plan": "äbc"}) == "hit"

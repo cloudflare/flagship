@@ -210,13 +210,16 @@ def _get_context_value(context: dict[str, JsonValue], attribute: str) -> Any:
 _MISSING = object()
 
 
-def _evaluate_string_operator(operator: str, attr_value: Any, target: Any) -> bool:
+def _evaluate_string_operator(operator: str, attr_value: Any, target: Any, *, case_insensitive: bool = False) -> bool:
     if attr_value is None:
         return operator == "not_equals"
     if not is_scalar(attr_value) or not _is_primitive(target):
         return False
     actual = js_str(attr_value)
     expected = js_str(target)
+    if case_insensitive:
+        actual = actual.lower()
+        expected = expected.lower()
 
     if operator == "equals":
         return actual == expected
@@ -289,23 +292,29 @@ def _evaluate_ordering_operator(operator: str, attr_value: Any, target: Any) -> 
     return False
 
 
-def _contains_value(values: list[Any], target: Any) -> bool:
-    expected = js_str(target)
+def _identity(value: str) -> str:
+    return value
+
+
+def _contains_value(values: list[Any], target: Any, *, case_insensitive: bool = False) -> bool:
+    fold = str.lower if case_insensitive else _identity
+    expected = fold(js_str(target))
     for value in values:
-        if value is not None and js_str(value) == expected:
+        if value is not None and fold(js_str(value)) == expected:
             return True
     return False
 
 
-def _contains_primitive_value(values: list[Any], target: Any) -> bool:
-    expected = js_str(target)
+def _contains_primitive_value(values: list[Any], target: Any, *, case_insensitive: bool = False) -> bool:
+    fold = str.lower if case_insensitive else _identity
+    expected = fold(js_str(target))
     for value in values:
-        if is_scalar(value) and js_str(value) == expected:
+        if is_scalar(value) and fold(js_str(value)) == expected:
             return True
     return False
 
 
-def _evaluate_condition(condition: Any, context: dict[str, JsonValue]) -> bool:
+def _evaluate_condition(condition: Any, context: dict[str, JsonValue], *, case_insensitive: bool = False) -> bool:
     if not isinstance(condition, dict):
         return False
 
@@ -315,9 +324,9 @@ def _evaluate_condition(condition: Any, context: dict[str, JsonValue]) -> bool:
         if not isinstance(clauses, list):
             return False
         if logical_operator == "AND":
-            return all(_evaluate_condition(clause, context) for clause in clauses)
+            return all(_evaluate_condition(clause, context, case_insensitive=case_insensitive) for clause in clauses)
         if logical_operator == "OR":
-            return any(_evaluate_condition(clause, context) for clause in clauses)
+            return any(_evaluate_condition(clause, context, case_insensitive=case_insensitive) for clause in clauses)
         return False
 
     attribute = condition.get("attribute")
@@ -331,7 +340,7 @@ def _evaluate_condition(condition: Any, context: dict[str, JsonValue]) -> bool:
         return False
 
     if operator in ("equals", "not_equals", "contains", "starts_with", "ends_with"):
-        return _evaluate_string_operator(operator, attr_value, target)
+        return _evaluate_string_operator(operator, attr_value, target, case_insensitive=case_insensitive)
     if operator in ("greater_than", "less_than", "greater_than_or_equals", "less_than_or_equals"):
         return _evaluate_ordering_operator(operator, attr_value, target)
     if operator in ("in", "not_in"):
@@ -341,12 +350,12 @@ def _evaluate_condition(condition: Any, context: dict[str, JsonValue]) -> bool:
             return operator == "not_in"
         if not is_scalar(attr_value):
             return False
-        contained = _contains_value(target, attr_value)
+        contained = _contains_value(target, attr_value, case_insensitive=case_insensitive)
         return contained if operator == "in" else not contained
     if operator in ("has", "not_has"):
         if not isinstance(attr_value, list) or not _is_primitive(target):
             return False
-        contained = _contains_primitive_value(attr_value, target)
+        contained = _contains_primitive_value(attr_value, target, case_insensitive=case_insensitive)
         return contained if operator == "has" else not contained
     return False
 
@@ -391,9 +400,12 @@ def evaluate_flag(
         if not isinstance(conditions, list):
             conditions = []
 
+        # Only an explicit JSON ``false`` opts out; ``0``/``null``/strings stay case-sensitive.
+        case_insensitive = rule.get("case_sensitive") is False
+
         rule_matches = True
         for condition in conditions:
-            if not _evaluate_condition(condition, context):
+            if not _evaluate_condition(condition, context, case_insensitive=case_insensitive):
                 rule_matches = False
                 break
 

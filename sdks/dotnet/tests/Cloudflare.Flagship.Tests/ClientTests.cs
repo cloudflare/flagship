@@ -47,7 +47,7 @@ public sealed class ClientTests
         RetryDelay = TimeSpan.Zero
     };
 
-    internal const string Success = "{\"flagKey\":\"flag\",\"value\":true,\"reason\":\"TARGETING_MATCH\",\"variant\":\"on\"}";
+    internal const string Success = """{"flagKey":"flag","value":true,"reason":"TARGETING_MATCH","variant":"on"}""";
 
     [Fact]
     public async Task SerializesContextAndAppliesHeaderPrecedenceWithoutMutatingHttpClient()
@@ -157,10 +157,10 @@ public sealed class ClientTests
     [Theory]
     [InlineData("not json")]
     [InlineData("[]")]
-    [InlineData("{\"flagKey\":\"flag\"}")]
-    [InlineData("{\"flagKey\":\"wrong\",\"value\":true}")]
-    [InlineData("{\"flagKey\":\"flag\",\"value\":true,\"reason\":42}")]
-    [InlineData("{\"flagKey\":\"flag\",\"value\":true,\"variant\":null}")]
+    [InlineData("""{"flagKey":"flag"}""")]
+    [InlineData("""{"flagKey":"wrong","value":true}""")]
+    [InlineData("""{"flagKey":"flag","value":true,"reason":42}""")]
+    [InlineData("""{"flagKey":"flag","value":true,"variant":null}""")]
     public async Task MalformedResponsesAreNotRetried(string json)
     {
         using var handler = new TestHandler((_, _) => Task.FromResult(TestHandler.Json(json)));
@@ -216,7 +216,7 @@ public sealed class ClientTests
             var body = await request.Content.ReadAsStringAsync(token);
 
             Assert.Equal(
-                "{\"flagKey\":\"flag\",\"context\":{\"targetingKey\":\"u1\",\"user\":{\"plan\":\"pro\",\"tags\":[\"a\",1]},\"missing\":null}}",
+                """{"flagKey":"flag","context":{"targetingKey":"u1","user":{"plan":"pro","tags":["a",1]},"missing":null}}""",
                 body);
 
             return TestHandler.Json(Success);
@@ -239,7 +239,7 @@ public sealed class ClientTests
     public async Task ReadsPrimitiveMetadataAndDropsTheRest()
     {
         using var handler = new TestHandler((_, _) => Task.FromResult(TestHandler.Json(
-            "{\"flagKey\":\"flag\",\"value\":true,\"metadata\":{\"team\":\"web\",\"tier\":2,\"ratio\":0.5,\"beta\":true,\"nested\":{},\"none\":null}}")));
+            """{"flagKey":"flag","value":true,"metadata":{"team":"web","tier":2,"ratio":0.5,"beta":true,"nested":{},"none":null}}""")));
         using var http = new HttpClient(handler);
         using var client = new FlagshipClient(Options, http);
 
@@ -249,8 +249,8 @@ public sealed class ClientTests
     }
 
     [Theory]
-    [InlineData("{\"flagKey\":\"flag\",\"value\":true}")]
-    [InlineData("{\"flagKey\":\"flag\",\"value\":true,\"metadata\":\"bad\"}")]
+    [InlineData("""{"flagKey":"flag","value":true}""")]
+    [InlineData("""{"flagKey":"flag","value":true,"metadata":"bad"}""")]
     public async Task MissingOrMalformedMetadataIsNull(string json)
     {
         using var handler = new TestHandler((_, _) => Task.FromResult(TestHandler.Json(json)));
@@ -266,7 +266,7 @@ public sealed class ClientTests
     public async Task ExposesServerErrorCodeWithoutCopyingTheBody()
     {
         using var handler = new TestHandler((_, _) => Task.FromResult(TestHandler.Json(
-            "{\"errorCode\":\"TYPE_MISMATCH\",\"errorDetails\":\"secret\"}", HttpStatusCode.UnprocessableEntity)));
+            """{"errorCode":"TYPE_MISMATCH","errorDetails":"secret"}""", HttpStatusCode.UnprocessableEntity)));
         using var http = new HttpClient(handler);
         using var client = new FlagshipClient(Options, http);
 
@@ -318,7 +318,7 @@ public sealed class ClientTests
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotModified));
             }
 
-            var response = TestHandler.Json("{\"flags\":{\"flag\":{\"key\":\"flag\"}}}");
+            var response = TestHandler.Json("""{"flags":{"flag":{"key":"flag"}}}""");
             response.Headers.ETag = new System.Net.Http.Headers.EntityTagHeaderValue("\"v1\"");
 
             return Task.FromResult(response);
@@ -338,11 +338,17 @@ public sealed class ClientTests
     public void EvaluatesLocallyWithoutOpenFeature()
     {
         using var document = System.Text.Json.JsonDocument.Parse(
-            "{\"flag\":{\"key\":\"flag\",\"enabled\":true,\"default_variation\":\"off\",\"variations\":{\"off\":1,\"on\":2}," +
-            "\"rules\":[{\"conditions\":[{\"attribute\":\"tags\",\"operator\":\"has\",\"value\":\"beta\"}],\"serve_variation\":\"on\"}]}}");
+            """
+            {
+              "flag": {
+                "key": "flag", "enabled": true, "default_variation": "off", "variations": { "off": 1, "on": 2 },
+                "rules": [{ "conditions": [{ "attribute": "tags", "operator": "has", "value": "beta" }], "serve_variation": "on" }]
+              }
+            }
+            """);
         var definitions = new FlagDefinitions(document.RootElement.Clone(), null);
 
-        var match = FlagshipClient.EvaluateLocally("flag", definitions, new Dictionary<string, object?> { ["tags"] = new[] { "beta" } }, "acc");
+        var match = FlagshipClient.EvaluateLocally("flag", definitions, new Dictionary<string, object?> { ["tags"] = (string[])["beta"] }, "acc");
 
         Assert.Equal(2, match.Value.GetInt32());
         Assert.Equal("TARGETING_MATCH", match.Reason);

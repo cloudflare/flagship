@@ -1,6 +1,6 @@
 # Cloudflare Flagship .NET SDK
 
-HTTP and local evaluation for Cloudflare Flagship, written in **C# 10** and targeting **.NET 8 and .NET 10**.
+HTTP and local evaluation for Cloudflare Flagship, written in **C# 14** and targeting **.NET 10 and .NET 11**.
 The optional provider implements the [OpenFeature .NET SDK](https://github.com/open-feature/dotnet-sdk) server interface.
 
 | Package                           | Purpose                                           | Dependencies                |
@@ -111,8 +111,22 @@ var result = await client.EvaluateAsync("dark-mode", new Dictionary<string, obje
 bool enabled = result.Value.GetBoolean();
 ```
 
-The raw client returns the API's JSON value, reason and variant. Its `JsonElement` remains valid after
+The raw client returns the API's JSON value, reason, variant and flag metadata. Its `JsonElement` remains valid after
 the HTTP response is disposed. Unlike the provider, the raw client does not apply caller defaults.
+
+### Public API
+
+| Member                                                     | Purpose                                                                           |
+| ---------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `FlagshipClient.EvaluateAsync(flagKey, context, ct)`       | Remote evaluation; GET with query parameters, or JSON POST for structured context |
+| `FlagshipClient.FetchDefinitionsAsync(etag, ct)`           | Downloads `FlagDefinitions`; returns `null` on `304 Not Modified`                 |
+| `FlagshipClient.EvaluateLocally(flagKey, defs, ctx, acct)` | Static, in-process evaluation with the same results as the server                 |
+| `FlagshipClient.Endpoint` / `DefinitionsEndpoint`          | Resolved evaluate URL, and the definitions URL (`null` when it cannot be derived) |
+| `EvaluationResponse.Metadata`                              | Flag metadata (string, boolean, integer, double entries), or `null`               |
+| `FlagDefinitions(Flags, ETag)`                             | Definitions keyed by flag key, with the ETag for conditional refreshes            |
+| `FlagshipException.ServerErrorCode`                        | `errorCode` from an HTTP error body, such as `FLAG_NOT_FOUND`                     |
+| `FlagshipErrorCode.ProviderNotReady`                       | Local evaluation used before definitions were loaded                              |
+| `FlagshipOptions.LocalEvaluation` / `RefreshInterval`      | Provider local evaluation mode and its background refresh period                  |
 
 ## Configuration
 
@@ -170,7 +184,7 @@ how cancellation is exposed through its own public evaluation methods.
 
 ## Development and release
 
-Install the .NET 10 SDK and .NET 8 runtime, then run from this directory:
+Install the .NET 11 SDK and .NET 10 runtime, then run from this directory:
 
 ```sh
 dotnet restore Flagship.sln
@@ -179,7 +193,7 @@ dotnet test Flagship.sln -c Release
 dotnet pack Flagship.sln -c Release -o artifacts
 ```
 
-`LangVersion` is fixed at `10.0` for every project, including tests and the compiled example.
+`LangVersion` is fixed at `14.0`, the newest version supported on both targets, for every project, including tests and the examples.
 Tests use xUnit v3 with the VSTest adapter, and receive the runner cancellation token.
 CI runs tests on both target frameworks and builds both NuGet packages. HTTP tests use an injected
 message handler; no account credentials are required and they do not contact the live Flagship API.

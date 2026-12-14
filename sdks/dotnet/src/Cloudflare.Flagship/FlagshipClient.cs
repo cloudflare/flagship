@@ -82,7 +82,8 @@ public sealed class FlagshipClient : IDisposable
         Func<HttpRequestMessage> build;
         if (requiresPost)
         {
-            var body = JsonSerializer.SerializeToUtf8Bytes(new Dictionary<string, object?> { ["flagKey"] = flagKey, ["context"] = values });
+            Dictionary<string, object?> payload = new() { ["flagKey"] = flagKey, ["context"] = values };
+            var body = JsonSerializer.SerializeToUtf8Bytes(payload);
             build = () => new HttpRequestMessage(HttpMethod.Post, Endpoint)
             {
                 Content = new ByteArrayContent(body) { Headers = { ContentType = new("application/json") { CharSet = "utf-8" } } }
@@ -90,7 +91,7 @@ public sealed class FlagshipClient : IDisposable
         }
         else
         {
-            var query = new List<string>();
+            List<string> query = [];
             foreach (var (key, value) in values)
             {
                 if (key == "flagKey") continue;
@@ -98,7 +99,7 @@ public sealed class FlagshipClient : IDisposable
             }
             query.Add($"flagKey={Uri.EscapeDataString(flagKey)}");
             // As in the other SDKs, evaluation parameters replace any endpoint query.
-            var uri = new UriBuilder(Endpoint) { Query = string.Join("&", query), Fragment = "" }.Uri;
+            var uri = new UriBuilder(Endpoint) { Query = string.Join('&', query), Fragment = "" }.Uri;
             build = () => new HttpRequestMessage(HttpMethod.Get, uri);
         }
 
@@ -181,10 +182,10 @@ public sealed class FlagshipClient : IDisposable
         try
         {
             using var request = build();
-            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, string> headers = new(StringComparer.OrdinalIgnoreCase);
             if (!string.IsNullOrEmpty(_options.AuthToken)) headers["Authorization"] = $"Bearer {_options.AuthToken}";
             if (_options.Headers is not null)
-                foreach (var header in _options.Headers) headers[header.Key] = header.Value;
+                foreach (var (name, value) in _options.Headers) headers[name] = value;
             if (_options.HeadersFactory is not null)
             {
                 IReadOnlyDictionary<string, string> dynamicHeaders;
@@ -196,9 +197,9 @@ public sealed class FlagshipClient : IDisposable
                 {
                     throw new FlagshipException(FlagshipErrorCode.General, "Headers factory failed.", innerException: ex);
                 }
-                foreach (var header in dynamicHeaders) headers[header.Key] = header.Value;
+                foreach (var (name, value) in dynamicHeaders) headers[name] = value;
             }
-            foreach (var header in headers) request.Headers.Add(header.Key, header.Value);
+            foreach (var (name, value) in headers) request.Headers.Add(name, value);
             using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
             if (allowNotModified && response.StatusCode == HttpStatusCode.NotModified)
                 return parse(response, null);
@@ -271,7 +272,7 @@ public sealed class FlagshipClient : IDisposable
     internal static IReadOnlyDictionary<string, object>? ReadMetadata(JsonElement metadata)
     {
         if (metadata.ValueKind != JsonValueKind.Object) return null;
-        var result = new Dictionary<string, object>();
+        Dictionary<string, object> result = [];
         foreach (var entry in metadata.EnumerateObject())
         {
             object? value = entry.Value.ValueKind switch
@@ -309,7 +310,7 @@ public sealed class FlagshipClient : IDisposable
     /// </summary>
     internal static (Dictionary<string, object?> Values, bool RequiresPost) NormalizeContext(IReadOnlyDictionary<string, object?>? context)
     {
-        var values = new Dictionary<string, object?>();
+        Dictionary<string, object?> values = [];
         var requiresPost = false;
         if (context is null) return (values, false);
         foreach (var (key, value) in context)
@@ -341,7 +342,7 @@ public sealed class FlagshipClient : IDisposable
             case DateTimeOffset date:
                 return date.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
             case IDictionary dictionary:
-                var map = new Dictionary<string, object?>();
+                Dictionary<string, object?> map = [];
                 foreach (DictionaryEntry entry in dictionary)
                 {
                     if (entry.Key is not string key) throw InvalidContext(path);
@@ -350,13 +351,13 @@ public sealed class FlagshipClient : IDisposable
                 structured = true;
                 return map;
             case IEnumerable<KeyValuePair<string, object?>> pairs:
-                var pairMap = new Dictionary<string, object?>();
+                Dictionary<string, object?> pairMap = [];
                 foreach (var (key, item) in pairs)
                     pairMap[key] = NormalizeValue(item, $"{path}.{key}", depth + 1, out _);
                 structured = true;
                 return pairMap;
             case IEnumerable list:
-                var items = new List<object?>();
+                List<object?> items = [];
                 foreach (var item in list)
                     items.Add(NormalizeValue(item, $"{path}[{items.Count}]", depth + 1, out _));
                 structured = true;

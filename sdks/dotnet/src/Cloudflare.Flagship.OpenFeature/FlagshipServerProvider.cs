@@ -9,20 +9,15 @@ namespace Cloudflare.Flagship.OpenFeature;
 /// OpenFeature server provider. Evaluates with one HTTP request per evaluation, or in-process from
 /// periodically refreshed flag definitions when <see cref="FlagshipOptions.LocalEvaluation"/> is set.
 /// </summary>
-public sealed class FlagshipServerProvider : FeatureProvider, IDisposable
+public sealed class FlagshipServerProvider(FlagshipOptions options, HttpClient? httpClient = null)
+    : FeatureProvider, IDisposable
 {
-    private readonly FlagshipClient _client;
-    private readonly FlagshipOptions _options;
-    private readonly object _lifecycle = new();
+    private readonly FlagshipClient _client = new(options, httpClient);
+    private readonly FlagshipOptions _options = options;
+    private readonly Lock _lifecycle = new();
     private CancellationTokenSource? _refresh;
     private Task _refreshLoop = Task.CompletedTask;
     private volatile FlagDefinitions? _definitions;
-
-    public FlagshipServerProvider(FlagshipOptions options, HttpClient? httpClient = null)
-    {
-        _client = new FlagshipClient(options, httpClient);
-        _options = options;
-    }
 
     /// <summary>In local evaluation mode, downloads definitions (failing initialization on error) and starts refreshing them.</summary>
     public override async Task InitializeAsync(EvaluationContext context, CancellationToken cancellationToken = default)

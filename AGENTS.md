@@ -43,7 +43,7 @@ sdks/
     Cargo.toml       # Crate metadata, features, and MSRV
     Cargo.lock       # Rust dependency lockfile
 
-  dotnet/            # Cloudflare.Flagship + Cloudflare.Flagship.OpenFeature (NuGet) — C# 10 client and OpenFeature provider (HTTP and local evaluation)
+  dotnet/            # Cloudflare.Flagship + Cloudflare.Flagship.OpenFeature (NuGet) — C# 14 client and OpenFeature provider (HTTP and local evaluation)
     src/             # Core client and local evaluator; OpenFeature provider in its own package
     tests/           # xUnit v3 tests, including the shared local-evaluation vectors
     examples/        # Remote and local OpenFeature examples
@@ -114,11 +114,11 @@ Rust SDK (run from `sdks/rust/`):
 
 .NET SDK (run from `sdks/dotnet/`):
 
-| Command                                            | What it does                    |
-| -------------------------------------------------- | ------------------------------- |
-| `dotnet format Flagship.sln --verify-no-changes`   | Check C# formatting             |
-| `dotnet test Flagship.sln -c Release`              | Run tests on .NET 8 and .NET 10 |
-| `dotnet pack Flagship.sln -c Release -o artifacts` | Build both NuGet packages       |
+| Command                                            | What it does                     |
+| -------------------------------------------------- | -------------------------------- |
+| `dotnet format Flagship.sln --verify-no-changes`   | Check C# formatting              |
+| `dotnet test Flagship.sln -c Release`              | Run tests on .NET 10 and .NET 11 |
+| `dotnet pack Flagship.sln -c Release -o artifacts` | Build both NuGet packages        |
 
 ## SDK Architecture
 
@@ -172,7 +172,7 @@ The Rust SDK is published to crates.io as `cloudflare-flagship` and supports HTT
 
 ### .NET
 
-The .NET SDK is published to nuget.org as `Cloudflare.Flagship` (no dependencies) and `Cloudflare.Flagship.OpenFeature`, written in C# 10 for .NET 8 and .NET 10.
+The .NET SDK is published to nuget.org as `Cloudflare.Flagship` (no dependencies) and `Cloudflare.Flagship.OpenFeature`, written in C# 14 for .NET 10 and .NET 11.
 
 - `FlagshipClient` handles endpoint construction, auth headers, retries, timeouts, response parsing, definitions download, and static in-process evaluation (`EvaluateLocally`).
 - `FlagshipServerProvider` implements the OpenFeature .NET `FeatureProvider`. With `LocalEvaluation` enabled, it downloads definitions in `InitializeAsync`, evaluates in-process, and refreshes definitions in the background.
@@ -301,7 +301,7 @@ Changesets should remain the only release intent file. Do not add release-please
 - **Python:** format, lint, typecheck, test, build.
 - **Go:** format, vet, test.
 - **Rust:** format, Clippy, tests across TLS feature sets, docs, and a publish dry run on stable, plus check and test on the 1.88 MSRV.
-- **.NET:** format, tests on .NET 8 and .NET 10, and NuGet packing.
+- **.NET:** format, tests on .NET 10 and .NET 11, and NuGet packing.
 
 A `CI Success` aggregator job depends on all of the above and is the single required status check for branch protection on `main`.
 

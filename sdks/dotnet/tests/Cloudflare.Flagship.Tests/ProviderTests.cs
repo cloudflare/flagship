@@ -27,11 +27,11 @@ public sealed class ProviderTests
                 "string" => "\"hello\"",
                 "integer" => "42.0",
                 "double" => "0.25",
-                _ => "{\"items\":[1,true,null,{\"nested\":\"ok\"}]}"
+                _ => """{"items":[1,true,null,{"nested":"ok"}]}"""
             };
 
             return Task.FromResult(TestHandler.Json(
-                $"{{\"flagKey\":\"{key}\",\"value\":{value},\"reason\":\"SPLIT\",\"variant\":\"treatment\"}}"));
+                $$"""{"flagKey":"{{key}}","value":{{value}},"reason":"SPLIT","variant":"treatment"}"""));
         });
 
         using var http = new HttpClient(handler);
@@ -115,7 +115,7 @@ public sealed class ProviderTests
     public async Task IntegerMismatchReturnsDefaultWithoutRounding(string value)
     {
         using var handler = new TestHandler((_, _) =>
-            Task.FromResult(TestHandler.Json($"{{\"flagKey\":\"flag\",\"value\":{value}}}")));
+            Task.FromResult(TestHandler.Json($$"""{"flagKey":"flag","value":{{value}}}""")));
         using var http = new HttpClient(handler);
         using var provider = new FlagshipServerProvider(ClientTests.Options, http);
 
@@ -134,7 +134,7 @@ public sealed class ProviderTests
     {
         using var handler = new TestHandler((_, _) =>
             Task.FromResult(TestHandler.Json(
-                "{\"flagKey\":\"flag\",\"value\":null,\"reason\":\"DISABLED\",\"variant\":\"off\"}")));
+                """{"flagKey":"flag","value":null,"reason":"DISABLED","variant":"off"}""")));
         using var http = new HttpClient(handler);
         using var provider = new FlagshipServerProvider(ClientTests.Options, http);
 
@@ -226,7 +226,7 @@ public sealed class ProviderTests
             Assert.Equal("a", user.GetProperty("tags")[0].GetString());
 
             return TestHandler.Json(
-                "{\"flagKey\":\"flag\",\"value\":true,\"reason\":\"STATIC\",\"metadata\":{\"team\":\"web\",\"tier\":2}}");
+                """{"flagKey":"flag","value":true,"reason":"STATIC","metadata":{"team":"web","tier":2}}""");
         });
         using var http = new HttpClient(handler);
         using var provider = new FlagshipServerProvider(ClientTests.Options, http);
@@ -259,7 +259,7 @@ public sealed class ProviderTests
     public async Task MapsServerErrorCodes(string code, ErrorType expected)
     {
         using var handler = new TestHandler((_, _) => Task.FromResult(
-            TestHandler.Json($"{{\"errorCode\":\"{code}\"}}", HttpStatusCode.NotFound)));
+            TestHandler.Json($$"""{"errorCode":"{{code}}"}""", HttpStatusCode.NotFound)));
         using var http = new HttpClient(handler);
         using var provider = new FlagshipServerProvider(ClientTests.Options, http);
 
@@ -272,7 +272,7 @@ public sealed class ProviderTests
     }
 
     private const string Definitions =
-        "{\"flags\":{\"rollout\":{\"key\":\"rollout\",\"enabled\":true,\"default_variation\":\"off\",\"variations\":{\"off\":\"control\",\"on\":\"treatment\"},\"metadata\":{\"team\":\"growth\"},\"rules\":[{\"conditions\":[{\"attribute\":\"user.plan\",\"operator\":\"equals\",\"value\":\"pro\"}],\"serve_variation\":\"on\"}]},\"disabled\":{\"key\":\"disabled\",\"enabled\":false,\"default_variation\":\"off\",\"variations\":{\"off\":false}},\"broken\":{\"key\":\"broken\",\"enabled\":true,\"default_variation\":\"missing\",\"variations\":{},\"rules\":[]}}}";
+        """{"flags":{"rollout":{"key":"rollout","enabled":true,"default_variation":"off","variations":{"off":"control","on":"treatment"},"metadata":{"team":"growth"},"rules":[{"conditions":[{"attribute":"user.plan","operator":"equals","value":"pro"}],"serve_variation":"on"}]},"disabled":{"key":"disabled","enabled":false,"default_variation":"off","variations":{"off":false}},"broken":{"key":"broken","enabled":true,"default_variation":"missing","variations":{},"rules":[]}}}""";
 
     private static FlagshipOptions LocalOptions => ClientTests.Options with
     {

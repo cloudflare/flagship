@@ -15,20 +15,13 @@ public enum FlagshipErrorCode
 }
 
 /// <summary>An evaluation failure with a stable code and optional HTTP status.</summary>
-public sealed class FlagshipException : Exception
+public sealed class FlagshipException(FlagshipErrorCode code, string message,
+    HttpStatusCode? statusCode = null, Exception? innerException = null, string? serverErrorCode = null)
+    : Exception(message, innerException)
 {
-    public FlagshipErrorCode Code { get; }
-    public HttpStatusCode? StatusCode { get; }
+    public FlagshipErrorCode Code { get; } = code;
+    public HttpStatusCode? StatusCode { get; } = statusCode;
 
     /// <summary>The OpenFeature-style errorCode from an HTTP error body, such as FLAG_NOT_FOUND, when present.</summary>
-    public string? ServerErrorCode { get; }
-
-    public FlagshipException(FlagshipErrorCode code, string message,
-        HttpStatusCode? statusCode = null, Exception? innerException = null, string? serverErrorCode = null)
-        : base(message, innerException)
-    {
-        Code = code;
-        StatusCode = statusCode;
-        ServerErrorCode = serverErrorCode;
-    }
+    public string? ServerErrorCode { get; } = serverErrorCode;
 }

@@ -57,7 +57,7 @@ public sealed class LocalEvaluatorTests
 
         Assert.Equal(expected.GetProperty("reason").GetString(), result.Reason);
         Assert.Equal(expected.GetProperty("variant").GetString(), result.Variant);
-        Assert.Equal(JsonSerializer.Serialize(expected.GetProperty("value")), JsonSerializer.Serialize(result.Value));
+        Assert.True(JsonElement.DeepEquals(expected.GetProperty("value"), result.Value));
     }
 
     [Theory]

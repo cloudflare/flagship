@@ -1,8 +1,8 @@
 # Publishing to nuget.org
 
 The release workflow is ready to publish `Cloudflare.Flagship` and
-`Cloudflare.Flagship.OpenFeature` to nuget.org. Both packages contain .NET 8 and
-.NET 10 assemblies compiled with C# 10. No workflow edits are needed to enable
+`Cloudflare.Flagship.OpenFeature` to nuget.org. Both packages contain .NET 10 and
+.NET 11 assemblies compiled with C# 14. No workflow edits are needed to enable
 publication: configure the `NUGET_API_KEY` GitHub Actions secret as described below.
 
 ## Maintainer setup

@@ -10,15 +10,21 @@ namespace Cloudflare.Flagship;
 /// In-process port of the Flagship data-plane evaluateFlag. Results must match the server bit for bit,
 /// so values follow JavaScript String() and Number() semantics. Checked against spec/local-evaluation/cases.json.
 /// </summary>
-internal static class LocalEvaluator
+internal static partial class LocalEvaluator
 {
     private const int MaxPathDepth = 5;
     private const double HashQuotientRange = 42949673; // Math.ceil(2 ** 32 / 100)
 
-    private static readonly Regex Iso8601 = new(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$", RegexOptions.CultureInvariant);
-    private static readonly Regex IsoLike = new(@"^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d{1,7})?)?(Z|[+-]\d{2}:?\d{2})?)?$", RegexOptions.CultureInvariant);
-    private static readonly Regex JsDecimal = new(@"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$", RegexOptions.CultureInvariant);
-    private static readonly char[] JsWhitespace = { '\t', '\v', '\f', ' ', '\u00a0', '\ufeff', '\n', '\r', '\u2028', '\u2029' };
+    [GeneratedRegex(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$", RegexOptions.CultureInvariant)]
+    private static partial Regex Iso8601 { get; }
+
+    [GeneratedRegex(@"^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d{1,7})?)?(Z|[+-]\d{2}:?\d{2})?)?$", RegexOptions.CultureInvariant)]
+    private static partial Regex IsoLike { get; }
+
+    [GeneratedRegex(@"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$", RegexOptions.CultureInvariant)]
+    private static partial Regex JsDecimal { get; }
+
+    private static readonly char[] JsWhitespace = ['\t', '\v', '\f', ' ', '\u00a0', '\ufeff', '\n', '\r', '\u2028', '\u2029'];
 
     /// <summary>Evaluates one flag definition. Throws ParseError when a referenced variation is missing.</summary>
     public static EvaluationResponse Evaluate(string flagKey, JsonElement flag, JsonElement context, string accountId)
@@ -208,7 +214,7 @@ internal static class LocalEvaluator
         JsonValueKind.True => "true",
         JsonValueKind.False => "false",
         JsonValueKind.Null => "null",
-        JsonValueKind.Array => string.Join(",", value.EnumerateArray().Select(item => item.ValueKind is JsonValueKind.Null ? "" : JsString(item))),
+        JsonValueKind.Array => string.Join(',', value.EnumerateArray().Select(item => item.ValueKind is JsonValueKind.Null ? "" : JsString(item))),
         JsonValueKind.Object => "[object Object]",
         _ => "undefined"
     };

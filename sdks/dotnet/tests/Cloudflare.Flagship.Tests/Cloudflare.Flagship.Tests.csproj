@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+    <!-- Keep the existing dotnet test / VSTest CI workflow with xUnit v3. -->
+    <PackageReference Include="xunit.v3.mtp-off" Version="4.0.4" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2" PrivateAssets="all" />
+    <ProjectReference Include="../../src/Cloudflare.Flagship.OpenFeature/Cloudflare.Flagship.OpenFeature.csproj" />
+    <!-- Shared local-evaluation conformance vectors, also run by the other SDKs. -->
+    <None Include="../../../../spec/local-evaluation/cases.json" Link="cases.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

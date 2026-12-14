@@ -1,0 +1,7 @@
+{
+	"name": "@cloudflare/flagship-dotnet",
+	"version": "0.7.1",
+	"private": true,
+	"description": "C# 14 HTTP client and OpenFeature provider for Cloudflare Flagship.",
+	"license": "Apache-2.0"
+}

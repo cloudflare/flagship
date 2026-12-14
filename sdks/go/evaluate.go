@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // In-process flag evaluation engine.
@@ -47,6 +49,14 @@ type evalRule struct {
 	Conditions     []any
 	ServeVariation string
 	Rollout        *evalRollout
+	// CaseSensitive is nil when the definition omits the field or carries a
+	// non-boolean value; nil and true both mean case-sensitive. Only an explicit
+	// false makes the rule's conditions compare case-insensitively.
+	CaseSensitive *bool
+}
+
+func (r evalRule) caseInsensitive() bool {
+	return r.CaseSensitive != nil && !*r.CaseSensitive
 }
 
 type evalRollout struct {
@@ -352,7 +362,92 @@ func getContextValue(context map[string]any, attribute string) any {
 	return value
 }
 
-func evaluateStringOperator(operator string, attrValue any, target any) bool {
+// jsToLower matches JavaScript String#toLowerCase(), which applies Unicode
+// full lowercase mappings (not case folding, so "STRASSE" stays distinct from
+// "straße"). strings.ToLower differs in two places that this handles:
+//   - capital sigma (U+03A3) lowercases to final sigma (U+03C2) when the
+//     Unicode Final_Sigma condition holds, otherwise to U+03C3;
+//   - "İ" (U+0130) lowercases to "i" followed by U+0307.
+//
+// Invalid UTF-8 becomes U+FFFD, as with strings.ToLower. Characters that are
+// both cased and case-ignorable (e.g. "ʰ" U+02B0) are treated as ignorable
+// when evaluating Final_Sigma, matching ICU and V8.
+//
+// Input without either character takes the plain strings.ToLower path.
+func jsToLower(s string) string {
+	if !strings.ContainsAny(s, "\u03a3\u0130") {
+		return strings.ToLower(s)
+	}
+
+	var b strings.Builder
+	// Size hint only: "İ" (2 bytes become 3) is the common grower; rarer ones such as "Ⱥ" just trigger a regrow.
+	b.Grow(len(s) + strings.Count(s, "\u0130"))
+	for i, r := range s {
+		switch r {
+		case '\u03a3':
+			if isFinalSigma(s, i) {
+				b.WriteRune('\u03c2')
+			} else {
+				b.WriteRune('\u03c3')
+			}
+		case '\u0130':
+			b.WriteString("i\u0307")
+		default:
+			b.WriteRune(unicode.ToLower(r))
+		}
+	}
+	return b.String()
+}
+
+// isFinalSigma reports whether the sigma at byte offset i satisfies the
+// Unicode Final_Sigma condition: preceded by a cased letter and not followed
+// by one, skipping case-ignorable characters in both directions.
+func isFinalSigma(s string, i int) bool {
+	preceded := false
+	for j := i; j > 0; {
+		r, size := utf8.DecodeLastRuneInString(s[:j])
+		j -= size
+		if isCaseIgnorable(r) {
+			continue
+		}
+		preceded = isCased(r)
+		break
+	}
+	if !preceded {
+		return false
+	}
+
+	for j := i + utf8.RuneLen('\u03a3'); j < len(s); {
+		r, size := utf8.DecodeRuneInString(s[j:])
+		j += size
+		if isCaseIgnorable(r) {
+			continue
+		}
+		return !isCased(r)
+	}
+	return true
+}
+
+// isCased approximates the Unicode Cased property as Lu, Ll, Lt, Other_Lowercase
+// and Other_Uppercase.
+func isCased(r rune) bool {
+	return unicode.IsUpper(r) || unicode.IsLower(r) || unicode.IsTitle(r) ||
+		unicode.Is(unicode.Other_Lowercase, r) || unicode.Is(unicode.Other_Uppercase, r)
+}
+
+// isCaseIgnorable approximates the Unicode Case_Ignorable property as Mn, Me,
+// Cf, Lm and Sk, plus the Word_Break MidLetter, MidNumLet and Single_Quote
+// characters.
+func isCaseIgnorable(r rune) bool {
+	switch r {
+	case '\'', '.', ':', '\u00b7', '\u0387', '\u055f', '\u05f4', '\u2018', '\u2019', '\u2024', '\u2027',
+		'\ufe13', '\ufe52', '\ufe55', '\uff07', '\uff0e', '\uff1a':
+		return true
+	}
+	return unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf, unicode.Lm, unicode.Sk)
+}
+
+func evaluateStringOperator(operator string, attrValue any, target any, caseInsensitive bool) bool {
 	if attrValue == nil {
 		return operator == "not_equals"
 	}
@@ -361,6 +456,11 @@ func evaluateStringOperator(operator string, attrValue any, target any) bool {
 	}
 	actual := jsString(attrValue)
 	expected := jsString(target)
+	if caseInsensitive {
+		// The rule target is lowered per evaluation; allocation-free unless it has uppercase characters.
+		actual = jsToLower(actual)
+		expected = jsToLower(expected)
+	}
 
 	switch operator {
 	case "equals":
@@ -438,7 +538,19 @@ func evaluateOrderingOperator(operator string, attrValue any, target any) bool {
 	}
 }
 
-func containsValue(values []any, target any) bool {
+// The case-insensitive and default loops are split so the default path does
+// not lowercase or branch per element.
+func containsValue(values []any, target any, caseInsensitive bool) bool {
+	if caseInsensitive {
+		// The rule target is lowered per evaluation; allocation-free unless it has uppercase characters.
+		expected := jsToLower(jsString(target))
+		for _, value := range values {
+			if value != nil && jsToLower(jsString(value)) == expected {
+				return true
+			}
+		}
+		return false
+	}
 	expected := jsString(target)
 	for _, value := range values {
 		if value != nil && jsString(value) == expected {
@@ -448,7 +560,17 @@ func containsValue(values []any, target any) bool {
 	return false
 }
 
-func containsPrimitiveValue(values []any, target any) bool {
+func containsPrimitiveValue(values []any, target any, caseInsensitive bool) bool {
+	if caseInsensitive {
+		// The rule target is lowered per evaluation; allocation-free unless it has uppercase characters.
+		expected := jsToLower(jsString(target))
+		for _, value := range values {
+			if isScalar(value) && jsToLower(jsString(value)) == expected {
+				return true
+			}
+		}
+		return false
+	}
 	expected := jsString(target)
 	for _, value := range values {
 		if isScalar(value) && jsString(value) == expected {
@@ -458,7 +580,7 @@ func containsPrimitiveValue(values []any, target any) bool {
 	return false
 }
 
-func evaluateCondition(condition any, context map[string]any) bool {
+func evaluateCondition(condition any, context map[string]any, caseInsensitive bool) bool {
 	cond, ok := condition.(map[string]any)
 	if !ok {
 		return false
@@ -470,14 +592,14 @@ func evaluateCondition(condition any, context map[string]any) bool {
 		switch op {
 		case "AND":
 			for _, clause := range clauses {
-				if !evaluateCondition(clause, context) {
+				if !evaluateCondition(clause, context, caseInsensitive) {
 					return false
 				}
 			}
 			return true
 		case "OR":
 			for _, clause := range clauses {
-				if evaluateCondition(clause, context) {
+				if evaluateCondition(clause, context, caseInsensitive) {
 					return true
 				}
 			}
@@ -501,7 +623,7 @@ func evaluateCondition(condition any, context map[string]any) bool {
 
 	switch operator {
 	case "equals", "not_equals", "contains", "starts_with", "ends_with":
-		return evaluateStringOperator(operator, attrValue, target)
+		return evaluateStringOperator(operator, attrValue, target, caseInsensitive)
 	case "greater_than", "less_than", "greater_than_or_equals", "less_than_or_equals":
 		return evaluateOrderingOperator(operator, attrValue, target)
 	case "in", "not_in":
@@ -515,7 +637,7 @@ func evaluateCondition(condition any, context map[string]any) bool {
 		if !isScalar(attrValue) {
 			return false
 		}
-		contained := containsValue(targetList, attrValue)
+		contained := containsValue(targetList, attrValue, caseInsensitive)
 		if operator == "in" {
 			return contained
 		}
@@ -525,7 +647,7 @@ func evaluateCondition(condition any, context map[string]any) bool {
 		if !ok || !isPrimitive(target) {
 			return false
 		}
-		contained := containsPrimitiveValue(attrList, target)
+		contained := containsPrimitiveValue(attrList, target, caseInsensitive)
 		if operator == "has" {
 			return contained
 		}
@@ -564,9 +686,10 @@ func evaluateFlag(flagDef evalFlag, context map[string]any, accountID string) (e
 	var seed *uint32
 
 	for _, rule := range flagDef.Rules {
+		caseInsensitive := rule.caseInsensitive()
 		ruleMatches := true
 		for _, condition := range rule.Conditions {
-			if !evaluateCondition(condition, context) {
+			if !evaluateCondition(condition, context, caseInsensitive) {
 				ruleMatches = false
 				break
 			}
@@ -652,6 +775,10 @@ func decodeEvalFlag(raw json.RawMessage) (evalFlag, error) {
 				rule.ServeVariation = serveVariation
 			} else if serveVariation, ok := ruleMap["serve_variation"]; ok {
 				rule.ServeVariation = jsString(serveVariation)
+			}
+			// Only a JSON boolean is honoured; null and non-boolean values stay case-sensitive.
+			if caseSensitive, ok := ruleMap["case_sensitive"].(bool); ok {
+				rule.CaseSensitive = &caseSensitive
 			}
 			if rolloutRaw, ok := ruleMap["rollout"].(map[string]any); ok {
 				rollout := &evalRollout{}

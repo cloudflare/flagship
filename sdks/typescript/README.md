@@ -147,6 +147,7 @@ Notes:
 - `accountId` is always required in local mode, including when `endpoint` is used.
 - With `endpoint`, the URL path must end in `/evaluate` so `/definitions` can be derived.
 - Local evaluations do **not** appear in server-side analytics.
+- Rules with `case_sensitive: false` compare `equals`, `not_equals`, `contains`, `starts_with`, `ends_with`, `in`, `not_in`, `has` and `not_has` case-insensitively, using simple lowercasing (not full Unicode case folding, so `STRASSE` does not match `straße`). Ordering operators and rollout bucketing are unaffected. Absent or `true` means case-sensitive.
 - See [`examples/server-local.ts`](./examples/server-local.ts).
 
 ## Quick start — browser

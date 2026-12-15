@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { FlagshipError, FlagshipErrorCode, FLAGSHIP_DEFAULT_BASE_URL } from '../src/types.js';
+import type { FlagshipClientProviderOptions, FlagshipProviderOptions, FlagshipServerProviderOptions } from '../src/types.js';
 
 describe('FlagshipError', () => {
 	it('is an instance of Error', () => {
@@ -75,5 +76,14 @@ describe('FLAGSHIP_DEFAULT_BASE_URL', () => {
 
 	it('uses https', () => {
 		expect(FLAGSHIP_DEFAULT_BASE_URL.startsWith('https://')).toBe(true);
+	});
+});
+
+describe('publicEvaluations option type', () => {
+	it('is accepted by the provider option types', () => {
+		const http: FlagshipProviderOptions = { appId: 'a', accountId: 'b', publicEvaluations: true };
+		const client: FlagshipClientProviderOptions = { endpoint: 'https://x.test/public/evaluate', publicEvaluations: true, pollInterval: 1 };
+		const server: FlagshipServerProviderOptions = { appId: 'a', accountId: 'b', publicEvaluations: true };
+		expect([http.publicEvaluations, client.publicEvaluations, server.publicEvaluations]).toEqual([true, true, true]);
 	});
 });

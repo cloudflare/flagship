@@ -970,3 +970,104 @@ describe('FlagshipServerProvider', () => {
 		});
 	});
 });
+
+describe('FlagshipServerProvider public evaluations', () => {
+	const publicOptions = { appId: 'app-1', accountId: 'acct-1', publicEvaluations: true, retries: 2, retryDelay: 0 } as const;
+	const publicUrl = 'https://api.cloudflare.com/client/v4/accounts/acct-1/flagship/apps/app-1/public/evaluate';
+
+	beforeEach(() => {
+		(global.fetch as any).mockReset();
+	});
+
+	it('evaluates through the public URL with no credentials', async () => {
+		(global.fetch as any).mockResolvedValueOnce(Response.json({ flagKey: 'f', value: true, variant: 'on', reason: 'TARGETING_MATCH' }));
+		const provider = new FlagshipServerProvider({ ...publicOptions, fetchOptions: { headers: { Authorization: 'Bearer leaked' } } });
+
+		const result = await provider.resolveBooleanEvaluation('f', false, { targetingKey: 'u1' }, noopLogger);
+
+		expect(result).toMatchObject({ value: true, variant: 'on', reason: 'TARGETING_MATCH' });
+		const [url, init] = (global.fetch as any).mock.calls[0];
+		expect(url).toBe(`${publicUrl}?flagKey=f&targetingKey=u1`);
+		expect(new Headers(init.headers).has('Authorization')).toBe(false);
+		expect(init.credentials).toBe('omit');
+	});
+
+	it('maps a public 401 to FLAG_NOT_FOUND with the default value and a single request', async () => {
+		(global.fetch as any).mockResolvedValue(Response.json({ success: false, error: 'Unauthorized' }, { status: 401 }));
+		const provider = new FlagshipServerProvider(publicOptions);
+
+		const result = await provider.resolveBooleanEvaluation('f', true, {}, noopLogger);
+
+		expect(result).toMatchObject({ value: true, reason: 'ERROR', errorCode: ErrorCode.FLAG_NOT_FOUND });
+		expect(result.errorMessage).toContain('not found or is not public');
+		expect(result.errorMessage).toContain('HTTP 401: Unauthorized');
+		expect(global.fetch).toHaveBeenCalledTimes(1);
+	});
+
+	it('maps a public 401 with an explicit errorCode to FLAG_NOT_FOUND with the public-unauthorized message', async () => {
+		(global.fetch as any).mockResolvedValue(Response.json({ errorCode: 'GENERAL', errorDetails: 'Unauthorized' }, { status: 401 }));
+		const provider = new FlagshipServerProvider(publicOptions);
+
+		const result = await provider.resolveBooleanEvaluation('f', true, {}, noopLogger);
+
+		expect(result).toMatchObject({ value: true, reason: 'ERROR', errorCode: ErrorCode.FLAG_NOT_FOUND });
+		expect(result.errorMessage).toContain('not found or is not public');
+		expect(result.errorMessage).toContain('HTTP 401: Unauthorized');
+		expect(global.fetch).toHaveBeenCalledTimes(1);
+	});
+
+	it('maps a public 401 from a plain non-Response fetch stub to FLAG_NOT_FOUND', async () => {
+		const transport = vi.fn(
+			async () =>
+				({
+					ok: false,
+					status: 401,
+					statusText: 'Unauthorized',
+					json: async () => ({ success: false, error: 'Unauthorized' }),
+				}) as unknown as Response,
+		);
+		const provider = new FlagshipServerProvider({ ...publicOptions, fetch: transport });
+
+		const result = await provider.resolveBooleanEvaluation('f', true, {}, noopLogger);
+
+		expect(result).toMatchObject({ value: true, reason: 'ERROR', errorCode: ErrorCode.FLAG_NOT_FOUND });
+		expect(result.errorMessage).toContain('not found or is not public');
+		expect(result.errorMessage).toContain('HTTP 401: Unauthorized');
+		expect(transport).toHaveBeenCalledTimes(1);
+	});
+
+	it('keeps a 401 as GENERAL when public mode is off', async () => {
+		(global.fetch as any).mockResolvedValue(Response.json({ success: false, error: 'Unauthorized' }, { status: 401 }));
+		const provider = new FlagshipServerProvider({ appId: 'app-1', accountId: 'acct-1', authToken: 't', retries: 2, retryDelay: 0 });
+
+		const result = await provider.resolveBooleanEvaluation('f', true, {}, noopLogger);
+
+		expect(result).toMatchObject({ errorCode: ErrorCode.GENERAL, errorMessage: 'HTTP 401: Unauthorized' });
+		expect(global.fetch).toHaveBeenCalledTimes(1);
+	});
+
+	it('keeps a public 403 as GENERAL', async () => {
+		(global.fetch as any).mockResolvedValue(Response.json({ error: 'Forbidden' }, { status: 403 }));
+
+		const result = await new FlagshipServerProvider(publicOptions).resolveBooleanEvaluation('f', true, {}, noopLogger);
+
+		expect(result.errorCode).toBe(ErrorCode.GENERAL);
+		expect(global.fetch).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		[400, 'INVALID_CONTEXT', ErrorCode.INVALID_CONTEXT],
+		[413, 'GENERAL', ErrorCode.GENERAL],
+	])('does not retry a %i', async (status, errorCode, expected) => {
+		(global.fetch as any).mockResolvedValue(Response.json({ success: false, error: 'nope', errorCode }, { status }));
+
+		const result = await new FlagshipServerProvider(publicOptions).resolveBooleanEvaluation('f', true, {}, noopLogger);
+
+		expect(result.errorCode).toBe(expected);
+		expect(global.fetch).toHaveBeenCalledTimes(1);
+	});
+
+	it('rejects authToken with publicEvaluations', () => {
+		expect(() => new FlagshipServerProvider({ ...publicOptions, authToken: 'secret' })).toThrow('cannot be used with "publicEvaluations"');
+	});
+});

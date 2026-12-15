@@ -149,6 +149,10 @@ new FlagshipServerProvider({
   // Authentication
   authToken: 'your-token', // adds Authorization: Bearer <token> to every request
 
+  // Public (auth-less) evaluations — evaluates public: true flags without credentials.
+  // Incompatible with authToken, localEvaluation, and binding.
+  // publicEvaluations: false,
+
   // Logging — controls logs emitted by the Flagship SDK itself (default: false)
   // Does not affect OpenFeature framework logs (use OpenFeature.setLogger() for those).
   logging: false,
@@ -369,19 +373,20 @@ new FlagshipClientProvider({ ..., pollInterval: 30_000 });
 
 ### Configuration options
 
-| Option         | Type          | Default                      | Description                                           |
-| -------------- | ------------- | ---------------------------- | ----------------------------------------------------- |
-| `appId`        | `string`      | —                            | Flagship app ID (mutually exclusive with `endpoint`)  |
-| `accountId`    | `string`      | —                            | Account ID (required with `appId`)                    |
-| `baseUrl`      | `string`      | `https://api.cloudflare.com` | Base URL override (only used with `appId`)            |
-| `endpoint`     | `string`      | —                            | Full evaluation URL (mutually exclusive with `appId`) |
-| `authToken`    | `string`      | —                            | Bearer token — adds `Authorization: Bearer` header    |
-| `logging`      | `boolean`     | `false`                      | Log fetch errors and cache misses to the console      |
-| `timeout`      | `number`      | `5000`                       | Request timeout in ms                                 |
-| `retries`      | `number`      | `1`                          | Retry attempts (max 10)                               |
-| `retryDelay`   | `number`      | `1000`                       | Delay between retries in ms (max 30 000)              |
-| `fetchOptions` | `RequestInit` | `{}`                         | Custom fetch options (headers, credentials, etc.)     |
-| `pollInterval` | `number`      | disabled                     | Background flag refresh interval in ms                |
+| Option              | Type          | Default                      | Description                                                                       |
+| ------------------- | ------------- | ---------------------------- | --------------------------------------------------------------------------------- |
+| `appId`             | `string`      | —                            | Flagship app ID (mutually exclusive with `endpoint`)                              |
+| `accountId`         | `string`      | —                            | Account ID (required with `appId`)                                                |
+| `baseUrl`           | `string`      | `https://api.cloudflare.com` | Base URL override (only used with `appId`)                                        |
+| `endpoint`          | `string`      | —                            | Full evaluation URL (mutually exclusive with `appId`)                             |
+| `authToken`         | `string`      | —                            | Bearer token — adds `Authorization: Bearer` header                                |
+| `publicEvaluations` | `boolean`     | `false`                      | Evaluate `public: true` flags without credentials (incompatible with `authToken`) |
+| `logging`           | `boolean`     | `false`                      | Log fetch errors and cache misses to the console                                  |
+| `timeout`           | `number`      | `5000`                       | Request timeout in ms                                                             |
+| `retries`           | `number`      | `1`                          | Retry attempts (max 10)                                                           |
+| `retryDelay`        | `number`      | `1000`                       | Delay between retries in ms (max 30 000)                                          |
+| `fetchOptions`      | `RequestInit` | `{}`                         | Custom fetch options (headers, credentials, etc.)                                 |
+| `pollInterval`      | `number`      | disabled                     | Background flag refresh interval in ms                                            |
 
 ## Evaluation context
 
@@ -405,6 +410,24 @@ new FlagshipServerProvider({ appId: 'your-app-id', accountId: 'your-account-id',
 ```
 
 If you also provide an `Authorization` header via `fetchOptions.headers`, the explicit header takes precedence and `authToken` is ignored for that slot.
+
+### Public (auth-less) evaluations
+
+Set `publicEvaluations: true` to evaluate flags without credentials (for example, from a browser). Any `Authorization` header in `fetchOptions` is dropped, and `credentials` defaults to `'omit'` unless explicitly overridden.
+
+```typescript
+new FlagshipClientProvider({
+  appId: 'your-app-id',
+  accountId: 'your-account-id',
+  publicEvaluations: true,
+});
+```
+
+- **Routes:** Single-flag requests (`FlagshipServerProvider` / `FlagshipClient.evaluate`) go to `https://api.cloudflare.com/client/v4/accounts/{accountId}/flagship/apps/{appId}/public/evaluate`, and `FlagshipClientProvider` bulk requests go to `.../public/ofrep/v1/evaluate/flags` (derived automatically from `appId` or a custom `endpoint`). `baseUrl` overrides the host; a custom `endpoint` must end in `/public/evaluate`.
+- **401 semantics:** Only flags with `public: true` resolve. On single-flag requests, a 401 means the flag was not found or is not public and resolves to `FLAG_NOT_FOUND` (non-retryable and uncached). On bulk requests (`FlagshipClientProvider`), a 401 means the app has no public flags: the provider transitions to `READY` with an empty cache, logs a warning when `logging: true`, and a 401 on a subsequent poll clears the cache and emits `CONFIGURATION_CHANGED`.
+- **Browser CORS:** Bulk POST requests and structured-context `evaluate()` POST requests are sent with `Content-Type: text/plain` so browsers need no CORS preflight. Adding custom headers triggers a preflight, and the server only allows `Content-Type` and `If-None-Match`.
+- **Incompatibilities:** Cannot be combined with `authToken`, `localEvaluation`, or `binding` (throws at construction).
+- **Security:** Without an auth token, the flag key, app ID, and account ID become the only secret. Public evaluation routes are rate limited per IP.
 
 ## Logging
 

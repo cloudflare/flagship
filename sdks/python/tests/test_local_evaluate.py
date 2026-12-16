@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -189,3 +190,176 @@ def test_iso_date_truncates_fractional_seconds_like_date_parse() -> None:
     result = evaluate_flag(flag_def, {"t": "2023-01-01T00:00:00.124Z"}, "acct")
     assert result["reason"] == "TARGETING_MATCH"
     assert result["value"] == "hit"
+
+
+# --- condition-level case_sensitive -----------------------------------------
+
+
+def _cond(
+    attribute: str, operator: str, value: object, case_sensitive: object = None, *, set_flag: bool = False
+) -> dict[str, Any]:
+    condition: dict[str, Any] = {"attribute": attribute, "operator": operator, "value": value}
+    if set_flag:
+        condition["case_sensitive"] = case_sensitive
+    return condition
+
+
+def _flag(conditions: list[dict[str, Any]], **rule_extra: Any) -> dict[str, Any]:
+    rule: dict[str, Any] = {"conditions": conditions, "serve_variation": "hit", **rule_extra}
+    return {
+        "key": "f",
+        "enabled": True,
+        "default_variation": "miss",
+        "variations": {"hit": "hit", "miss": "miss"},
+        "rules": [rule],
+    }
+
+
+def _variant(flag: dict[str, Any], context: dict[str, Any]) -> str:
+    return evaluate_flag(flag, context, "acct")["variant"]
+
+
+def _single(operator: str, target: object, **kwargs: Any) -> dict[str, Any]:
+    return _flag([_cond("v", operator, target, **kwargs)])
+
+
+@pytest.mark.parametrize(
+    ("operator", "target", "hit_value", "miss_value"),
+    [
+        ("equals", "Pro", "pro", "free"),
+        ("not_equals", "Pro", "free", "PRO"),
+        ("contains", "Pro", "super-PRO-plan", "free"),
+        ("starts_with", "Pro", "PROfessional", "free"),
+        ("ends_with", "Pro", "super-PRO", "free"),
+        ("in", ["Pro", "Team"], "TEAM", "free"),
+        ("not_in", ["Pro", "Team"], "free", "TEAM"),
+        ("has", "Pro", ["free", "PRO"], ["free"]),
+        ("not_has", "Pro", ["free"], ["free", "PRO"]),
+    ],
+)
+def test_case_sensitive_false_operators_in_nested_group(
+    operator: str, target: object, hit_value: object, miss_value: object
+) -> None:
+    condition = {
+        "logical_operator": "AND",
+        "clauses": [
+            {
+                "logical_operator": "OR",
+                "clauses": [
+                    _cond("plan", operator, target, False, set_flag=True),
+                    _cond("never", "equals", "x"),
+                ],
+            },
+            _cond("region", "equals", "EU"),
+        ],
+    }
+    flag = _flag([condition])
+    assert _variant(flag, {"plan": hit_value, "region": "EU"}) == "hit"
+    assert _variant(flag, {"plan": miss_value, "region": "EU"}) == "miss"
+    # The sibling clause in the same AND group stays case-sensitive.
+    assert _variant(flag, {"plan": hit_value, "region": "eu"}) == "miss"
+
+
+@pytest.mark.parametrize("malformed", [0, 1, None, "false", "False", [], {}, 0.0])
+def test_non_boolean_case_sensitive_stays_case_sensitive(malformed: object) -> None:
+    """Only the boolean ``False`` opts out; ``0`` and other non-booleans must not."""
+    assert _variant(_single("equals", "Pro", case_sensitive=malformed, set_flag=True), {"v": "pro"}) == "miss"
+    assert _variant(_single("not_equals", "Pro", case_sensitive=malformed, set_flag=True), {"v": "pro"}) == "hit"
+
+
+def test_case_sensitive_false_matches_case_insensitively() -> None:
+    assert _variant(_single("equals", "Pro", case_sensitive=False, set_flag=True), {"v": "pro"}) == "hit"
+    assert _variant(_single("equals", "Pro", case_sensitive=True, set_flag=True), {"v": "pro"}) == "miss"
+    assert _variant(_single("equals", "Pro"), {"v": "pro"}) == "miss"
+
+
+def test_rule_level_case_sensitive_is_ignored() -> None:
+    for rule_level in (False, True):
+        flag = _flag([_cond("v", "equals", "Pro")], case_sensitive=rule_level)
+        assert _variant(flag, {"v": "pro"}) == "miss"
+    # A condition-level value is still honoured even when the rule says otherwise.
+    flag = _flag([_cond("v", "equals", "Pro", False, set_flag=True)], case_sensitive=True)
+    assert _variant(flag, {"v": "pro"}) == "hit"
+
+
+def test_case_sensitive_is_per_condition_within_a_rule() -> None:
+    flag = _flag(
+        [
+            _cond("plan", "equals", "Pro", False, set_flag=True),
+            _cond("country", "equals", "US"),
+        ]
+    )
+    assert _variant(flag, {"plan": "PRO", "country": "US"}) == "hit"
+    assert _variant(flag, {"plan": "PRO", "country": "us"}) == "miss"
+    assert _variant(flag, {"plan": "pro", "country": "US"}) == "hit"
+
+
+def test_logical_group_case_sensitive_is_not_honoured() -> None:
+    group = {"logical_operator": "OR", "case_sensitive": False, "clauses": [_cond("v", "equals", "Pro")]}
+    assert _variant(_flag([group]), {"v": "PRO"}) == "miss"
+
+
+def test_case_sensitive_false_compares_numbers_and_booleans_exactly() -> None:
+    def hit(operator: str, target: object, value: object) -> bool:
+        flag = _single(operator, target, case_sensitive=False, set_flag=True)
+        return _variant(flag, {"v": value}) == "hit"
+
+    assert not hit("equals", "TRUE", True)
+    assert not hit("equals", True, "TRUE")
+    assert hit("equals", True, True)
+    assert not hit("equals", "1E+21", 1e21)
+    assert hit("equals", "1e+21", 1e21)
+    assert hit("not_equals", "TRUE", True)
+    assert not hit("in", ["TRUE"], True)
+    assert not hit("in", [True], "TRUE")
+    assert not hit("in", [True, "x"], "TRUE")
+    assert not hit("has", True, ["TRUE"])
+    assert not hit("has", "TRUE", [True])
+    # Non-string elements still compare exactly alongside case-insensitive string elements.
+    assert hit("in", [1, "Pro"], "PRO")
+    assert hit("in", [1, "Pro"], 1)
+    assert hit("in", [1, "Pro"], "1")
+    assert hit("has", "a", [1, "A"])
+
+
+def test_case_sensitive_false_skips_null_and_non_scalar_entries() -> None:
+    flag = _single("in", [None, "x"], case_sensitive=False, set_flag=True)
+    assert _variant(flag, {"v": "NULL"}) == "miss"
+    assert _variant(flag, {"v": "X"}) == "hit"
+    flag = _single("has", "a", case_sensitive=False, set_flag=True)
+    assert _variant(flag, {"v": [["A"], {"k": "A"}]}) == "miss"
+    assert _variant(flag, {"v": [["A"], "A"]}) == "hit"
+
+
+def test_ordering_operators_ignore_case_sensitive() -> None:
+    cases = [
+        ("greater_than", 5, 10),
+        ("less_than", 5, 1),
+        ("greater_than_or_equals", 5, 5),
+        ("less_than_or_equals", 5, 5),
+        ("greater_than", "a", "B"),
+        ("greater_than", "b", "a"),
+    ]
+    for operator, target, value in cases:
+        with_flag = _variant(_single(operator, target, case_sensitive=False, set_flag=True), {"v": value})
+        assert with_flag == _variant(_single(operator, target), {"v": value})
+
+
+def test_case_sensitive_does_not_change_rollout_bucketing() -> None:
+    rollout = {"percentage": 50, "attribute": "user"}
+    insensitive = _flag([_cond("tier", "equals", "a", False, set_flag=True)], rollout=rollout)
+    sensitive = _flag([_cond("tier", "equals", "a")], rollout=rollout)
+    variants = set()
+    for i in range(50):
+        context = {"tier": "a", "user": f"User-{i}-ABC"}
+        result = _variant(insensitive, context)
+        assert result == _variant(sensitive, context)
+        variants.add(result)
+    assert variants == {"hit", "miss"}
+
+
+def test_case_sensitive_false_does_not_case_fold() -> None:
+    strasse = _single("equals", "STRASSE", case_sensitive=False, set_flag=True)
+    assert _variant(strasse, {"v": "straße"}) == "miss"
+    umlaut = _single("equals", "ÄBC", case_sensitive=False, set_flag=True)
+    assert _variant(umlaut, {"v": "äbc"}) == "hit"

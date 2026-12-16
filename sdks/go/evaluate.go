@@ -49,14 +49,15 @@ type evalRule struct {
 	Conditions     []any
 	ServeVariation string
 	Rollout        *evalRollout
-	// CaseSensitive is nil when the definition omits the field or carries a
-	// non-boolean value; nil and true both mean case-sensitive. Only an explicit
-	// false makes the rule's conditions compare case-insensitively.
-	CaseSensitive *bool
 }
 
-func (r evalRule) caseInsensitive() bool {
-	return r.CaseSensitive != nil && !*r.CaseSensitive
+// conditionCaseInsensitive reports whether a non-logical condition opts into
+// case-insensitive comparison. Strict check: only an explicit JSON false opts
+// in, so absent, true, null and other malformed values stay case-sensitive.
+// Logical AND/OR groups do not carry the field, and a rule-level value is ignored.
+func conditionCaseInsensitive(cond map[string]any) bool {
+	caseSensitive, ok := cond["case_sensitive"].(bool)
+	return ok && !caseSensitive
 }
 
 type evalRollout struct {
@@ -311,6 +312,11 @@ func murmurhash3(s string, seed uint32) uint32 {
 	return h
 }
 
+func isString(value any) bool {
+	_, ok := value.(string)
+	return ok
+}
+
 func isScalar(value any) bool {
 	switch value.(type) {
 	case bool, string, json.Number, float32, float64,
@@ -456,8 +462,9 @@ func evaluateStringOperator(operator string, attrValue any, target any, caseInse
 	}
 	actual := jsString(attrValue)
 	expected := jsString(target)
-	if caseInsensitive {
-		// The rule target is lowered per evaluation; allocation-free unless it has uppercase characters.
+	// Only string-to-string comparisons ignore case; numbers and booleans keep comparing exactly.
+	if caseInsensitive && isString(attrValue) && isString(target) {
+		// Lowered per evaluation; allocation-free unless the value has uppercase characters.
 		actual = jsToLower(actual)
 		expected = jsToLower(expected)
 	}
@@ -540,12 +547,16 @@ func evaluateOrderingOperator(operator string, attrValue any, target any) bool {
 
 // The case-insensitive and default loops are split so the default path does
 // not lowercase or branch per element.
+// Only string-to-string pairs ignore case; other pairs compare exactly as in the default loop.
 func containsValue(values []any, target any, caseInsensitive bool) bool {
-	if caseInsensitive {
-		// The rule target is lowered per evaluation; allocation-free unless it has uppercase characters.
-		expected := jsToLower(jsString(target))
+	if targetString, ok := target.(string); ok && caseInsensitive {
+		folded := jsToLower(targetString)
 		for _, value := range values {
-			if value != nil && jsToLower(jsString(value)) == expected {
+			if valueString, ok := value.(string); ok {
+				if jsToLower(valueString) == folded {
+					return true
+				}
+			} else if value != nil && jsString(value) == targetString {
 				return true
 			}
 		}
@@ -561,11 +572,14 @@ func containsValue(values []any, target any, caseInsensitive bool) bool {
 }
 
 func containsPrimitiveValue(values []any, target any, caseInsensitive bool) bool {
-	if caseInsensitive {
-		// The rule target is lowered per evaluation; allocation-free unless it has uppercase characters.
-		expected := jsToLower(jsString(target))
+	if targetString, ok := target.(string); ok && caseInsensitive {
+		folded := jsToLower(targetString)
 		for _, value := range values {
-			if isScalar(value) && jsToLower(jsString(value)) == expected {
+			if valueString, ok := value.(string); ok {
+				if jsToLower(valueString) == folded {
+					return true
+				}
+			} else if isScalar(value) && jsString(value) == targetString {
 				return true
 			}
 		}
@@ -580,7 +594,7 @@ func containsPrimitiveValue(values []any, target any, caseInsensitive bool) bool
 	return false
 }
 
-func evaluateCondition(condition any, context map[string]any, caseInsensitive bool) bool {
+func evaluateCondition(condition any, context map[string]any) bool {
 	cond, ok := condition.(map[string]any)
 	if !ok {
 		return false
@@ -592,14 +606,14 @@ func evaluateCondition(condition any, context map[string]any, caseInsensitive bo
 		switch op {
 		case "AND":
 			for _, clause := range clauses {
-				if !evaluateCondition(clause, context, caseInsensitive) {
+				if !evaluateCondition(clause, context) {
 					return false
 				}
 			}
 			return true
 		case "OR":
 			for _, clause := range clauses {
-				if evaluateCondition(clause, context, caseInsensitive) {
+				if evaluateCondition(clause, context) {
 					return true
 				}
 			}
@@ -615,6 +629,7 @@ func evaluateCondition(condition any, context map[string]any, caseInsensitive bo
 		return false
 	}
 	target := cond["value"]
+	caseInsensitive := conditionCaseInsensitive(cond)
 
 	attrValue := getContextValue(context, attribute)
 	if _, missing := attrValue.(missingAttr); missing {
@@ -686,10 +701,9 @@ func evaluateFlag(flagDef evalFlag, context map[string]any, accountID string) (e
 	var seed *uint32
 
 	for _, rule := range flagDef.Rules {
-		caseInsensitive := rule.caseInsensitive()
 		ruleMatches := true
 		for _, condition := range rule.Conditions {
-			if !evaluateCondition(condition, context, caseInsensitive) {
+			if !evaluateCondition(condition, context) {
 				ruleMatches = false
 				break
 			}
@@ -775,10 +789,6 @@ func decodeEvalFlag(raw json.RawMessage) (evalFlag, error) {
 				rule.ServeVariation = serveVariation
 			} else if serveVariation, ok := ruleMap["serve_variation"]; ok {
 				rule.ServeVariation = jsString(serveVariation)
-			}
-			// Only a JSON boolean is honoured; null and non-boolean values stay case-sensitive.
-			if caseSensitive, ok := ruleMap["case_sensitive"].(bool); ok {
-				rule.CaseSensitive = &caseSensitive
 			}
 			if rolloutRaw, ok := ruleMap["rollout"].(map[string]any); ok {
 				rollout := &evalRollout{}

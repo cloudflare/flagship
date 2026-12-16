@@ -217,7 +217,8 @@ def _evaluate_string_operator(operator: str, attr_value: Any, target: Any, *, ca
         return False
     actual = js_str(attr_value)
     expected = js_str(target)
-    if case_insensitive:
+    # Only string-to-string comparisons ignore case; numbers and booleans keep comparing exactly.
+    if case_insensitive and isinstance(attr_value, str) and isinstance(target, str):
         actual = actual.lower()
         expected = expected.lower()
 
@@ -292,29 +293,36 @@ def _evaluate_ordering_operator(operator: str, attr_value: Any, target: Any) -> 
     return False
 
 
-def _identity(value: str) -> str:
-    return value
-
-
 def _contains_value(values: list[Any], target: Any, *, case_insensitive: bool = False) -> bool:
-    fold = str.lower if case_insensitive else _identity
-    expected = fold(js_str(target))
+    expected = js_str(target)
+    # Only string-to-string pairs ignore case; other pairs compare exactly.
+    folded = target.lower() if case_insensitive and isinstance(target, str) else None
     for value in values:
-        if value is not None and fold(js_str(value)) == expected:
+        if value is None:
+            continue
+        if folded is not None and isinstance(value, str):
+            if value.lower() == folded:
+                return True
+        elif js_str(value) == expected:
             return True
     return False
 
 
 def _contains_primitive_value(values: list[Any], target: Any, *, case_insensitive: bool = False) -> bool:
-    fold = str.lower if case_insensitive else _identity
-    expected = fold(js_str(target))
+    expected = js_str(target)
+    folded = target.lower() if case_insensitive and isinstance(target, str) else None
     for value in values:
-        if is_scalar(value) and fold(js_str(value)) == expected:
+        if not is_scalar(value):
+            continue
+        if folded is not None and isinstance(value, str):
+            if value.lower() == folded:
+                return True
+        elif js_str(value) == expected:
             return True
     return False
 
 
-def _evaluate_condition(condition: Any, context: dict[str, JsonValue], *, case_insensitive: bool = False) -> bool:
+def _evaluate_condition(condition: Any, context: dict[str, JsonValue]) -> bool:
     if not isinstance(condition, dict):
         return False
 
@@ -324,9 +332,9 @@ def _evaluate_condition(condition: Any, context: dict[str, JsonValue], *, case_i
         if not isinstance(clauses, list):
             return False
         if logical_operator == "AND":
-            return all(_evaluate_condition(clause, context, case_insensitive=case_insensitive) for clause in clauses)
+            return all(_evaluate_condition(clause, context) for clause in clauses)
         if logical_operator == "OR":
-            return any(_evaluate_condition(clause, context, case_insensitive=case_insensitive) for clause in clauses)
+            return any(_evaluate_condition(clause, context) for clause in clauses)
         return False
 
     attribute = condition.get("attribute")
@@ -338,6 +346,9 @@ def _evaluate_condition(condition: Any, context: dict[str, JsonValue], *, case_i
     attr_value = _get_context_value(context, attribute)
     if attr_value is _MISSING:
         return False
+
+    # Only an explicit JSON ``false`` opts out; ``0``/``null``/strings stay case-sensitive.
+    case_insensitive = condition.get("case_sensitive") is False
 
     if operator in ("equals", "not_equals", "contains", "starts_with", "ends_with"):
         return _evaluate_string_operator(operator, attr_value, target, case_insensitive=case_insensitive)
@@ -400,12 +411,9 @@ def evaluate_flag(
         if not isinstance(conditions, list):
             conditions = []
 
-        # Only an explicit JSON ``false`` opts out; ``0``/``null``/strings stay case-sensitive.
-        case_insensitive = rule.get("case_sensitive") is False
-
         rule_matches = True
         for condition in conditions:
-            if not _evaluate_condition(condition, context, case_insensitive=case_insensitive):
+            if not _evaluate_condition(condition, context):
                 rule_matches = False
                 break
 

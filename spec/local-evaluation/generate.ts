@@ -639,6 +639,180 @@ cases.push(
 	),
 );
 
+// --- condition case_sensitive ---
+// `case_sensitive` lives on each non-logical condition. Only an explicit `false` makes that condition compare
+// string operands case-insensitively. Logical groups and rules do not carry it, so a value there is ignored.
+function ci(attr: string, operator: string, value: unknown) {
+	return { ...base(attr, operator, value), case_sensitive: false };
+}
+
+function withCase(attr: string, operator: string, value: unknown, caseSensitive: unknown) {
+	return { ...base(attr, operator, value), case_sensitive: caseSensitive };
+}
+
+function caseRule(conditions: Array<unknown>, extra: Record<string, unknown> = {}) {
+	return flag('case', {
+		variations: { none: 'none', hit: 'hit' },
+		default_variation: 'none',
+		rules: [{ conditions, serve_variation: 'hit', ...extra }] as EvalFlag['rules'],
+	});
+}
+
+cases.push(
+	// Absent or true stays case-sensitive.
+	caseOf('case-default-sensitive', caseRule([base('email', 'equals', 'Alice@Example.com')]), { email: 'alice@example.com' }),
+	caseOf('case-true-sensitive', caseRule([withCase('email', 'equals', 'Alice@Example.com', true)]), { email: 'alice@example.com' }),
+	caseOf('case-true-exact', caseRule([withCase('email', 'equals', 'Alice@Example.com', true)]), { email: 'Alice@Example.com' }),
+	// case_sensitive: false on a condition folds string operands.
+	caseOf('case-false-equals', caseRule([ci('email', 'equals', 'Alice@Example.com')]), { email: 'ALICE@example.COM' }),
+	caseOf('case-false-not-equals-same', caseRule([ci('plan', 'not_equals', 'Pro')]), { plan: 'PRO' }),
+	caseOf('case-false-not-equals-diff', caseRule([ci('plan', 'not_equals', 'Pro')]), { plan: 'free' }),
+	caseOf('case-false-not-equals-null', caseRule([ci('plan', 'not_equals', 'Pro')]), { plan: null }),
+	caseOf('case-false-contains', caseRule([ci('ua', 'contains', 'CHROME')]), { ua: 'Mozilla/5.0 chrome/120' }),
+	caseOf('case-false-starts-with', caseRule([ci('path', 'starts_with', '/ADMIN')]), { path: '/admin/users' }),
+	caseOf('case-false-ends-with', caseRule([ci('email', 'ends_with', '@EXAMPLE.COM')]), { email: 'bob@example.com' }),
+	caseOf('case-false-in', caseRule([ci('country', 'in', ['US', 'CA'])]), { country: 'ca' }),
+	caseOf('case-false-not-in-member', caseRule([ci('country', 'not_in', ['US', 'CA'])]), { country: 'ca' }),
+	caseOf('case-false-not-in-nonmember', caseRule([ci('country', 'not_in', ['US', 'CA'])]), { country: 'mx' }),
+	caseOf('case-sensitive-not-in-member', caseRule([base('country', 'not_in', ['US', 'CA'])]), { country: 'ca' }),
+	caseOf('case-false-in-skips-null', caseRule([ci('v', 'in', [null, 'X'])]), { v: 'null' }),
+	caseOf('case-false-has', caseRule([ci('tags', 'has', 'BETA')]), { tags: ['alpha', 'beta'] }),
+	caseOf('case-false-not-has-member', caseRule([ci('tags', 'not_has', 'BETA')]), { tags: ['beta'] }),
+	caseOf('case-false-not-has-nonmember', caseRule([ci('tags', 'not_has', 'BETA')]), { tags: ['gamma'] }),
+	caseOf('case-false-has-skips-nonscalar', caseRule([ci('tags', 'has', 'X')]), { tags: [['x'], { x: 1 }] }),
+	caseOf('case-false-numeric-string', caseRule([ci('n', 'equals', '1E3')]), { n: '1e3' }),
+	// Only string-to-string pairs fold. Numbers and booleans on either side compare exactly.
+	caseOf('case-false-boolean-attr-vs-string-target', caseRule([ci('flag', 'equals', 'TRUE')]), { flag: true }),
+	caseOf('case-false-boolean-target-vs-string-attr', caseRule([ci('flag', 'equals', true)]), { flag: 'TRUE' }),
+	caseOf('case-false-boolean-target-exact-string-attr', caseRule([ci('flag', 'equals', true)]), { flag: 'true' }),
+	caseOf('case-false-number-target-vs-string-attr', caseRule([ci('n', 'equals', 1e21)]), { n: '1E+21' }),
+	caseOf('case-false-number-attr-vs-string-target', caseRule([ci('n', 'equals', '1E+21')]), { n: 1e21 }),
+	caseOf('case-false-number-attr-exact-string-target', caseRule([ci('n', 'equals', '1e+21')]), { n: 1e21 }),
+	caseOf('case-false-in-boolean-member-not-folded', caseRule([ci('v', 'in', [true, 'x'])]), { v: 'TRUE' }),
+	caseOf('case-false-in-string-member-folded', caseRule([ci('v', 'in', [true, 'X'])]), { v: 'x' }),
+	caseOf('case-false-has-boolean-member-not-folded', caseRule([ci('tags', 'has', 'TRUE')]), { tags: [true] }),
+	caseOf('case-false-has-string-member-folded', caseRule([ci('tags', 'has', 'TRUE')]), { tags: [true, 'true'] }),
+	caseOf('case-false-ordering-unaffected', caseRule([ci('v', 'greater_than', 'B')]), { v: 'a' }),
+	// Lowercasing "Infinity" would make it NaN, so this only matches if ordering skips case folding.
+	caseOf('case-false-ordering-infinity', caseRule([ci('v', 'greater_than', '5')]), { v: 'Infinity' }),
+	caseOf('case-false-unicode-lower', caseRule([ci('name', 'equals', 'ÄBC')]), { name: 'äbc' }),
+	caseOf('case-false-unicode-no-folding', caseRule([ci('street', 'equals', 'STRASSE')]), { street: 'straße' }),
+	// toLowerCase() maps a word-final capital sigma to final ς, so it does not equal medial σ.
+	caseOf('case-false-final-sigma', caseRule([ci('word', 'equals', 'ΟΔΟΣ')]), { word: 'οδοσ' }),
+	caseOf('case-false-final-sigma-match', caseRule([ci('word', 'equals', 'ΟΔΟΣ')]), { word: 'οδος' }),
+	// Rollout bucketing hashes the attribute value as given, regardless of the condition's case_sensitive.
+	caseOf(
+		'case-false-rollout-bucket-upper',
+		caseRule([ci('plan', 'equals', 'PRO')], { rollout: { percentage: 50, attribute: 'targetingKey' } }),
+		{
+			plan: 'pro',
+			targetingKey: 'USER-1',
+		},
+	),
+	caseOf(
+		'case-false-rollout-bucket-lower',
+		caseRule([ci('plan', 'equals', 'PRO')], { rollout: { percentage: 50, attribute: 'targetingKey' } }),
+		{
+			plan: 'pro',
+			targetingKey: 'user-1',
+		},
+	),
+	// A rule-level case_sensitive is ignored: conditions decide for themselves.
+	caseOf('case-rule-level-false-ignored', caseRule([base('plan', 'equals', 'PRO')], { case_sensitive: false }), { plan: 'pro' }),
+	caseOf('case-rule-level-false-ignored-in', caseRule([base('country', 'in', ['US'])], { case_sensitive: false }), { country: 'us' }),
+	caseOf('case-rule-level-true-condition-false', caseRule([ci('plan', 'equals', 'PRO')], { case_sensitive: true }), { plan: 'pro' }),
+	caseOf('case-rule-level-false-condition-true', caseRule([withCase('plan', 'equals', 'PRO', true)], { case_sensitive: false }), {
+		plan: 'pro',
+	}),
+	// Malformed condition values stay case-sensitive; only the boolean false opts in.
+	caseOf('case-malformed-string-false', caseRule([withCase('plan', 'equals', 'PRO', 'false')]), { plan: 'pro' }),
+	caseOf('case-malformed-string-False', caseRule([withCase('plan', 'equals', 'PRO', 'False')]), { plan: 'pro' }),
+	caseOf('case-malformed-zero', caseRule([withCase('plan', 'equals', 'PRO', 0)]), { plan: 'pro' }),
+	caseOf('case-malformed-null', caseRule([withCase('plan', 'equals', 'PRO', null)]), { plan: 'pro' }),
+	caseOf('case-malformed-object', caseRule([withCase('plan', 'equals', 'PRO', {})]), { plan: 'pro' }),
+	caseOf('case-malformed-array-false', caseRule([withCase('plan', 'equals', 'PRO', [false])]), { plan: 'pro' }),
+	caseOf('case-malformed-string-false-exact', caseRule([withCase('plan', 'equals', 'PRO', 'false')]), { plan: 'PRO' }),
+	// Logical groups do not carry case_sensitive; a value on one is ignored and does not reach its clauses.
+	caseOf(
+		'case-logical-group-value-ignored',
+		caseRule([{ ...and(base('plan', 'equals', 'PRO'), base('region', 'equals', 'EU')), case_sensitive: false }]),
+		{ plan: 'pro', region: 'eu' },
+	),
+	caseOf(
+		'case-logical-group-value-ignored-child-false',
+		caseRule([{ ...or(base('plan', 'equals', 'PRO'), ci('region', 'equals', 'EU')), case_sensitive: true }]),
+		{ plan: 'pro', region: 'eu' },
+	),
+	// Nested groups: each leaf condition decides for itself.
+	caseOf('case-nested-all-false', caseRule([and(ci('plan', 'equals', 'PRO'), or(ci('region', 'equals', 'EU'), ci('x', 'equals', 'y')))]), {
+		plan: 'pro',
+		region: 'eu',
+	}),
+	caseOf(
+		'case-nested-mixed-match',
+		caseRule([and(ci('plan', 'equals', 'PRO'), or(base('region', 'equals', 'EU'), ci('tier', 'equals', 'GOLD')))]),
+		{ plan: 'pro', region: 'eu', tier: 'gold' },
+	),
+	caseOf(
+		'case-nested-mixed-sensitive-leaf-blocks',
+		caseRule([and(ci('plan', 'equals', 'PRO'), or(base('region', 'equals', 'EU'), base('tier', 'equals', 'GOLD')))]),
+		{ plan: 'pro', region: 'eu', tier: 'gold' },
+	),
+	caseOf(
+		'case-nested-mixed-sensitive-leaf-exact',
+		caseRule([and(ci('plan', 'equals', 'PRO'), or(base('region', 'equals', 'EU'), base('tier', 'equals', 'GOLD')))]),
+		{ plan: 'pro', region: 'EU' },
+	),
+	caseOf(
+		'case-nested-deep-true-inside-false',
+		caseRule([or(and(ci('a', 'equals', 'X'), and(withCase('b', 'equals', 'Y', true), ci('c', 'equals', 'Z'))))]),
+		{ a: 'x', b: 'y', c: 'z' },
+	),
+	caseOf(
+		'case-nested-deep-exact-passes',
+		caseRule([or(and(ci('a', 'equals', 'X'), and(withCase('b', 'equals', 'Y', true), ci('c', 'equals', 'Z'))))]),
+		{ a: 'x', b: 'Y', c: 'z' },
+	),
+	// Mixed rule: only the condition that opts in is case-insensitive.
+	caseOf('case-mixed-rule-insensitive-only', caseRule([ci('email', 'equals', 'Alice@Example.com'), base('plan', 'equals', 'Pro')]), {
+		email: 'ALICE@EXAMPLE.COM',
+		plan: 'Pro',
+	}),
+	caseOf(
+		'case-mixed-rule-sensitive-condition-blocks',
+		caseRule([ci('email', 'equals', 'Alice@Example.com'), base('plan', 'equals', 'Pro')]),
+		{
+			email: 'ALICE@EXAMPLE.COM',
+			plan: 'pro',
+		},
+	),
+	caseOf(
+		'case-mixed-rule-second-condition-insensitive',
+		caseRule([base('plan', 'equals', 'Pro'), ci('email', 'equals', 'Alice@Example.com')]),
+		{
+			plan: 'pro',
+			email: 'alice@example.com',
+		},
+	),
+	caseOf('case-mixed-rule-both-insensitive', caseRule([ci('plan', 'equals', 'Pro'), ci('email', 'equals', 'Alice@Example.com')]), {
+		plan: 'pro',
+		email: 'alice@example.com',
+	}),
+	// One condition's value does not leak to another rule.
+	caseOf(
+		'case-false-only-affects-own-condition',
+		flag('case', {
+			variations: { none: 'none', strict: 'strict', loose: 'loose' },
+			default_variation: 'none',
+			rules: [
+				{ conditions: [base('plan', 'equals', 'PRO')], serve_variation: 'strict' },
+				{ conditions: [ci('plan', 'equals', 'PRO')], serve_variation: 'loose' },
+			],
+		}),
+		{ plan: 'pro' },
+	),
+);
+
 // --- raw murmur vectors ---
 const murmurVectors: Array<{ name: string; input: string; seed: number }> = [
 	{ name: 'murmur-empty', input: '', seed: 0 },

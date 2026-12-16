@@ -165,8 +165,9 @@ Notes:
 - `account_id` is always required in local mode, including when `endpoint` is used.
 - With `endpoint`, the URL path must end in `/evaluate` so `/definitions` can be derived.
 - Local evaluations do **not** appear in server-side analytics.
-- Rules with boolean `case_sensitive: false` compare `equals`, `not_equals`, `contains`, `starts_with`, `ends_with`, `in`, `not_in`, `has` and `not_has` conditions case-insensitively. Any other value, or no value, is case-sensitive, and ordering operators and rollout bucketing are unaffected.
-- Case-insensitive matching lowercases both sides like JavaScript `toLowerCase()`, with no full case folding, so `STRASSE` does not match `straße`.
+- A condition with boolean `case_sensitive: false` compares `equals`, `not_equals`, `contains`, `starts_with`, `ends_with`, `in`, `not_in`, `has` and `not_has` case-insensitively, but only when both the context value and the condition value are strings. Numbers and booleans still compare exactly (so `True` does not match `"TRUE"`). Any other value, or no value, is case-sensitive.
+- The field lives on individual non-logical conditions, including those inside nested AND/OR `clauses`. Other conditions in the same rule are unaffected, a rule-level `case_sensitive` is ignored, and ordering operators and rollout bucketing never use it.
+- Case-insensitive matching lowercases both sides with Python `str.lower()`, the closest locale-independent equivalent of JavaScript `toLowerCase()`, with no full case folding, so `STRASSE` does not match `straße`.
 - Use `set_provider_and_wait` (or call `provider.initialize` yourself) so the first definitions fetch completes before evaluating flags.
 - See [`examples/local_evaluation.py`](examples/local_evaluation.py).
 

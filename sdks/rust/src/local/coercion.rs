@@ -524,22 +524,55 @@ fn compare_values(actual: &Value, expected: &Value) -> Option<Ordering> {
     cache.compare_values(actual, expected)
 }
 
-/// `in`/`not_in`: any non-null element string-equals the target.
-pub(crate) fn contains_value(values: &[Value], target: &Value) -> bool {
-    let expected = js_string(target);
+/// Lowercases like JavaScript `toLowerCase()` when `case_insensitive`; borrows otherwise.
+///
+/// This is simple lowercasing, not Unicode case folding, so `ß` does not equal `SS`.
+/// Final sigma is handled like JavaScript (`ΣΑΣ` lowercases to `σας`).
+pub(crate) fn fold_case(value: Cow<'_, str>, case_insensitive: bool) -> Cow<'_, str> {
+    if case_insensitive {
+        Cow::Owned(value.to_lowercase())
+    } else {
+        value
+    }
+}
 
-    values
-        .iter()
-        .any(|value| !value.is_null() && js_string(value) == expected)
+/// `in`/`not_in`: any non-null element string-equals the target.
+///
+/// With `case_insensitive`, only string-to-string pairs ignore case; other pairs compare exactly.
+pub(crate) fn contains_value(values: &[Value], target: &Value, case_insensitive: bool) -> bool {
+    contains_matching(values, target, case_insensitive, |value| !value.is_null())
 }
 
 /// `has`/`not_has`: any scalar element string-equals the target.
-pub(crate) fn contains_primitive_value(values: &[Value], target: &Value) -> bool {
-    let expected = js_string(target);
+///
+/// With `case_insensitive`, only string-to-string pairs ignore case; other pairs compare exactly.
+pub(crate) fn contains_primitive_value(
+    values: &[Value],
+    target: &Value,
+    case_insensitive: bool,
+) -> bool {
+    contains_matching(values, target, case_insensitive, is_scalar)
+}
 
-    values
-        .iter()
-        .any(|value| is_scalar(value) && js_string(value) == expected)
+fn contains_matching(
+    values: &[Value],
+    target: &Value,
+    case_insensitive: bool,
+    eligible: fn(&Value) -> bool,
+) -> bool {
+    let exact = js_string(target);
+    let folded = fold_case(exact.clone(), case_insensitive && target.is_string());
+
+    values.iter().any(|value| {
+        if !eligible(value) {
+            return false;
+        }
+        if case_insensitive && target.is_string() && value.is_string() {
+            fold_case(js_string(value), true) == folded
+        } else {
+            js_string(value) == exact
+        }
+    })
 }
 
 #[cfg(test)]
@@ -852,11 +885,20 @@ mod tests {
         let values = json!(["US", 1, true, null, ["a", "b"], {"x": 1}]);
         let values = values.as_array().unwrap_or_else(|| unreachable!());
 
-        assert!(contains_value(values, &json!("1")));
-        assert!(contains_value(values, &json!("a,b")));
-        assert!(contains_value(values, &json!("[object Object]")));
-        assert!(!contains_value(values, &Value::Null));
-        assert!(contains_primitive_value(values, &json!("true")));
-        assert!(!contains_primitive_value(values, &json!("a,b")));
+        assert!(contains_value(values, &json!("1"), false));
+        assert!(contains_value(values, &json!("a,b"), false));
+        assert!(contains_value(values, &json!("[object Object]"), false));
+        assert!(!contains_value(values, &Value::Null, false));
+        assert!(contains_primitive_value(values, &json!("true"), false));
+        assert!(!contains_primitive_value(values, &json!("a,b"), false));
+        assert!(!contains_value(values, &json!("us"), false));
+        assert!(contains_value(values, &json!("us"), true));
+        // Non-string elements compare exactly even in case-insensitive mode.
+        assert!(!contains_value(values, &json!("TRUE"), true));
+        assert!(contains_value(values, &json!("true"), true));
+        assert!(!contains_value(&[json!("us")], &json!(true), true));
+        assert!(!contains_value(values, &Value::Null, true));
+        assert!(contains_primitive_value(values, &json!("us"), true));
+        assert!(!contains_primitive_value(values, &json!("A,B"), true));
     }
 }

@@ -113,6 +113,7 @@ provider.shutdown_provider().await;
 - The auth token needs app **read** permission, not `evaluate`.
 - `endpoint`, when set, must end in `/evaluate` so the definitions URL can be derived, and `account_id` must match the account in that URL, because rollout bucketing uses it.
 - Incompatible with `cache_ttl`.
+- A condition with boolean `false` for `case_sensitive` compares `equals`, `not_equals`, `contains`, `starts_with`, `ends_with`, `in`, `not_in`, `has` and `not_has` case-insensitively, but only when both sides are strings (numbers and booleans still compare exactly, so `true` does not match `"TRUE"`). Matching uses simple lowercasing, not full Unicode case folding, so `STRASSE` does not match `straße`. Other conditions in the same rule, including siblings in the same AND/OR group, are unaffected. Ordering operators and rollout bucketing ignore it, logical groups do not carry it, and a rule-level `case_sensitive` has no effect. When it is absent or anything other than boolean `false` (including the string `"false"`), comparisons are case-sensitive.
 - Local evaluations do **not** appear in server-side analytics.
 - Later refresh failures mark the provider `STALE` and keep the last good definitions. `last_refresh_error()` returns the most recent fetch failure.
 

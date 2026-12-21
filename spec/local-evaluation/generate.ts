@@ -4,8 +4,8 @@
  * Imports the data-plane `evaluateFlag` by path from a sibling flagship checkout
  * and writes cases.json. Dev-only — not part of any package build.
  *
- * Usage (from repo root):
- *   FLAGSHIP_REPO=../flagship node --harmony-temporal --import tsx spec/local-evaluation/generate.ts
+ * Usage (from repo root, with Node.js 26+):
+ *   FLAGSHIP_REPO=../flagship node --import tsx spec/local-evaluation/generate.ts
  */
 import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -256,12 +256,21 @@ for (const [name, conditions, context] of [
 	['equal-offsets', [base('v', 'after', cutoff)], { v: '2027-01-01T01:00:00+01:00' }],
 	['compact-offset', [base('v', 'before', cutoff)], { v: '20270101t0030+01' }],
 	['reduced-time', [base('v', 'after', '2027-01-01T12:34+01')], { v: '2027-01-01T11:34:00.001Z' }],
+	['hour-only', [base('v', 'after', cutoff)], { v: '2027-01-01T12Z' }],
+	['mixed-clock-separators', [base('v', 'after', cutoff)], { v: '2027-01-01T12:3400Z' }],
 	['fractional-offset', [base('v', 'before', cutoff)], { v: '2027-01-01T00:00:00+00:00:00.000000001' }],
+	['mixed-offset-separators', [base('v', 'after', cutoff)], { v: '2027-01-01T12:34+01:2345' }],
 	['sub-millisecond-equal', [base('v', 'after', '2027-01-01T00:00:00.000000001Z')], { v: '2027-01-01T00:00:00.000999999Z' }],
 	['leap-second', [base('v', 'before', cutoff)], { v: '2026-12-31T23:59:60Z' }],
 	['zone-annotation', [base('v', 'before', cutoff)], { v: '2026-12-31T23:00Z[Europe/Paris][u-ca=iso8601]' }],
+	['unknown-critical-annotation', [base('v', 'after', cutoff)], { v: '2027-01-01T12Z[!foo=bar]' }],
+	['duplicate-calendar', [base('v', 'after', cutoff)], { v: '2027-01-01T12Z[u-ca=iso8601][u-ca=gregory]' }],
+	['duplicate-critical-calendar', [base('v', 'after', cutoff)], { v: '2027-01-01T12Z[u-ca=iso8601][!u-ca=gregory]' }],
 	['expanded-year', [base('v', 'after', cutoff)], { v: '+010000-01-01T00:00:00Z' }],
+	['maximum-instant', [base('v', 'after', cutoff)], { v: '+275760-09-13T00:00:00Z' }],
+	['minimum-instant', [base('v', 'before', cutoff)], { v: '-271821-04-20T00:00:00Z' }],
 	['outside-range', [base('v', 'after', cutoff)], { v: '+275760-09-13T00:00:00.000000001Z' }],
+	['below-range', [base('v', 'before', cutoff)], { v: '-271821-04-19T23:59:59.999999999Z' }],
 	['invalid-calendar-date', [base('v', 'before', cutoff)], { v: '2026-02-30T00:00:00Z' }],
 	['invalid-offset', [base('v', 'before', cutoff)], { v: '2026-01-01T00:00:00+24:00' }],
 	['missing-offset', [base('v', 'before', cutoff)], { v: '2026-12-31T23:59:59' }],

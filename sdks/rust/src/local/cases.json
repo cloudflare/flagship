@@ -1480,6 +1480,84 @@
 			}
 		},
 		{
+			"name": "datetime-hour-only",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "after",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2027-01-01T12Z"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "datetime-mixed-clock-separators",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "after",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2027-01-01T12:3400Z"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
 			"name": "datetime-fractional-offset",
 			"definitions": {
 				"flags": {
@@ -1516,6 +1594,45 @@
 				"value": "hit",
 				"variant": "hit",
 				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "datetime-mixed-offset-separators",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "after",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2027-01-01T12:34+01:2345"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
 			}
 		},
 		{
@@ -1636,6 +1753,123 @@
 			}
 		},
 		{
+			"name": "datetime-unknown-critical-annotation",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "after",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2027-01-01T12Z[!foo=bar]"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "datetime-duplicate-calendar",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "after",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2027-01-01T12Z[u-ca=iso8601][u-ca=gregory]"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "datetime-duplicate-critical-calendar",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "after",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2027-01-01T12Z[u-ca=iso8601][!u-ca=gregory]"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
 			"name": "datetime-expanded-year",
 			"definitions": {
 				"flags": {
@@ -1675,6 +1909,84 @@
 			}
 		},
 		{
+			"name": "datetime-maximum-instant",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "after",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "+275760-09-13T00:00:00Z"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "datetime-minimum-instant",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "before",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "-271821-04-20T00:00:00Z"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
 			"name": "datetime-outside-range",
 			"definitions": {
 				"flags": {
@@ -1705,6 +2017,45 @@
 			"flagKey": "datetime_ops",
 			"context": {
 				"v": "+275760-09-13T00:00:00.000000001Z"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "datetime-below-range",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "before",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "-271821-04-19T23:59:59.999999999Z"
 			},
 			"now": 1798761600000,
 			"expected": {

@@ -48,7 +48,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: pnpm/action-setup@v6.1.0
+      - uses: pnpm/action-setup@v6.1.1
         with:
           version: '12'
 
@@ -57,13 +57,13 @@ jobs:
           node-version: 24.18.0
           registry-url: https://registry.npmjs.org
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
       # `uv` is needed by `.github/changeset-version.ts` to refresh `uv.lock`
       # when the Python SDK version is bumped.
-      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           working-directory: sdks/python
 
@@ -76,7 +76,7 @@ jobs:
       - run: pnpm run build
 
       - id: changesets
-        uses: changesets/action@v2.1.2
+        uses: changesets/action@v2.2.0
         with:
           version-script: pnpm tsx .github/changeset-version.ts
           publish-script: pnpm tsx .github/release-sdks.ts publish
@@ -166,7 +166,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 

@@ -25,9 +25,11 @@ export function classifySdkChanges(paths: Array<string>): SdkChanges {
 
 	return {
 		typescript: typescript.some((path) => path.startsWith('src/') || ['package.json', 'tsconfig.json', 'tsdown.config.ts'].includes(path)),
-		python: python.some((path) => path.startsWith('src/') || path === 'pyproject.toml'),
-		go: go.some((path) => (!path.includes('/') && path.endsWith('.go') && !path.endsWith('_test.go')) || path === 'go.mod'),
-		rust: rust.some((path) => path.startsWith('src/') || path === 'Cargo.toml'),
+		python: python.some((path) => path.startsWith('src/') || ['pyproject.toml', 'uv.lock'].includes(path)),
+		go: go.some(
+			(path) => (!path.includes('/') && path.endsWith('.go') && !path.endsWith('_test.go')) || ['go.mod', 'go.sum'].includes(path),
+		),
+		rust: rust.some((path) => path.startsWith('src/') || ['Cargo.toml', 'Cargo.lock'].includes(path)),
 	};
 }
 

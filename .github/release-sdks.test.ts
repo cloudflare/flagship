@@ -57,7 +57,7 @@ void test('excludes generated changelogs', () => {
 	);
 });
 
-void test('includes package and build configuration changes but excludes lockfiles', () => {
+void test('includes package and build configuration changes', () => {
 	assert.deepEqual(
 		classifySdkChanges(['sdks/typescript/package.json', 'sdks/python/pyproject.toml', 'sdks/go/go.mod', 'sdks/rust/Cargo.toml']),
 		{
@@ -67,7 +67,22 @@ void test('includes package and build configuration changes but excludes lockfil
 			rust: true,
 		},
 	);
-	assert.deepEqual(classifySdkChanges(['sdks/python/uv.lock', 'sdks/go/go.sum', 'sdks/rust/Cargo.lock', 'sdks/rust/package.json']), {
+	assert.deepEqual(classifySdkChanges(['sdks/rust/package.json']), {
+		typescript: false,
+		python: false,
+		go: false,
+		rust: false,
+	});
+});
+
+void test('includes native lockfile changes', () => {
+	assert.deepEqual(classifySdkChanges(['sdks/python/uv.lock', 'sdks/go/go.sum', 'sdks/rust/Cargo.lock']), {
+		typescript: false,
+		python: true,
+		go: true,
+		rust: true,
+	});
+	assert.deepEqual(classifySdkChanges(['pnpm-lock.yaml', 'sdks/typescript/examples/pnpm-lock.yaml']), {
 		typescript: false,
 		python: false,
 		go: false,
@@ -118,6 +133,18 @@ void test('reports no changes when the head commit is not a release commit', () 
 	commit(repo, 'docs: unrelated follow-up');
 
 	assert.deepEqual(detectSdkChanges('HEAD', repo), { typescript: false, python: false, go: false, rust: false });
+});
+
+void test('publishes native SDKs for dependency-only lockfile refreshes', () => {
+	const repo = createRepository();
+	git(repo, 'tag', 'sdks/go/v0.1.0');
+	write(repo, 'sdks/python/uv.lock', 'refreshed\n');
+	write(repo, 'sdks/go/go.sum', 'refreshed\n');
+	write(repo, 'sdks/rust/Cargo.lock', 'refreshed\n');
+	commit(repo, 'chore: upgrade deps');
+	releaseCommit(repo, '0.2.0');
+
+	assert.deepEqual(detectSdkChanges('HEAD', repo), { typescript: false, python: true, go: true, rust: true });
 });
 
 void test('does not publish native SDKs for documentation changes', () => {

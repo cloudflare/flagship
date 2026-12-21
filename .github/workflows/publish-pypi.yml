@@ -22,7 +22,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           working-directory: sdks/python
 
@@ -34,7 +34,7 @@ jobs:
       # job's OIDC identity; uv publish then uploads the *.publish.attestation
       # files next to each distribution automatically (PEP 740).
       - name: Generate PEP 740 attestations
-        uses: astral-sh/attest-action@39b6ce43875c196a579e31635b11aa2a2036384a # v0.0.7
+        uses: astral-sh/attest-action@feb3cb0c981e24ce823147a4d0027be06c8276d5 # v0.0.8
         with:
           paths: sdks/python/dist/*
 

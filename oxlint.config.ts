@@ -5,6 +5,8 @@ export default defineConfig({
 	...cloudflare,
 	// Keep the correctness category already enforced in CI.
 	categories: { ...cloudflare.categories, correctness: 'error' },
+	// `pnpm run typecheck` runs the compiler against each package's tsconfig, which excludes tests.
+	options: { ...cloudflare.options, typeCheck: false },
 	ignorePatterns: [...(cloudflare.ignorePatterns ?? []), '**/dist/**', '**/build/**', '**/.wrangler/**'],
 	rules: {
 		...cloudflare.rules,
@@ -77,14 +79,6 @@ export default defineConfig({
 			rules: { 'typescript/no-unsafe-member-access': 'off' },
 		},
 		{
-			files: ['sdks/typescript/examples/server-local.ts', 'sdks/typescript/examples/server.ts'],
-			rules: { 'unicorn/prefer-top-level-await': 'off' },
-		},
-		{
-			files: ['sdks/typescript/src/client.ts', 'sdks/typescript/src/context.ts', 'sdks/typescript/tests/context.test.ts'],
-			rules: { 'quality/no-known-value-widening': 'off' },
-		},
-		{
 			files: [
 				'sdks/typescript/src/client.ts',
 				'sdks/typescript/src/hooks/telemetry-hook.ts',
@@ -95,10 +89,6 @@ export default defineConfig({
 				'spec/local-evaluation/generate.ts',
 			],
 			rules: { 'quality/no-unsafe-dictionary-type': 'off' },
-		},
-		{
-			files: ['sdks/typescript/src/client.ts', 'sdks/typescript/src/local/evaluate.ts', 'sdks/typescript/tests/flag-metadata.test.ts'],
-			rules: { 'quality/no-object-parameters': 'off' },
 		},
 		{
 			files: ['sdks/typescript/src/context.ts', 'sdks/typescript/src/server-provider.ts', 'sdks/typescript/tests/client.test.ts'],

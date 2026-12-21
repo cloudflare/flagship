@@ -23,12 +23,12 @@ rustls-no-provider = ["reqwest/rustls-no-provider"]
 open-feature = "0.3.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["http2"] }
 ryu-js = "1.0.4"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["float_roundtrip", "raw_value"] }
-tokio = { version = "1.54.1", features = ["rt", "sync", "time"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "raw_value"] }
+tokio = { version = "1.55.0", features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "test-util"] }
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "test-util"] }
 
 [lints.rust]
 missing_docs = "warn"

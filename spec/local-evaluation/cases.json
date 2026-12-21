@@ -1285,6 +1285,870 @@
 			}
 		},
 		{
+			"name": "datetime-before",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "before",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2026-12-31T23:59:59.999Z"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "datetime-after",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "after",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2027-01-01T01:00:00.001+01:00"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "datetime-equal-offsets",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "after",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2027-01-01T01:00:00+01:00"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "datetime-compact-offset",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "before",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "20270101t0030+01"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "datetime-reduced-time",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "after",
+										"value": "2027-01-01T12:34+01"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2027-01-01T11:34:00.001Z"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "datetime-fractional-offset",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "before",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2027-01-01T00:00:00+00:00:00.000000001"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "datetime-sub-millisecond-equal",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "after",
+										"value": "2027-01-01T00:00:00.000000001Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2027-01-01T00:00:00.000999999Z"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "datetime-leap-second",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "before",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2026-12-31T23:59:60Z"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "datetime-zone-annotation",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "before",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2026-12-31T23:00Z[Europe/Paris][u-ca=iso8601]"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "datetime-expanded-year",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "after",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "+010000-01-01T00:00:00Z"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "datetime-outside-range",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "after",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "+275760-09-13T00:00:00.000000001Z"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "datetime-invalid-calendar-date",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "before",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2026-02-30T00:00:00Z"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "datetime-invalid-offset",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "before",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2026-01-01T00:00:00+24:00"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "datetime-missing-offset",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "before",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2026-12-31T23:59:59"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "datetime-invalid-cutoff",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "before",
+										"value": "2027-01-01"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2026-12-31T23:59:59Z"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "datetime-non-string",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "before",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": 0
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "datetime-missing-attribute",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "before",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {},
+			"now": 1798761600000,
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "datetime-before-now",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "$now",
+										"operator": "before",
+										"value": "2027-01-01T00:00:00.001Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {},
+			"now": 1798761600000,
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "datetime-after-now",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"logical_operator": "AND",
+										"clauses": [
+											{
+												"attribute": "$now",
+												"operator": "after",
+												"value": "2026-12-31T23:59:59.999Z"
+											},
+											{
+												"attribute": "$now",
+												"operator": "before",
+												"value": "2027-01-01T00:00:00.001Z"
+											}
+										]
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"$now": "1900-01-01T00:00:00Z"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "datetime-equal-now",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "$now",
+										"operator": "after",
+										"value": "2027-01-01T00:00:00Z"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"$now": "2100-01-01T00:00:00Z"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "datetime-now-cutoff-invalid",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "before",
+										"value": "$now"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "2026-12-31T23:59:59Z"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "datetime-now-literal-equality",
+			"definitions": {
+				"flags": {
+					"datetime_ops": {
+						"key": "datetime_ops",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "equals",
+										"value": "$now"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "datetime_ops",
+			"context": {
+				"v": "$now"
+			},
+			"now": 1798761600000,
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
 			"name": "order-array-attr",
 			"definitions": {
 				"flags": {

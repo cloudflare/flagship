@@ -4,6 +4,8 @@
  * @internal
  */
 
+import { parseInstantMillis } from './instant.js';
+
 export type FlagValue = boolean | string | number | Record<string, unknown> | Array<unknown>;
 export type EvaluationReason = 'STATIC' | 'TARGETING_MATCH' | 'DEFAULT' | 'DISABLED' | 'SPLIT' | 'ERROR';
 export type EvaluationContextValue =
@@ -53,6 +55,8 @@ export type Operator =
 	| 'less_than'
 	| 'greater_than_or_equals'
 	| 'less_than_or_equals'
+	| 'before'
+	| 'after'
 	| 'contains'
 	| 'starts_with'
 	| 'ends_with'
@@ -300,19 +304,19 @@ export function murmurhash3(str: string, seed: number): number {
 	return h >>> 0;
 }
 
-function evaluateCondition(condition: Condition, context: EvaluationContext): boolean {
+function evaluateCondition(condition: Condition, context: EvaluationContext, now: number): boolean {
 	if ('logical_operator' in condition) {
 		const { logical_operator, clauses } = condition;
 		if (logical_operator === 'AND') {
 			for (const clause of clauses) {
-				if (!evaluateCondition(clause, context)) {
+				if (!evaluateCondition(clause, context, now)) {
 					return false;
 				}
 			}
 			return true;
 		}
 		for (const clause of clauses) {
-			if (evaluateCondition(clause, context)) {
+			if (evaluateCondition(clause, context, now)) {
 				return true;
 			}
 		}
@@ -320,6 +324,11 @@ function evaluateCondition(condition: Condition, context: EvaluationContext): bo
 	}
 
 	const { attribute, operator, value: target, case_sensitive } = condition;
+	if (operator === 'before' || operator === 'after') {
+		const actual = attribute === '$now' ? now : parseInstantMillis(getContextValue(context, attribute));
+		const expected = parseInstantMillis(target);
+		return actual !== undefined && expected !== undefined && (operator === 'before' ? actual < expected : actual > expected);
+	}
 	const attrValue = getContextValue(context, attribute);
 	if (attrValue === undefined) {
 		return false;
@@ -366,12 +375,12 @@ function evaluateCondition(condition: Condition, context: EvaluationContext): bo
 
 /**
  * Evaluate a single flag definition against the provided context.
- * Pure function — no I/O.
  */
 export function evaluateFlag(
 	flagDef: EvalFlag,
 	context: EvaluationContext,
 	accountId: string,
+	now = Date.now(),
 ): { value: FlagValue; variant: string; reason: EvaluationReason; metadata?: EvalFlag['metadata'] } {
 	const serve = (variant: string, reason: EvaluationReason) => {
 		if (!hasOwn(flagDef.variations, variant)) {
@@ -396,7 +405,7 @@ export function evaluateFlag(
 		let ruleMatches = true;
 
 		for (const condition of rule.conditions) {
-			if (!evaluateCondition(condition, context)) {
+			if (!evaluateCondition(condition, context, now)) {
 				ruleMatches = false;
 				break;
 			}

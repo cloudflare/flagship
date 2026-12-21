@@ -6,6 +6,7 @@ import { ErrorCode } from '@openfeature/server-sdk';
 import { FlagshipClient, resolveDefinitionsEndpoint } from '../src/client.js';
 import { evaluateFlag, FlagConfigError, murmurhash3 } from '../src/local/evaluate.js';
 import type { EvalFlag } from '../src/local/evaluate.js';
+import { parseInstantMillis } from '../src/local/instant.js';
 import { FlagshipServerProvider } from '../src/server-provider.js';
 
 const __dirname = import.meta.dirname;
@@ -17,6 +18,7 @@ const suite = JSON.parse(readFileSync(casesPath, 'utf8')) as {
 		accountId: string;
 		flagKey: string;
 		context: Record<string, unknown>;
+		now?: number;
 		expected: { value: unknown; variant: string; reason: string } | { error: string } | { reasonOneOf: Array<string> };
 	}>;
 	murmur: Array<{ name: string; input: string; seed: number; expected: number }>;
@@ -30,6 +32,41 @@ const noopLogger: Logger = {
 };
 
 describe('local evaluation engine — JS edge cases', () => {
+	it('preserves the explicit offset with a Workerd-compatible zone annotation', () => {
+		expect(parseInstantMillis('2027-01-01T12:00+01[Europe/1Paris]')).toBe(Date.parse('2027-01-01T11:00:00Z'));
+		expect(parseInstantMillis('2027-01-01T12:00+01[Europe/1Paris][UTC]')).toBeUndefined();
+	});
+
+	it('uses one clock reading for all current-time conditions', () => {
+		const cutoff = Date.parse('2027-01-01T00:00:00Z');
+		const clock = vi
+			.spyOn(Date, 'now')
+			.mockReturnValueOnce(cutoff)
+			.mockReturnValue(cutoff + 1);
+		const flagDef: EvalFlag = {
+			key: 'launch-window',
+			enabled: true,
+			default_variation: 'off',
+			variations: { off: false, on: true },
+			rules: [
+				{
+					conditions: [
+						{ attribute: '$now', operator: 'after', value: '2026-12-31T23:59:59.999Z' },
+						{ attribute: '$now', operator: 'before', value: '2027-01-01T00:00:00.001Z' },
+					],
+					serve_variation: 'on',
+				},
+			],
+		};
+		try {
+			expect(evaluateFlag(flagDef, {}, 'acct')).toMatchObject({ value: true });
+			expect(clock).toHaveBeenCalledTimes(1);
+			expect(evaluateFlag(flagDef, {}, 'acct')).toMatchObject({ value: false });
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
 	it('orders Infinity via Number()', () => {
 		const flagDef: EvalFlag = {
 			key: 'inf',
@@ -49,17 +86,17 @@ describe('local evaluation engine — shared vectors', () => {
 			expect(flagDef).toBeDefined();
 
 			if ('error' in c.expected) {
-				expect(() => evaluateFlag(flagDef, c.context as never, c.accountId)).toThrow(FlagConfigError);
+				expect(() => evaluateFlag(flagDef, c.context as never, c.accountId, c.now)).toThrow(FlagConfigError);
 				return;
 			}
 
 			if ('reasonOneOf' in c.expected) {
-				const result = evaluateFlag(flagDef, c.context as never, c.accountId);
+				const result = evaluateFlag(flagDef, c.context as never, c.accountId, c.now);
 				expect(c.expected.reasonOneOf).toContain(result.reason);
 				return;
 			}
 
-			const result = evaluateFlag(flagDef, c.context as never, c.accountId);
+			const result = evaluateFlag(flagDef, c.context as never, c.accountId, c.now);
 			expect(result).toEqual({
 				value: c.expected.value,
 				variant: c.expected.variant,

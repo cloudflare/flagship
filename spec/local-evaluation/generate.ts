@@ -5,7 +5,7 @@
  * and writes cases.json. Dev-only — not part of any package build.
  *
  * Usage (from repo root):
- *   FLAGSHIP_REPO=../flagship npx tsx spec/local-evaluation/generate.ts
+ *   FLAGSHIP_REPO=../flagship node --harmony-temporal --import tsx spec/local-evaluation/generate.ts
  */
 import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -93,6 +93,7 @@ interface ConformanceCase {
 	accountId: string;
 	flagKey: string;
 	context: Record<string, unknown>;
+	now?: number;
 	expected: CaseExpected;
 }
 
@@ -123,16 +124,17 @@ function or(...clauses: Array<unknown>) {
 	return { logical_operator: 'OR' as const, clauses };
 }
 
-function caseOf(name: string, flagDef: EvalFlag, context: Record<string, unknown>, accountId = ACCOUNT): ConformanceCase {
+function caseOf(name: string, flagDef: EvalFlag, context: Record<string, unknown>, accountId = ACCOUNT, now?: number): ConformanceCase {
 	const definitions = { flags: { [flagDef.key]: flagDef } };
 	try {
-		const result = evaluateFlag(flagDef, context, accountId);
+		const result = evaluateFlag(flagDef, context, accountId, now === undefined ? undefined : { now, legacyDatetimeOrdering: true });
 		return {
 			name,
 			definitions,
 			accountId,
 			flagKey: flagDef.key,
 			context,
+			...(now === undefined ? null : { now }),
 			expected: { value: result.value, variant: result.variant, reason: result.reason },
 		};
 	} catch (error) {
@@ -242,6 +244,46 @@ for (const [name, operator, attrValue, target, shouldMatch] of [
 		// still include; generator truth comes from evaluateFlag
 	}
 	cases.push(c);
+}
+
+// --- DATETIME TARGETING ---
+
+const cutoff = '2027-01-01T00:00:00Z';
+const now = Date.parse(cutoff);
+for (const [name, conditions, context] of [
+	['before', [base('v', 'before', cutoff)], { v: '2026-12-31T23:59:59.999Z' }],
+	['after', [base('v', 'after', cutoff)], { v: '2027-01-01T01:00:00.001+01:00' }],
+	['equal-offsets', [base('v', 'after', cutoff)], { v: '2027-01-01T01:00:00+01:00' }],
+	['compact-offset', [base('v', 'before', cutoff)], { v: '20270101t0030+01' }],
+	['reduced-time', [base('v', 'after', '2027-01-01T12:34+01')], { v: '2027-01-01T11:34:00.001Z' }],
+	['fractional-offset', [base('v', 'before', cutoff)], { v: '2027-01-01T00:00:00+00:00:00.000000001' }],
+	['sub-millisecond-equal', [base('v', 'after', '2027-01-01T00:00:00.000000001Z')], { v: '2027-01-01T00:00:00.000999999Z' }],
+	['leap-second', [base('v', 'before', cutoff)], { v: '2026-12-31T23:59:60Z' }],
+	['zone-annotation', [base('v', 'before', cutoff)], { v: '2026-12-31T23:00Z[Europe/Paris][u-ca=iso8601]' }],
+	['expanded-year', [base('v', 'after', cutoff)], { v: '+010000-01-01T00:00:00Z' }],
+	['outside-range', [base('v', 'after', cutoff)], { v: '+275760-09-13T00:00:00.000000001Z' }],
+	['invalid-calendar-date', [base('v', 'before', cutoff)], { v: '2026-02-30T00:00:00Z' }],
+	['invalid-offset', [base('v', 'before', cutoff)], { v: '2026-01-01T00:00:00+24:00' }],
+	['missing-offset', [base('v', 'before', cutoff)], { v: '2026-12-31T23:59:59' }],
+	['invalid-cutoff', [base('v', 'before', '2027-01-01')], { v: '2026-12-31T23:59:59Z' }],
+	['non-string', [base('v', 'before', cutoff)], { v: 0 }],
+	['missing-attribute', [base('v', 'before', cutoff)], {}],
+	['before-now', [base('$now', 'before', '2027-01-01T00:00:00.001Z')], {}],
+	[
+		'after-now',
+		[and(base('$now', 'after', '2026-12-31T23:59:59.999Z'), base('$now', 'before', '2027-01-01T00:00:00.001Z'))],
+		{ $now: '1900-01-01T00:00:00Z' },
+	],
+	['equal-now', [base('$now', 'after', cutoff)], { $now: '2100-01-01T00:00:00Z' }],
+	['now-cutoff-invalid', [base('v', 'before', '$now')], { v: '2026-12-31T23:59:59Z' }],
+	['now-literal-equality', [base('v', 'equals', '$now')], { v: '$now' }],
+] as const) {
+	const f = flag('datetime_ops', {
+		variations: { none: 'none', hit: 'hit' },
+		default_variation: 'none',
+		rules: [{ conditions: [...conditions], serve_variation: 'hit' }],
+	});
+	cases.push(caseOf(`datetime-${name}`, f, context, ACCOUNT, now));
 }
 
 // non-scalar ordering attr

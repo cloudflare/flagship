@@ -3,9 +3,11 @@
 //!
 //! `cases.json` is a copy of `spec/local-evaluation/cases.json`; a test checks for drift.
 
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap, error::Error, fmt};
 
 use serde_json::{Map, Value};
+use temporal_rs::Instant;
 
 use super::coercion::{
     CoercionCache, contains_primitive_value, contains_value, is_primitive, is_scalar, js_number,
@@ -144,14 +146,21 @@ pub(crate) fn evaluate_flag(
 ) -> Result<EvaluationResult, FlagConfigError> {
     let mut random = ProductionBucketRandom;
 
-    evaluate_flag_with_random(definition, context, account_id, &mut random)
+    let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_millis()).unwrap_or(i64::MAX),
+        Err(error) => {
+            let millis = error.duration().as_nanos().div_ceil(1_000_000);
+            -i64::try_from(millis).unwrap_or(i64::MAX)
+        }
+    };
+    evaluate_flag_at(definition, context, account_id, now, &mut random)
 }
 
-/// [`evaluate_flag`] with an injectable random source.
-pub(crate) fn evaluate_flag_with_random<R: BucketRandom + ?Sized>(
+fn evaluate_flag_at<R: BucketRandom + ?Sized>(
     definition: &Value,
     context: &BTreeMap<String, Value>,
     account_id: &str,
+    now: i64,
     random: &mut R,
 ) -> Result<EvaluationResult, FlagConfigError> {
     let Some(flag) = definition.as_object() else {
@@ -193,9 +202,9 @@ pub(crate) fn evaluate_flag_with_random<R: BucketRandom + ?Sized>(
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let mut matches = conditions
-            .iter()
-            .all(|condition| evaluate_condition_with_cache(condition, context, &mut coercions));
+        let mut matches = conditions.iter().all(|condition| {
+            evaluate_condition_at_depth(condition, context, now, 0, &mut coercions)
+        });
         let rollout = parse_rollout(rule.get("rollout"));
         let is_split = rollout.is_some_and(|rollout| rollout.percentage < 100.0);
 
@@ -336,20 +345,13 @@ fn context_value<'a>(context: &'a BTreeMap<String, Value>, attribute: &str) -> C
 fn evaluate_condition(condition: &Value, context: &BTreeMap<String, Value>) -> bool {
     let mut coercions = CoercionCache::default();
 
-    evaluate_condition_with_cache(condition, context, &mut coercions)
-}
-
-fn evaluate_condition_with_cache(
-    condition: &Value,
-    context: &BTreeMap<String, Value>,
-    coercions: &mut CoercionCache,
-) -> bool {
-    evaluate_condition_at_depth(condition, context, 0, coercions)
+    evaluate_condition_at_depth(condition, context, 0, 0, &mut coercions)
 }
 
 fn evaluate_condition_at_depth(
     condition: &Value,
     context: &BTreeMap<String, Value>,
+    now: i64,
     group_depth: usize,
     coercions: &mut CoercionCache,
 ) -> bool {
@@ -370,10 +372,10 @@ fn evaluate_condition_at_depth(
 
         return match logical_operator.as_str() {
             Some("AND") => clauses.iter().all(|clause| {
-                evaluate_condition_at_depth(clause, context, group_depth + 1, coercions)
+                evaluate_condition_at_depth(clause, context, now, group_depth + 1, coercions)
             }),
             Some("OR") => clauses.iter().any(|clause| {
-                evaluate_condition_at_depth(clause, context, group_depth + 1, coercions)
+                evaluate_condition_at_depth(clause, context, now, group_depth + 1, coercions)
             }),
             _ => false,
         };
@@ -385,10 +387,36 @@ fn evaluate_condition_at_depth(
         return false;
     }
 
+    let target = condition.get("value").unwrap_or(&Value::Null);
+    if matches!(operator, "before" | "after") {
+        let parse_millis = |value: &str| {
+            value
+                .parse::<Instant>()
+                .ok()
+                .map(|instant| instant.epoch_milliseconds())
+        };
+        let actual = if attribute == "$now" {
+            Some(now)
+        } else if let ContextValue::Present(Value::String(value)) =
+            context_value(context, attribute)
+        {
+            parse_millis(value)
+        } else {
+            None
+        };
+        let expected = target.as_str().and_then(parse_millis);
+        return actual.zip(expected).is_some_and(|(actual, expected)| {
+            if operator == "before" {
+                actual < expected
+            } else {
+                actual > expected
+            }
+        });
+    }
+
     let ContextValue::Present(actual) = context_value(context, attribute) else {
         return false;
     };
-    let target = condition.get("value").unwrap_or(&Value::Null);
 
     match operator {
         "equals" | "not_equals" | "contains" | "starts_with" | "ends_with" => {
@@ -499,6 +527,8 @@ mod tests {
         account_id: String,
         flag_key: String,
         context: BTreeMap<String, Value>,
+        #[serde(default)]
+        now: i64,
         expected: Value,
     }
 
@@ -511,6 +541,15 @@ mod tests {
 
     fn fixture_suite() -> FixtureSuite {
         serde_json::from_str(FIXTURE).expect("packaged local-evaluation fixture must be valid")
+    }
+
+    fn evaluate_flag_with_random(
+        definition: &Value,
+        context: &BTreeMap<String, Value>,
+        account_id: &str,
+        random: &mut impl BucketRandom,
+    ) -> Result<EvaluationResult, FlagConfigError> {
+        evaluate_flag_at(definition, context, account_id, 0, random)
     }
 
     fn fixture_flag(case: &FixtureCase) -> &Value {
@@ -573,10 +612,11 @@ mod tests {
                         calls.set(calls.get() + 1);
                         bucket
                     };
-                    let result = evaluate_flag_with_random(
+                    let result = evaluate_flag_at(
                         fixture_flag(case),
                         &case.context,
                         &case.account_id,
+                        case.now,
                         &mut random,
                     )
                     .unwrap_or_else(|error| panic!("{}: {error}", case.name));
@@ -595,10 +635,11 @@ mod tests {
             }
 
             let mut random = || panic!("{} must not use random bucketing", case.name);
-            let result = evaluate_flag_with_random(
+            let result = evaluate_flag_at(
                 fixture_flag(case),
                 &case.context,
                 &case.account_id,
+                case.now,
                 &mut random,
             );
             let expected = case

@@ -22,6 +22,7 @@ type vectorCase struct {
 	AccountID   string          `json:"accountId"`
 	FlagKey     string          `json:"flagKey"`
 	Context     json.RawMessage `json:"context"`
+	Now         int64           `json:"now"`
 	Expected    json.RawMessage `json:"expected"`
 }
 
@@ -168,7 +169,7 @@ func TestSharedVectors(t *testing.T) {
 			decodeUseNumber(t, c.Expected, &expected)
 
 			if _, hasError := expected["error"]; hasError {
-				_, err := evaluateFlag(flagDef, context, c.AccountID)
+				_, err := evaluateFlagAt(flagDef, context, c.AccountID, c.Now)
 				if err == nil {
 					t.Fatal("expected FlagConfigError")
 				}
@@ -179,7 +180,7 @@ func TestSharedVectors(t *testing.T) {
 			}
 
 			if oneOf, ok := expected["reasonOneOf"].([]any); ok {
-				result, err := evaluateFlag(flagDef, context, c.AccountID)
+				result, err := evaluateFlagAt(flagDef, context, c.AccountID, c.Now)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -192,7 +193,7 @@ func TestSharedVectors(t *testing.T) {
 				return
 			}
 
-			result, err := evaluateFlag(flagDef, context, c.AccountID)
+			result, err := evaluateFlagAt(flagDef, context, c.AccountID, c.Now)
 			if err != nil {
 				t.Fatal(err)
 			}

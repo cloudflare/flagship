@@ -458,7 +458,7 @@ func containsPrimitiveValue(values []any, target any) bool {
 	return false
 }
 
-func evaluateCondition(condition any, context map[string]any) bool {
+func evaluateCondition(condition any, context map[string]any, now int64) bool {
 	cond, ok := condition.(map[string]any)
 	if !ok {
 		return false
@@ -470,14 +470,14 @@ func evaluateCondition(condition any, context map[string]any) bool {
 		switch op {
 		case "AND":
 			for _, clause := range clauses {
-				if !evaluateCondition(clause, context) {
+				if !evaluateCondition(clause, context, now) {
 					return false
 				}
 			}
 			return true
 		case "OR":
 			for _, clause := range clauses {
-				if evaluateCondition(clause, context) {
+				if evaluateCondition(clause, context, now) {
 					return true
 				}
 			}
@@ -493,6 +493,19 @@ func evaluateCondition(condition any, context map[string]any) bool {
 		return false
 	}
 	target := cond["value"]
+
+	if operator == "before" || operator == "after" {
+		actual := now
+		if attribute != "$now" {
+			var ok bool
+			actual, ok = parseInstantMillis(getContextValue(context, attribute))
+			if !ok {
+				return false
+			}
+		}
+		expected, ok := parseInstantMillis(target)
+		return ok && ((operator == "before" && actual < expected) || (operator == "after" && actual > expected))
+	}
 
 	attrValue := getContextValue(context, attribute)
 	if _, missing := attrValue.(missingAttr); missing {
@@ -535,10 +548,12 @@ func evaluateCondition(condition any, context map[string]any) bool {
 	}
 }
 
-// evaluateFlag evaluates a single flag definition against the provided context.
-// Pure function — no I/O. Returns flagConfigError when a referenced variation
-// is missing from variations.
+// evaluateFlag returns flagConfigError when a referenced variation is missing.
 func evaluateFlag(flagDef evalFlag, context map[string]any, accountID string) (evaluationResult, error) {
+	return evaluateFlagAt(flagDef, context, accountID, time.Now().UnixMilli())
+}
+
+func evaluateFlagAt(flagDef evalFlag, context map[string]any, accountID string, now int64) (evaluationResult, error) {
 	serve := func(variant string, reason EvaluationReason) (evaluationResult, error) {
 		if _, ok := flagDef.Variations[variant]; !ok {
 			return evaluationResult{}, &flagConfigError{
@@ -566,7 +581,7 @@ func evaluateFlag(flagDef evalFlag, context map[string]any, accountID string) (e
 	for _, rule := range flagDef.Rules {
 		ruleMatches := true
 		for _, condition := range rule.Conditions {
-			if !evaluateCondition(condition, context) {
+			if !evaluateCondition(condition, context, now) {
 				ruleMatches = false
 				break
 			}

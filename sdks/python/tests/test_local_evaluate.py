@@ -109,15 +109,15 @@ def test_shared_vector(case: dict) -> None:  # type: ignore[type-arg]
 
     if "error" in expected:
         with pytest.raises(FlagConfigError):
-            evaluate_flag(flag_def, case["context"], case["accountId"])
+            evaluate_flag(flag_def, case["context"], case["accountId"], now=case.get("now"))
         return
 
     if "reasonOneOf" in expected:
-        result = evaluate_flag(flag_def, case["context"], case["accountId"])
+        result = evaluate_flag(flag_def, case["context"], case["accountId"], now=case.get("now"))
         assert result["reason"] in expected["reasonOneOf"]
         return
 
-    result = evaluate_flag(flag_def, case["context"], case["accountId"])
+    result = evaluate_flag(flag_def, case["context"], case["accountId"], now=case.get("now"))
     assert result["value"] == expected["value"]
     assert result["variant"] == expected["variant"]
     assert result["reason"] == expected["reason"]

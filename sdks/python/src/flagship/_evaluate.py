@@ -11,8 +11,10 @@ import math
 import random
 import re
 from datetime import datetime, timezone
+from time import time_ns
 from typing import Any, Literal, TypedDict
 
+from ._instant import parse_instant_millis
 from .context import JsonValue
 
 __all__ = ["FlagConfigError", "EvaluationResult", "evaluate_flag", "js_number", "js_str", "murmurhash3"]
@@ -310,7 +312,7 @@ def _contains_primitive_value(values: list[Any], target: Any) -> bool:
     return False
 
 
-def _evaluate_condition(condition: Any, context: dict[str, JsonValue]) -> bool:
+def _evaluate_condition(condition: Any, context: dict[str, JsonValue], now: int) -> bool:
     if not isinstance(condition, dict):
         return False
 
@@ -320,9 +322,9 @@ def _evaluate_condition(condition: Any, context: dict[str, JsonValue]) -> bool:
         if not isinstance(clauses, list):
             return False
         if logical_operator == "AND":
-            return all(_evaluate_condition(clause, context) for clause in clauses)
+            return all(_evaluate_condition(clause, context, now) for clause in clauses)
         if logical_operator == "OR":
-            return any(_evaluate_condition(clause, context) for clause in clauses)
+            return any(_evaluate_condition(clause, context, now) for clause in clauses)
         return False
 
     attribute = condition.get("attribute")
@@ -332,6 +334,15 @@ def _evaluate_condition(condition: Any, context: dict[str, JsonValue]) -> bool:
         return False
 
     attr_value = _get_context_value(context, attribute)
+    if operator in ("before", "after"):
+        actual = now if attribute == "$now" else parse_instant_millis(attr_value)
+        expected = parse_instant_millis(target)
+        return (
+            actual is not None
+            and expected is not None
+            and (actual < expected if operator == "before" else actual > expected)
+        )
+
     if attr_value is _MISSING:
         return False
 
@@ -360,10 +371,12 @@ def evaluate_flag(
     flag_def: dict[str, Any],
     context: dict[str, JsonValue],
     account_id: str,
+    *,
+    now: int | None = None,
 ) -> EvaluationResult:
     """Evaluate a single flag definition against the provided context.
 
-    Pure function — no I/O. Raises :class:`FlagConfigError` when a referenced
+    Raises :class:`FlagConfigError` when a referenced
     variation is missing from ``variations``.
     """
     key = flag_def.get("key", "")
@@ -388,6 +401,8 @@ def evaluate_flag(
         return serve(str(flag_def.get("default_variation", "")), "STATIC")
 
     seed: int | None = None
+    if now is None:
+        now = time_ns() // 1_000_000
 
     for rule in rules:
         if not isinstance(rule, dict):
@@ -398,7 +413,7 @@ def evaluate_flag(
 
         rule_matches = True
         for condition in conditions:
-            if not _evaluate_condition(condition, context):
+            if not _evaluate_condition(condition, context, now):
                 rule_matches = False
                 break
 

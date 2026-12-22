@@ -208,6 +208,30 @@ describe('FlagshipServerProvider (binding mode)', () => {
 		});
 	});
 
+	describe('configuration version', () => {
+		it('clears cached binding evaluations before emitting configuration changed', async () => {
+			vi.useFakeTimers();
+			const binding = createMockBinding();
+			binding.getConfigurationVersion = vi.fn().mockResolvedValueOnce('v1').mockResolvedValueOnce('v2');
+			(binding.getBooleanDetails as any).mockResolvedValue({ flagKey: 'flag', value: true, reason: 'DEFAULT' });
+			const provider = new FlagshipServerProvider({
+				binding,
+				cacheTtl: 60_000,
+				configurationVersionCheckInterval: 1000,
+			});
+			const changed = vi.fn();
+			provider.events.addHandler(ProviderEvents.ConfigurationChanged, changed);
+
+			await provider.resolveBooleanEvaluation('flag', false, {}, noopLogger);
+			await vi.advanceTimersByTimeAsync(1000);
+			await provider.resolveBooleanEvaluation('flag', false, {}, noopLogger);
+
+			expect(binding.getBooleanDetails).toHaveBeenCalledTimes(2);
+			expect(changed).toHaveBeenCalledTimes(1);
+			vi.useRealTimers();
+		});
+	});
+
 	// -----------------------------------------------------------------------
 	// Boolean evaluation
 	// -----------------------------------------------------------------------

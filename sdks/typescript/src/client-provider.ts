@@ -197,7 +197,7 @@ export class FlagshipClientProvider implements Provider {
 		this.sse ??= new SseManager(
 			{
 				onRefetch: (metadata, attempt) => this.refresh('hint', metadata, attempt === 0),
-				// Both reasons need a fresh single-use ticket, which a 304 cannot carry, and
+				// Both reasons need a fresh stream URL, which a 304 cannot carry, and
 				// a resume after inactivity must refetch unconditionally.
 				onReconnect: (reason, message) => {
 					if (reason === 'error') {

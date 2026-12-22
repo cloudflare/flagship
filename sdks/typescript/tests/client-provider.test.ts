@@ -716,6 +716,54 @@ describe('FlagshipClientProvider', () => {
 			await provider.onClose();
 		});
 
+		it('backs off refetching and reconnecting while new streams keep failing before they open', async () => {
+			vi.useFakeTimers();
+			/** A stream that fails 10 ms after it is created, as when the stream host is down. */
+			class FailingEventSource extends FakeEventSource {
+				constructor(url: string | URL) {
+					super(url);
+					setTimeout(() => this.emit('error'), 10);
+				}
+			}
+			const fetchBulk = vi.fn().mockResolvedValue(bulk({ eventStreams: streams('t1') }));
+			withClient(fetchBulk);
+			const provider = new FlagshipClientProvider({ endpoint, eventSource: FailingEventSource as unknown as typeof EventSource });
+			await provider.initialize({});
+
+			await vi.advanceTimersByTimeAsync(10_000);
+
+			// Without backoff this is one refetch every 10 ms (about 1,000).
+			expect(fetchBulk.mock.calls.length).toBeLessThan(10);
+			await provider.onClose();
+		});
+
+		it('resets the reconnect backoff once a stream opens', async () => {
+			vi.useFakeTimers();
+			let failing = true;
+			class FlakyEventSource extends FakeEventSource {
+				constructor(url: string | URL) {
+					super(url);
+					setTimeout(() => this.emit(failing ? 'error' : 'open'), 10);
+				}
+			}
+			const fetchBulk = vi.fn().mockResolvedValue(bulk({ eventStreams: streams('t1') }));
+			withClient(fetchBulk);
+			const provider = new FlagshipClientProvider({ endpoint, eventSource: FlakyEventSource as unknown as typeof EventSource });
+			await provider.initialize({});
+			await vi.advanceTimersByTimeAsync(20_000);
+			failing = false;
+			await vi.advanceTimersByTimeAsync(60_000);
+			const opened = fetchBulk.mock.calls.length;
+
+			// After the stream opened, one failure recovers within the first backoff step (under 1 s).
+			failing = true;
+			FakeEventSource.instances.at(-1)?.emit('error');
+			failing = false;
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(fetchBulk.mock.calls.length).toBe(opened + 1);
+			await provider.onClose();
+		});
+
 		it('does not poll by default and skips the poll while a stream is connected', async () => {
 			vi.useFakeTimers();
 			const fetchBulk = vi.fn().mockResolvedValue(bulk({ eventStreams: streams('t1') }));

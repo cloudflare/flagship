@@ -151,7 +151,7 @@ Notes:
 
 ## Quick start — browser
 
-Keep your Flagship credential in your application backend, not in browser code. This example assumes your backend proxies the evaluation routes under `/api/flagship` and brokers SSE tickets.
+Keep your Flagship credential in your application backend, not in browser code. This example assumes your backend proxies the evaluation routes under `/api/flagship` and brokers SSE stream URLs.
 
 ```typescript
 import { OpenFeature } from '@openfeature/web-sdk';
@@ -169,9 +169,9 @@ const client = OpenFeature.getClient();
 const darkMode = client.getBooleanValue('dark-mode', false);
 ```
 
-### Broker browser SSE tickets
+### Broker browser SSE stream URLs
 
-Use the low-level client on your backend to request evaluations and a fresh stream ticket for an approved browser origin:
+Use the low-level client on your backend to request evaluations and a fresh stream URL for an approved browser origin:
 
 ```typescript
 import { FlagshipClient } from '@cloudflare/flagship/server';
@@ -188,9 +188,9 @@ const response = await flagship.evaluateAllResponse(context, undefined, {
 
 Replace `APP_ID`, `ACCOUNT_ID`, and `FLAGSHIP_TOKEN` with your server-side configuration. Supply the authenticated user's evaluation `context`. Validate the browser origin against your application's policy; do not blindly forward an untrusted value.
 
-Return the evaluations and advertised `eventStreams` to the browser, preserving the response ETag for subsequent revalidation. The browser connects directly to the advertised SSE URL using its limited-use ticket. Evaluation refreshes and fresh-ticket requests still go through your backend; forward version hints and request a fresh ticket after disconnection.
+Return the evaluations and advertised `eventStreams` to the browser, preserving the response ETag for subsequent revalidation. The browser connects directly to the advertised SSE URL, whose credentials are short-lived. Evaluation refreshes and fresh stream URLs still go through your backend; forward version hints and request a fresh stream URL after disconnection.
 
-`browserOrigin` is supported per request by `evaluateAllResponse`, `fetchBulk`, and `fetchDefinitionsResponse`. It sets `Origin` and requests SSE discovery without sending `If-None-Match`, so a `304` cannot suppress a fresh ticket. It does not change client defaults or the server provider's own connections. Use canonical HTTPS origins; loopback HTTP origins are accepted for local development, subject to server policy. Browsers set their own Origin header and must not use this backend option.
+`browserOrigin` is supported per request by `evaluateAllResponse`, `fetchBulk`, and `fetchDefinitionsResponse`. It sets `Origin` and requests SSE discovery without sending `If-None-Match`, so a `304` cannot suppress a fresh stream URL. It does not change client defaults or the server provider's own connections. Use canonical HTTPS origins; loopback HTTP origins are accepted for local development, subject to server policy. Browsers set their own Origin header and must not use this backend option.
 
 ### Change detection
 
@@ -208,7 +208,7 @@ When a change event arrives, the provider refreshes its cache before it emits `P
 
 To use any OFREP-compatible server, pass `ofrepBaseUrl` (the URL up to, but not including, `/ofrep`) and `headers` instead of `appId` or `endpoint`. The provider's default request timeout is 10 seconds.
 
-Event stream URLs can carry credentials such as single-use tickets. Don't log or store them.
+Event stream URLs can carry credentials such as short-lived tokens. Don't log or store them.
 
 Local-evaluation server providers emit `PROVIDER_CONFIGURATION_CHANGED` after a changed definitions snapshot has been applied. Binding providers can lazily invalidate cached evaluations when the platform binding exposes `getConfigurationVersion()`.
 

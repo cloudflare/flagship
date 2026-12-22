@@ -19,8 +19,8 @@ type Callbacks = {
 	 */
 	onRefetch: (metadata: RefetchMetadata | undefined, attempt: number) => Promise<string | undefined> | void;
 	/**
-	 * Refetches and requests fresh stream descriptors. Tickets are single-use, so
-	 * the provider must call `connect()` with the new descriptors.
+	 * Refetches and requests fresh stream descriptors. Stream URLs can carry short-lived
+	 * credentials, so the provider must call `connect()` with the new descriptors.
 	 */
 	onReconnect: (reason: ReconnectReason, message: string) => Promise<string | undefined> | void;
 };
@@ -57,7 +57,7 @@ export class SseManager {
 
 	/**
 	 * True while a stream is open and healthy. Streams persist across configuration
-	 * versions, so providers neither request a new ticket nor reconnect while active.
+	 * versions, so providers neither request a new stream URL nor reconnect while active.
 	 */
 	get active(): boolean {
 		return this.sources.length > 0 && !this.stale;
@@ -97,6 +97,12 @@ export class SseManager {
 					this.message(event);
 				}
 			});
+			// Only an opened stream ends the backoff: one that fails before opening is still an outage.
+			source.addEventListener('open', () => {
+				if (this.sources.includes(source)) {
+					this.reconnectAttempt = 0;
+				}
+			});
 			source.addEventListener('error', () => {
 				if (!this.sources.includes(source)) {
 					return;
@@ -115,7 +121,6 @@ export class SseManager {
 			return false;
 		}
 		this.stale = false;
-		this.reconnectAttempt = 0;
 		return true;
 	}
 
@@ -214,7 +219,22 @@ export class SseManager {
 		this.retry = undefined;
 		this.stale = true;
 		const generation = this.generation;
-		void Promise.resolve()
+		// The first failure refetches right away. If the streams it reconnects to fail again before
+		// opening, wait with backoff first, so an outage doesn't become a refetch-and-reconnect loop.
+		const wait =
+			reason === 'resume' || this.reconnectAttempt === 0
+				? Promise.resolve()
+				: new Promise<void>((resolve) => {
+						this.reconnect = setTimeout(
+							() => {
+								this.reconnect = undefined;
+								resolve();
+							},
+							reconnectDelay(this.reconnectAttempt - 1),
+						);
+					});
+		this.reconnectAttempt++;
+		void wait
 			.then(async () => {
 				if (this.generation !== generation) {
 					return undefined;
@@ -226,7 +246,7 @@ export class SseManager {
 				if (this.generation !== generation || this.sources.length > 0 || this.reconnect || this.idle) {
 					return;
 				}
-				const delay = Math.min(30_000, 500 * 2 ** Math.min(this.reconnectAttempt++, 6)) * (0.75 + Math.random() * 0.5);
+				const delay = reconnectDelay(this.reconnectAttempt++);
 				this.reconnect = setTimeout(() => {
 					this.reconnect = undefined;
 					if (this.generation === generation) {
@@ -268,13 +288,18 @@ export class SseManager {
 			if (!this.idle) {
 				return;
 			}
-			// Tickets are single-use, so never reopen the old URL: the provider refetches
-			// unconditionally, requests fresh descriptors, and reconnects with them.
+			// The old URL's credentials may have expired, so never reopen it: the provider
+			// refetches unconditionally, requests fresh descriptors, and reconnects with them.
 			this.idle = false;
 			this.recoverConnection('resume', 'SSE resumed after inactivity');
 		};
 		document.addEventListener('visibilitychange', this.visibility);
 	}
+}
+
+/** Exponential backoff from about 0.5 s to 30 s, with jitter. */
+function reconnectDelay(attempt: number): number {
+	return Math.min(30_000, 500 * 2 ** Math.min(attempt, 6)) * (0.75 + Math.random() * 0.5);
 }
 
 function usableStreams(streams: Array<FlagshipEventStream>): Array<FlagshipEventStream> {

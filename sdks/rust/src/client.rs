@@ -223,7 +223,7 @@ impl FlagshipClient {
     }
 
     /// Opens a server-sent events stream without credentials: stream URLs carry
-    /// their own single-use tickets. The timeout covers only the response head.
+    /// their own short-lived credentials. The timeout covers only the response head.
     pub(crate) async fn open_stream(&self, url: Url) -> Result<reqwest::Response, FlagshipError> {
         let send = self
             .inner

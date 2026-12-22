@@ -863,8 +863,8 @@ async fn poll_loop(weak: Weak<Inner>, epoch: u64, interval: Duration) {
     }
 }
 
-/// Holds every advertised event stream open. Stream URLs carry single-use
-/// tickets, so a dropped connection is replaced by rediscovering fresh
+/// Holds every advertised event stream open. Stream URLs carry short-lived
+/// credentials, so a dropped connection is replaced by rediscovering fresh
 /// descriptors, never by reopening an old URL.
 struct SessionControl {
     connected: AtomicBool,

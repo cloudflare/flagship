@@ -646,7 +646,7 @@ func (p *ClientProvider) bulkURL() string {
 }
 
 // streamSession holds every advertised event stream open and turns hints into
-// refreshes. Stream URLs carry single-use tickets, so a dropped connection is
+// refreshes. Stream URLs carry short-lived credentials, so a dropped connection is
 // replaced by rediscovering fresh descriptors, never by reopening an old URL.
 type streamSession struct {
 	provider    *ClientProvider

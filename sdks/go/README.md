@@ -139,7 +139,7 @@ See `examples/local` for a full program.
 
 ## Configuration Events
 
-Set `ConfigurationEvents: true` to listen for configuration changes in either local or HTTP evaluation mode. The provider obtains a short-lived, single-use stream URL through an authenticated definitions (local mode) or bulk evaluation (HTTP mode) request. The stream carries **notification hints only**: the provider refreshes definitions or bulk evaluation before emitting an OpenFeature configuration-changed event. Local mode keeps its configured `RefreshInterval`; enabling SSE does not disable polling.
+Set `ConfigurationEvents: true` to listen for configuration changes in either local or HTTP evaluation mode. The provider obtains a short-lived stream URL through an authenticated definitions (local mode) or bulk evaluation (HTTP mode) request. The stream carries **notification hints only**: the provider refreshes definitions or bulk evaluation before emitting an OpenFeature configuration-changed event. Local mode keeps its configured `RefreshInterval`; enabling SSE does not disable polling.
 
 ```go
 provider, err := flagship.NewProvider(flagship.Options{
@@ -151,7 +151,7 @@ provider, err := flagship.NewProvider(flagship.Options{
 })
 ```
 
-The token needs app read permission for stream discovery. In HTTP mode, `Endpoint` must end in `/evaluate` so the bulk evaluation URL can be derived. Each reconnect obtains a new ticket and performs an unconditional refresh; one connection is not guaranteed to last forever. Call `Shutdown` to stop the background subscriber. Do not log or share stream URLs because their tickets grant access to a single stream.
+The token needs app read permission for stream discovery. In HTTP mode, `Endpoint` must end in `/evaluate` so the bulk evaluation URL can be derived. Each reconnect obtains a new stream URL and performs an unconditional refresh; one connection is not guaranteed to last forever. Call `Shutdown` to stop the background subscriber. Do not log or share stream URLs: until they expire, their credentials grant access to the app's stream.
 
 ## Static-Context Provider
 

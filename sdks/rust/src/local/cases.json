@@ -276,7 +276,7 @@
 									{
 										"attribute": "n",
 										"operator": "equals",
-										"value": 1e+21
+										"value": 1e21
 									}
 								],
 								"serve_variation": "hit"
@@ -1314,9 +1314,7 @@
 			"accountId": "aaaabbbbccccdddd1111222233334444",
 			"flagKey": "order_ops",
 			"context": {
-				"v": [
-					5
-				]
+				"v": [5]
 			},
 			"expected": {
 				"value": "none",
@@ -1342,9 +1340,7 @@
 									{
 										"attribute": "v",
 										"operator": "greater_than",
-										"value": [
-											1
-										]
+										"value": [1]
 									}
 								],
 								"serve_variation": "hit"
@@ -1382,12 +1378,7 @@
 									{
 										"attribute": "country",
 										"operator": "in",
-										"value": [
-											"US",
-											"CA",
-											1,
-											true
-										]
+										"value": ["US", "CA", 1, true]
 									}
 								],
 								"serve_variation": "hit"
@@ -1425,12 +1416,7 @@
 									{
 										"attribute": "country",
 										"operator": "in",
-										"value": [
-											"US",
-											"CA",
-											1,
-											true
-										]
+										"value": ["US", "CA", 1, true]
 									}
 								],
 								"serve_variation": "hit"
@@ -1468,12 +1454,7 @@
 									{
 										"attribute": "country",
 										"operator": "in",
-										"value": [
-											"US",
-											"CA",
-											1,
-											true
-										]
+										"value": ["US", "CA", 1, true]
 									}
 								],
 								"serve_variation": "hit"
@@ -1511,10 +1492,7 @@
 									{
 										"attribute": "country",
 										"operator": "in",
-										"value": [
-											"US",
-											"CA"
-										]
+										"value": ["US", "CA"]
 									}
 								],
 								"serve_variation": "hit"
@@ -1552,9 +1530,7 @@
 									{
 										"attribute": "country",
 										"operator": "in",
-										"value": [
-											"US"
-										]
+										"value": ["US"]
 									}
 								],
 								"serve_variation": "hit"
@@ -1592,9 +1568,7 @@
 									{
 										"attribute": "country",
 										"operator": "not_in",
-										"value": [
-											"US"
-										]
+										"value": ["US"]
 									}
 								],
 								"serve_variation": "hit"
@@ -1632,10 +1606,7 @@
 									{
 										"attribute": "country",
 										"operator": "not_in",
-										"value": [
-											"US",
-											"CA"
-										]
+										"value": ["US", "CA"]
 									}
 								],
 								"serve_variation": "hit"
@@ -1723,11 +1694,7 @@
 			"accountId": "aaaabbbbccccdddd1111222233334444",
 			"flagKey": "set_ops",
 			"context": {
-				"tags": [
-					"alpha",
-					"beta",
-					3
-				]
+				"tags": ["alpha", "beta", 3]
 			},
 			"expected": {
 				"value": "hit",
@@ -1765,10 +1732,7 @@
 			"accountId": "aaaabbbbccccdddd1111222233334444",
 			"flagKey": "set_ops",
 			"context": {
-				"tags": [
-					"alpha",
-					"beta"
-				]
+				"tags": ["alpha", "beta"]
 			},
 			"expected": {
 				"value": "none",
@@ -1806,9 +1770,7 @@
 			"accountId": "aaaabbbbccccdddd1111222233334444",
 			"flagKey": "set_ops",
 			"context": {
-				"tags": [
-					"alpha"
-				]
+				"tags": ["alpha"]
 			},
 			"expected": {
 				"value": "hit",
@@ -2772,10 +2734,7 @@
 			"flagKey": "rollout_random",
 			"context": {},
 			"expected": {
-				"reasonOneOf": [
-					"SPLIT",
-					"DEFAULT"
-				]
+				"reasonOneOf": ["SPLIT", "DEFAULT"]
 			}
 		},
 		{
@@ -2808,10 +2767,7 @@
 				"targetingKey": null
 			},
 			"expected": {
-				"reasonOneOf": [
-					"SPLIT",
-					"DEFAULT"
-				]
+				"reasonOneOf": ["SPLIT", "DEFAULT"]
 			}
 		},
 		{
@@ -3073,14 +3029,8 @@
 						"enabled": true,
 						"default_variation": "a",
 						"variations": {
-							"a": [
-								1
-							],
-							"b": [
-								1,
-								2,
-								"x"
-							]
+							"a": [1],
+							"b": [1, 2, "x"]
 						},
 						"rules": [
 							{
@@ -3103,11 +3053,7 @@
 				"x": "1"
 			},
 			"expected": {
-				"value": [
-					1,
-					2,
-					"x"
-				],
+				"value": [1, 2, "x"],
 				"variant": "b",
 				"reason": "TARGETING_MATCH"
 			}
@@ -3519,10 +3465,7 @@
 									{
 										"attribute": "country",
 										"operator": "in",
-										"value": [
-											"US",
-											"CA"
-										],
+										"value": ["US", "CA"],
 										"case_sensitive": false
 									}
 								],
@@ -3561,10 +3504,7 @@
 									{
 										"attribute": "country",
 										"operator": "not_in",
-										"value": [
-											"US",
-											"CA"
-										],
+										"value": ["US", "CA"],
 										"case_sensitive": false
 									}
 								],
@@ -3603,10 +3543,7 @@
 									{
 										"attribute": "country",
 										"operator": "not_in",
-										"value": [
-											"US",
-											"CA"
-										],
+										"value": ["US", "CA"],
 										"case_sensitive": false
 									}
 								],
@@ -3645,10 +3582,7 @@
 									{
 										"attribute": "country",
 										"operator": "not_in",
-										"value": [
-											"US",
-											"CA"
-										]
+										"value": ["US", "CA"]
 									}
 								],
 								"serve_variation": "hit"
@@ -3686,10 +3620,7 @@
 									{
 										"attribute": "v",
 										"operator": "in",
-										"value": [
-											null,
-											"X"
-										],
+										"value": [null, "X"],
 										"case_sensitive": false
 									}
 								],
@@ -3741,10 +3672,7 @@
 			"accountId": "aaaabbbbccccdddd1111222233334444",
 			"flagKey": "case",
 			"context": {
-				"tags": [
-					"alpha",
-					"beta"
-				]
+				"tags": ["alpha", "beta"]
 			},
 			"expected": {
 				"value": "hit",
@@ -3783,9 +3711,7 @@
 			"accountId": "aaaabbbbccccdddd1111222233334444",
 			"flagKey": "case",
 			"context": {
-				"tags": [
-					"beta"
-				]
+				"tags": ["beta"]
 			},
 			"expected": {
 				"value": "none",
@@ -3824,9 +3750,7 @@
 			"accountId": "aaaabbbbccccdddd1111222233334444",
 			"flagKey": "case",
 			"context": {
-				"tags": [
-					"gamma"
-				]
+				"tags": ["gamma"]
 			},
 			"expected": {
 				"value": "hit",
@@ -3866,9 +3790,7 @@
 			"flagKey": "case",
 			"context": {
 				"tags": [
-					[
-						"x"
-					],
+					["x"],
 					{
 						"x": 1
 					}
@@ -4054,7 +3976,7 @@
 									{
 										"attribute": "n",
 										"operator": "equals",
-										"value": 1e+21,
+										"value": 1e21,
 										"case_sensitive": false
 									}
 								],
@@ -4106,7 +4028,7 @@
 			"accountId": "aaaabbbbccccdddd1111222233334444",
 			"flagKey": "case",
 			"context": {
-				"n": 1e+21
+				"n": 1e21
 			},
 			"expected": {
 				"value": "none",
@@ -4145,7 +4067,7 @@
 			"accountId": "aaaabbbbccccdddd1111222233334444",
 			"flagKey": "case",
 			"context": {
-				"n": 1e+21
+				"n": 1e21
 			},
 			"expected": {
 				"value": "hit",
@@ -4171,10 +4093,7 @@
 									{
 										"attribute": "v",
 										"operator": "in",
-										"value": [
-											true,
-											"x"
-										],
+										"value": [true, "x"],
 										"case_sensitive": false
 									}
 								],
@@ -4213,10 +4132,7 @@
 									{
 										"attribute": "v",
 										"operator": "in",
-										"value": [
-											true,
-											"X"
-										],
+										"value": [true, "X"],
 										"case_sensitive": false
 									}
 								],
@@ -4268,9 +4184,7 @@
 			"accountId": "aaaabbbbccccdddd1111222233334444",
 			"flagKey": "case",
 			"context": {
-				"tags": [
-					true
-				]
+				"tags": [true]
 			},
 			"expected": {
 				"value": "none",
@@ -4309,10 +4223,7 @@
 			"accountId": "aaaabbbbccccdddd1111222233334444",
 			"flagKey": "case",
 			"context": {
-				"tags": [
-					true,
-					"true"
-				]
+				"tags": [true, "true"]
 			},
 			"expected": {
 				"value": "hit",
@@ -4699,9 +4610,7 @@
 									{
 										"attribute": "country",
 										"operator": "in",
-										"value": [
-											"US"
-										]
+										"value": ["US"]
 									}
 								],
 								"serve_variation": "hit",
@@ -5016,9 +4925,7 @@
 										"attribute": "plan",
 										"operator": "equals",
 										"value": "PRO",
-										"case_sensitive": [
-											false
-										]
+										"case_sensitive": [false]
 									}
 								],
 								"serve_variation": "hit"

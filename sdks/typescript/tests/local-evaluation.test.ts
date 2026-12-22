@@ -75,6 +75,22 @@ describe('local evaluation engine — shared vectors', () => {
 	}
 });
 
+describe('local evaluation engine — public flag marker', () => {
+	it('ignores a public: true field on a definitions entry', () => {
+		const flagDef = {
+			key: 'pub',
+			enabled: true,
+			public: true,
+			default_variation: 'off',
+			variations: { off: false, on: true },
+			rules: [{ conditions: [{ attribute: 'plan', operator: 'equals', value: 'pro' }], serve_variation: 'on' }],
+		} as EvalFlag;
+
+		expect(evaluateFlag(flagDef, { plan: 'pro' }, 'acct')).toMatchObject({ value: true, variant: 'on', reason: 'TARGETING_MATCH' });
+		expect(evaluateFlag(flagDef, { plan: 'free' }, 'acct')).toMatchObject({ value: false, variant: 'off' });
+	});
+});
+
 describe('resolveDefinitionsEndpoint', () => {
 	it('builds definitions URL from appId + accountId', () => {
 		expect(
@@ -243,6 +259,19 @@ describe('FlagshipServerProvider local evaluation', () => {
 						localEvaluation: true,
 					}),
 			).toThrow(/accountId/);
+		});
+
+		it('throws the publicEvaluations conflict before deriving the definitions URL', () => {
+			// A /public/evaluate endpoint would also fail definitions derivation; the clear error must win.
+			for (const options of [
+				{ endpoint: 'https://api.example.com/v1/a/apps/b/public/evaluate' },
+				{ endpoint: 'https://api.example.com/not-evaluate' },
+				{ appId: 'app-1' },
+			]) {
+				expect(() => new FlagshipServerProvider({ ...options, localEvaluation: true, publicEvaluations: true })).toThrow(
+					/localEvaluation is incompatible with publicEvaluations/,
+				);
+			}
 		});
 
 		it('throws when localEvaluation + cacheTtl', () => {

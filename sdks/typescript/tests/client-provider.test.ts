@@ -318,6 +318,88 @@ describe('FlagshipClientProvider', () => {
 		});
 	});
 
+	describe('public evaluations', () => {
+		const unauthorized = () => new FlagshipError('HTTP 401: Unauthorized', FlagshipErrorCode.NETWORK_ERROR, { status: 401 });
+		const publicEndpoint = 'https://api.example.com/v1/a/apps/b/public/evaluate';
+		const flag = (variant: string): FlagshipBulkEvaluationResult => ({ key: 'f', value: variant === 'on', reason: 'DEFAULT', variant });
+
+		it('passes publicEvaluations through to the client', () => {
+			new FlagshipClientProvider({ endpoint: publicEndpoint, publicEvaluations: true });
+
+			expect(FlagshipClient).toHaveBeenCalledWith(expect.objectContaining({ publicEvaluations: true }));
+		});
+
+		it('goes READY with an empty cache on a bulk 401 and warns when logging is on', async () => {
+			const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+			mockBulk(unauthorized());
+			const provider = new FlagshipClientProvider({ endpoint: publicEndpoint, publicEvaluations: true, logging: true });
+			const onReady = vi.fn();
+			provider.events.addHandler(ProviderEvents.Ready, onReady);
+
+			await provider.initialize({});
+
+			expect(provider.status).toBe(ProviderStatus.READY);
+			expect(onReady).toHaveBeenCalledTimes(1);
+			expect(consoleSpy).toHaveBeenCalledWith('[Flagship] No public flags are available for this app (HTTP 401)');
+			expect(provider.resolveBooleanEvaluation('f', true, {}, noopLogger)).toMatchObject({
+				value: true,
+				errorCode: ErrorCode.FLAG_NOT_FOUND,
+			});
+			consoleSpy.mockRestore();
+		});
+
+		it('does not log the 401 warning when logging is off', async () => {
+			const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+			mockBulk(unauthorized());
+			const provider = new FlagshipClientProvider({ endpoint: publicEndpoint, publicEvaluations: true });
+
+			await provider.initialize({});
+
+			expect(provider.status).toBe(ProviderStatus.READY);
+			expect(consoleSpy).not.toHaveBeenCalled();
+			consoleSpy.mockRestore();
+		});
+
+		it('keeps a bulk 403 fatal in public mode', async () => {
+			mockBulk(new FlagshipError('HTTP 403', FlagshipErrorCode.NETWORK_ERROR, { status: 403 }));
+			const provider = new FlagshipClientProvider({ endpoint: publicEndpoint, publicEvaluations: true });
+
+			await expect(provider.initialize()).rejects.toMatchObject({ code: ErrorCode.PROVIDER_FATAL });
+			expect(provider.status).toBe(ProviderStatus.FATAL);
+		});
+
+		it('keeps a bulk 401 fatal when public mode is off', async () => {
+			mockBulk(unauthorized());
+			const provider = new FlagshipClientProvider({ endpoint });
+
+			await expect(provider.initialize()).rejects.toMatchObject({ code: ErrorCode.PROVIDER_FATAL });
+		});
+
+		it('clears the cache and emits CONFIGURATION_CHANGED on a poll 401 without going STALE', async () => {
+			vi.useFakeTimers();
+			try {
+				mockBulk([flag('on')], unauthorized());
+				const provider = new FlagshipClientProvider({ endpoint: publicEndpoint, publicEvaluations: true, pollInterval: 1000 });
+				const onChanged = vi.fn();
+				const onStale = vi.fn();
+				provider.events.addHandler(ProviderEvents.ConfigurationChanged, onChanged);
+				provider.events.addHandler(ProviderEvents.Stale, onStale);
+				await provider.initialize({});
+				expect(provider.resolveBooleanEvaluation('f', false, {}, noopLogger).value).toBe(true);
+
+				await vi.advanceTimersByTimeAsync(1000);
+
+				expect(provider.status).toBe(ProviderStatus.READY);
+				expect(onStale).not.toHaveBeenCalled();
+				expect(onChanged).toHaveBeenCalledWith(expect.objectContaining({ flagsChanged: ['f'] }));
+				expect(provider.resolveBooleanEvaluation('f', false, {}, noopLogger)).toMatchObject({ errorCode: ErrorCode.FLAG_NOT_FOUND });
+				await provider.onClose();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+	});
+
 	describe('polling', () => {
 		const pollInterval = 1000;
 		const flag = (variant: string): FlagshipBulkEvaluationResult => ({ key: 'f', value: variant === 'on', reason: 'DEFAULT', variant });

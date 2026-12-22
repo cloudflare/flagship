@@ -127,6 +127,10 @@ Each sub-path is a separate bundle (built with tsdown) so importing one never pu
 
 The constructor accepts a discriminated union: provide **either** HTTP config (`appId`, `accountId`, etc.) **or** a `binding` field — never both. Providing both throws immediately.
 
+### Public (auth-less) evaluations
+
+The TypeScript SDK has an opt-in public mode (`publicEvaluations`). It never sends credentials and evaluates against the `/client/v4/accounts/{account}/flagship/apps/{app}/public/evaluate` route on the same base URL as authenticated mode (default `https://api.cloudflare.com`). Only flags with `public: true` resolve; a public-route 401 means "not found or not public" and maps to `FLAG_NOT_FOUND` without retrying. Public mode rejects an auth token, local evaluation and the TypeScript `binding`, and strips any `Authorization` header. A custom `endpoint` must end in `/public/evaluate`.
+
 ### Python
 
 The Python SDK is published as `cloudflare-flagship` and supports HTTP evaluation and local evaluation.
@@ -144,7 +148,7 @@ The Go SDK is published through Go modules at `github.com/cloudflare/flagship/sd
 - `FlagshipClient` handles endpoint construction, auth headers, retries, timeouts, and response parsing.
 - `ServerProvider` implements the OpenFeature Go provider interface, including context-aware initialization, provider events, and typed resolution details.
 - With `LocalEvaluation` enabled, the provider downloads flag definitions during initialization, evaluates flags in-process, and refreshes definitions in the background.
-- Built-in `LoggingHook` and `TelemetryHook` mirror the other SDK hook conveniences.
+- There are no built-in hooks; `Options.Hooks` is passed through to OpenFeature.
 - Native Cloudflare Workers binding mode is not available in Go.
 
 ### Rust

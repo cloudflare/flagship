@@ -16,6 +16,25 @@ const FLAGSHIP_APP_ID = 'your-app-id';
 const FLAGSHIP_ACCOUNT_ID = 'your-account-id';
 
 /**
+ * Public (auth-less) setup: no token, only flags with `public: true` resolve.
+ */
+async function publicClientSetup() {
+	const { OpenFeature } = await import('@openfeature/web-sdk');
+	const { FlagshipClientProvider } = await import('@cloudflare/flagship/web');
+
+	await OpenFeature.setProviderAndWait(
+		new FlagshipClientProvider({
+			appId: FLAGSHIP_APP_ID,
+			accountId: FLAGSHIP_ACCOUNT_ID,
+			publicEvaluations: true,
+		}),
+	);
+
+	await OpenFeature.setContext({ targetingKey: 'user-123' });
+	return OpenFeature.getClient().getBooleanValue('new-banner', false);
+}
+
+/**
  * Basic client provider setup with caching
  */
 async function basicClientSetup() {
@@ -286,4 +305,12 @@ function getUserCountry(): string {
 	return 'US';
 }
 
-export { basicClientSetup, handleUserLogin, checkEvaluationDetails, progressiveEnhancement, cacheMonitoring, productionClientApp };
+export {
+	publicClientSetup,
+	basicClientSetup,
+	handleUserLogin,
+	checkEvaluationDetails,
+	progressiveEnhancement,
+	cacheMonitoring,
+	productionClientApp,
+};

@@ -460,7 +460,7 @@ class FlagshipClientProvider(AbstractProvider):
 class _StreamSession:
     """Holds every advertised event stream open and turns their hints into refreshes.
 
-    Tickets in stream URLs are single-use, so a dropped connection is replaced by
+    Stream URLs carry short-lived credentials, so a dropped connection is replaced by
     rediscovering fresh descriptors, never by reopening an old URL.
     """
 

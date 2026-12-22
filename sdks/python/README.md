@@ -173,7 +173,7 @@ Notes:
 
 ## Configuration events
 
-Set `configuration_events=True` to subscribe to OFREP SSE notifications in local or HTTP evaluation mode. The provider discovers a single-use stream ticket through an authenticated definitions (local) or bulk evaluation (HTTP) request, then refreshes the normal endpoint before emitting an OpenFeature configuration-changed event. Existing local definitions polling remains enabled.
+Set `configuration_events=True` to subscribe to OFREP SSE notifications in local or HTTP evaluation mode. The provider discovers a short-lived stream URL through an authenticated definitions (local) or bulk evaluation (HTTP) request, then refreshes the normal endpoint before emitting an OpenFeature configuration-changed event. Existing local definitions polling remains enabled.
 
 ```python
 provider = FlagshipServerProvider(

@@ -3057,6 +3057,2645 @@
 				"variant": "b",
 				"reason": "TARGETING_MATCH"
 			}
+		},
+		{
+			"name": "case-default-sensitive",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "email",
+										"operator": "equals",
+										"value": "Alice@Example.com"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"email": "alice@example.com"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-true-sensitive",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "email",
+										"operator": "equals",
+										"value": "Alice@Example.com",
+										"case_sensitive": true
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"email": "alice@example.com"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-true-exact",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "email",
+										"operator": "equals",
+										"value": "Alice@Example.com",
+										"case_sensitive": true
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"email": "Alice@Example.com"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-equals",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "email",
+										"operator": "equals",
+										"value": "Alice@Example.com",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"email": "ALICE@example.COM"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-not-equals-same",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "not_equals",
+										"value": "Pro",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "PRO"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-false-not-equals-diff",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "not_equals",
+										"value": "Pro",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "free"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-not-equals-null",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "not_equals",
+										"value": "Pro",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": null
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-contains",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "ua",
+										"operator": "contains",
+										"value": "CHROME",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"ua": "Mozilla/5.0 chrome/120"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-starts-with",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "path",
+										"operator": "starts_with",
+										"value": "/ADMIN",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"path": "/admin/users"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-ends-with",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "email",
+										"operator": "ends_with",
+										"value": "@EXAMPLE.COM",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"email": "bob@example.com"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-in",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "country",
+										"operator": "in",
+										"value": ["US", "CA"],
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"country": "ca"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-not-in-member",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "country",
+										"operator": "not_in",
+										"value": ["US", "CA"],
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"country": "ca"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-false-not-in-nonmember",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "country",
+										"operator": "not_in",
+										"value": ["US", "CA"],
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"country": "mx"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-sensitive-not-in-member",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "country",
+										"operator": "not_in",
+										"value": ["US", "CA"]
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"country": "ca"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-in-skips-null",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "in",
+										"value": [null, "X"],
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"v": "null"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-false-has",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "tags",
+										"operator": "has",
+										"value": "BETA",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"tags": ["alpha", "beta"]
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-not-has-member",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "tags",
+										"operator": "not_has",
+										"value": "BETA",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"tags": ["beta"]
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-false-not-has-nonmember",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "tags",
+										"operator": "not_has",
+										"value": "BETA",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"tags": ["gamma"]
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-has-skips-nonscalar",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "tags",
+										"operator": "has",
+										"value": "X",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"tags": [
+					["x"],
+					{
+						"x": 1
+					}
+				]
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-false-numeric-string",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "n",
+										"operator": "equals",
+										"value": "1E3",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"n": "1e3"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-boolean-attr-vs-string-target",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "flag",
+										"operator": "equals",
+										"value": "TRUE",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"flag": true
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-false-boolean-target-vs-string-attr",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "flag",
+										"operator": "equals",
+										"value": true,
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"flag": "TRUE"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-false-boolean-target-exact-string-attr",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "flag",
+										"operator": "equals",
+										"value": true,
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"flag": "true"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-number-target-vs-string-attr",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "n",
+										"operator": "equals",
+										"value": 1e21,
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"n": "1E+21"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-false-number-attr-vs-string-target",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "n",
+										"operator": "equals",
+										"value": "1E+21",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"n": 1e21
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-false-number-attr-exact-string-target",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "n",
+										"operator": "equals",
+										"value": "1e+21",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"n": 1e21
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-in-boolean-member-not-folded",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "in",
+										"value": [true, "x"],
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"v": "TRUE"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-false-in-string-member-folded",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "in",
+										"value": [true, "X"],
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"v": "x"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-has-boolean-member-not-folded",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "tags",
+										"operator": "has",
+										"value": "TRUE",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"tags": [true]
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-false-has-string-member-folded",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "tags",
+										"operator": "has",
+										"value": "TRUE",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"tags": [true, "true"]
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-ordering-unaffected",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "greater_than",
+										"value": "B",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"v": "a"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-false-ordering-infinity",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "greater_than",
+										"value": "5",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"v": "Infinity"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-unicode-lower",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "name",
+										"operator": "equals",
+										"value": "ÄBC",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"name": "äbc"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-unicode-no-folding",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "street",
+										"operator": "equals",
+										"value": "STRASSE",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"street": "straße"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-false-final-sigma",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "word",
+										"operator": "equals",
+										"value": "ΟΔΟΣ",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"word": "οδοσ"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-false-final-sigma-match",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "word",
+										"operator": "equals",
+										"value": "ΟΔΟΣ",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"word": "οδος"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-rollout-bucket-upper",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "PRO",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit",
+								"rollout": {
+									"percentage": 50,
+									"attribute": "targetingKey"
+								}
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro",
+				"targetingKey": "USER-1"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "SPLIT"
+			}
+		},
+		{
+			"name": "case-false-rollout-bucket-lower",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "PRO",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit",
+								"rollout": {
+									"percentage": 50,
+									"attribute": "targetingKey"
+								}
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro",
+				"targetingKey": "user-1"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-rule-level-false-ignored",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "PRO"
+									}
+								],
+								"serve_variation": "hit",
+								"case_sensitive": false
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-rule-level-false-ignored-in",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "country",
+										"operator": "in",
+										"value": ["US"]
+									}
+								],
+								"serve_variation": "hit",
+								"case_sensitive": false
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"country": "us"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-rule-level-true-condition-false",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "PRO",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit",
+								"case_sensitive": true
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-rule-level-false-condition-true",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "PRO",
+										"case_sensitive": true
+									}
+								],
+								"serve_variation": "hit",
+								"case_sensitive": false
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-malformed-string-false",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "PRO",
+										"case_sensitive": "false"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-malformed-string-False",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "PRO",
+										"case_sensitive": "False"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-malformed-zero",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "PRO",
+										"case_sensitive": 0
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-malformed-null",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "PRO",
+										"case_sensitive": null
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-malformed-object",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "PRO",
+										"case_sensitive": {}
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-malformed-array-false",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "PRO",
+										"case_sensitive": [false]
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-malformed-string-false-exact",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "PRO",
+										"case_sensitive": "false"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "PRO"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-logical-group-value-ignored",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"logical_operator": "AND",
+										"clauses": [
+											{
+												"attribute": "plan",
+												"operator": "equals",
+												"value": "PRO"
+											},
+											{
+												"attribute": "region",
+												"operator": "equals",
+												"value": "EU"
+											}
+										],
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro",
+				"region": "eu"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-logical-group-value-ignored-child-false",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"logical_operator": "OR",
+										"clauses": [
+											{
+												"attribute": "plan",
+												"operator": "equals",
+												"value": "PRO"
+											},
+											{
+												"attribute": "region",
+												"operator": "equals",
+												"value": "EU",
+												"case_sensitive": false
+											}
+										],
+										"case_sensitive": true
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro",
+				"region": "eu"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-nested-all-false",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"logical_operator": "AND",
+										"clauses": [
+											{
+												"attribute": "plan",
+												"operator": "equals",
+												"value": "PRO",
+												"case_sensitive": false
+											},
+											{
+												"logical_operator": "OR",
+												"clauses": [
+													{
+														"attribute": "region",
+														"operator": "equals",
+														"value": "EU",
+														"case_sensitive": false
+													},
+													{
+														"attribute": "x",
+														"operator": "equals",
+														"value": "y",
+														"case_sensitive": false
+													}
+												]
+											}
+										]
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro",
+				"region": "eu"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-nested-mixed-match",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"logical_operator": "AND",
+										"clauses": [
+											{
+												"attribute": "plan",
+												"operator": "equals",
+												"value": "PRO",
+												"case_sensitive": false
+											},
+											{
+												"logical_operator": "OR",
+												"clauses": [
+													{
+														"attribute": "region",
+														"operator": "equals",
+														"value": "EU"
+													},
+													{
+														"attribute": "tier",
+														"operator": "equals",
+														"value": "GOLD",
+														"case_sensitive": false
+													}
+												]
+											}
+										]
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro",
+				"region": "eu",
+				"tier": "gold"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-nested-mixed-sensitive-leaf-blocks",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"logical_operator": "AND",
+										"clauses": [
+											{
+												"attribute": "plan",
+												"operator": "equals",
+												"value": "PRO",
+												"case_sensitive": false
+											},
+											{
+												"logical_operator": "OR",
+												"clauses": [
+													{
+														"attribute": "region",
+														"operator": "equals",
+														"value": "EU"
+													},
+													{
+														"attribute": "tier",
+														"operator": "equals",
+														"value": "GOLD"
+													}
+												]
+											}
+										]
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro",
+				"region": "eu",
+				"tier": "gold"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-nested-mixed-sensitive-leaf-exact",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"logical_operator": "AND",
+										"clauses": [
+											{
+												"attribute": "plan",
+												"operator": "equals",
+												"value": "PRO",
+												"case_sensitive": false
+											},
+											{
+												"logical_operator": "OR",
+												"clauses": [
+													{
+														"attribute": "region",
+														"operator": "equals",
+														"value": "EU"
+													},
+													{
+														"attribute": "tier",
+														"operator": "equals",
+														"value": "GOLD"
+													}
+												]
+											}
+										]
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro",
+				"region": "EU"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-nested-deep-true-inside-false",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"logical_operator": "OR",
+										"clauses": [
+											{
+												"logical_operator": "AND",
+												"clauses": [
+													{
+														"attribute": "a",
+														"operator": "equals",
+														"value": "X",
+														"case_sensitive": false
+													},
+													{
+														"logical_operator": "AND",
+														"clauses": [
+															{
+																"attribute": "b",
+																"operator": "equals",
+																"value": "Y",
+																"case_sensitive": true
+															},
+															{
+																"attribute": "c",
+																"operator": "equals",
+																"value": "Z",
+																"case_sensitive": false
+															}
+														]
+													}
+												]
+											}
+										]
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"a": "x",
+				"b": "y",
+				"c": "z"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-nested-deep-exact-passes",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"logical_operator": "OR",
+										"clauses": [
+											{
+												"logical_operator": "AND",
+												"clauses": [
+													{
+														"attribute": "a",
+														"operator": "equals",
+														"value": "X",
+														"case_sensitive": false
+													},
+													{
+														"logical_operator": "AND",
+														"clauses": [
+															{
+																"attribute": "b",
+																"operator": "equals",
+																"value": "Y",
+																"case_sensitive": true
+															},
+															{
+																"attribute": "c",
+																"operator": "equals",
+																"value": "Z",
+																"case_sensitive": false
+															}
+														]
+													}
+												]
+											}
+										]
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"a": "x",
+				"b": "Y",
+				"c": "z"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-mixed-rule-insensitive-only",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "email",
+										"operator": "equals",
+										"value": "Alice@Example.com",
+										"case_sensitive": false
+									},
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "Pro"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"email": "ALICE@EXAMPLE.COM",
+				"plan": "Pro"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-mixed-rule-sensitive-condition-blocks",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "email",
+										"operator": "equals",
+										"value": "Alice@Example.com",
+										"case_sensitive": false
+									},
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "Pro"
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"email": "ALICE@EXAMPLE.COM",
+				"plan": "pro"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-mixed-rule-second-condition-insensitive",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "Pro"
+									},
+									{
+										"attribute": "email",
+										"operator": "equals",
+										"value": "Alice@Example.com",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro",
+				"email": "alice@example.com"
+			},
+			"expected": {
+				"value": "none",
+				"variant": "none",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "case-mixed-rule-both-insensitive",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "Pro",
+										"case_sensitive": false
+									},
+									{
+										"attribute": "email",
+										"operator": "equals",
+										"value": "Alice@Example.com",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro",
+				"email": "alice@example.com"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "case-false-only-affects-own-condition",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"strict": "strict",
+							"loose": "loose"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "PRO"
+									}
+								],
+								"serve_variation": "strict"
+							},
+							{
+								"conditions": [
+									{
+										"attribute": "plan",
+										"operator": "equals",
+										"value": "PRO",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "loose"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"plan": "pro"
+			},
+			"expected": {
+				"value": "loose",
+				"variant": "loose",
+				"reason": "TARGETING_MATCH"
+			}
 		}
 	],
 	"murmur": [

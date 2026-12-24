@@ -280,8 +280,7 @@ feature such as `rustls` or `native-tls`) for `FlagshipClient`,
 //! # Changelog & Migration from 0.7.x
 //!
 //! See the embedded [`changelog`] module for the full release notes and a
-//! side-by-side migration guide from `cloudflare-flagship` `0.7.x` to `0.8.0`
-//! (alpha successor release).
+//! side-by-side migration guide from `cloudflare-flagship` `0.7.x` to `0.8.0`.
 
 pub mod changelog {
     #![doc = include_str!("../RELEASE_NOTES.md")]

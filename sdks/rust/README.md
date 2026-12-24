@@ -17,7 +17,7 @@ Rust SDK and built-in **OpenFeature v0.9.0** runtime for [Cloudflare Flagship](h
 
 > **Upgrading from `0.7.x`?**
 >
-> - Read [`RELEASE_NOTES.md`](RELEASE_NOTES.md) (also rendered as `cloudflare_flagship::changelog` on docs.rs) for the full 0.8.0 alpha successor changelog and migration table.
+> - Read [`RELEASE_NOTES.md`](RELEASE_NOTES.md) (also rendered as `cloudflare_flagship::changelog` on docs.rs) for the full 0.8.0 changelog and migration table.
 > - Using a coding agent? Install the migration skill from [`skills/flagship-rust-migrate-v08`](https://github.com/cloudflare/flagship/tree/main/skills/flagship-rust-migrate-v08):
 >   ```sh
 >   npx skills add cloudflare/flagship --skill flagship-rust-migrate-v08
@@ -64,19 +64,19 @@ Or in `Cargo.toml`:
 ```toml
 [dependencies]
 # Full SDK with rustls (default)
-cloudflare-flagship = "0.8.0-alpha"
+cloudflare-flagship = "0.8"
 
 # Pure runtime-free evaluator only (`serde` + `serde_json` + `ryu-js`, zero Tokio/Reqwest)
-cloudflare-flagship = { version = "0.8.0-alpha", default-features = false }
+cloudflare-flagship = { version = "0.8", default-features = false }
 
 # Full SDK with native TLS
-cloudflare-flagship = { version = "0.8.0-alpha", default-features = false, features = ["native-tls"] }
+cloudflare-flagship = { version = "0.8", default-features = false, features = ["native-tls"] }
 
 # Full SDK with custom rustls CryptoProvider
-cloudflare-flagship = { version = "0.8.0-alpha", default-features = false, features = ["rustls-no-provider"] }
+cloudflare-flagship = { version = "0.8", default-features = false, features = ["rustls-no-provider"] }
 
 # Full SDK without TLS (HTTP-only / local testing)
-cloudflare-flagship = { version = "0.8.0-alpha", default-features = false, features = ["client"] }
+cloudflare-flagship = { version = "0.8", default-features = false, features = ["client"] }
 ```
 
 ## Quickstarts

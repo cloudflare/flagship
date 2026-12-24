@@ -1,10 +1,10 @@
 # Changelog & Migration Guide
 
-This page tracks notable changes to the `cloudflare-flagship` Rust crate, including the **0.8.0 (alpha successor)** redesign replacing the `0.7.x` `open-feature` 0.3 wrapper.
+This page tracks notable changes to the `cloudflare-flagship` Rust crate, including the **0.8.0** redesign replacing the `0.7.x` `open-feature` 0.3 wrapper.
 
 ---
 
-## Unreleased — 0.8.0 (Alpha Successor)
+## Unreleased — 0.8.0
 
 A ground-up successor to `cloudflare-flagship` 0.7.x built with `#![forbid(unsafe_code)]`, a complete built-in **OpenFeature v0.9.0** runtime, wait-free local evaluation, client-side OFREP bulk evaluation with real-time SSE, and formal concurrency verification.
 
@@ -13,10 +13,10 @@ A ground-up successor to `cloudflare-flagship` 0.7.x built with `#![forbid(unsaf
 - **Built-in OpenFeature v0.9.0 runtime (`OpenFeature` & `StaticOpenFeature`)**
   - Replaces the external `open-feature` 0.3 dependency with a full v0.9.0 implementation supporting dynamic and static-context evaluation, multi-domain provider routing, provider hot-swapping (`set_provider_and_wait`), transaction context propagation, sticky provider lifecycle events (`Ready`, `Stale`, `Error`, `ConfigurationChanged`, `Reconciling`, `ContextChanged`), and full hook lifecycles (`before`, `after`, `error`, `finally`) with per-hook isolated `HookData`.
   - Typed evaluations always accept a caller default and never fail open on disabled flags: disabled flags return the caller default with `EvaluationReason::Disabled`, `variant: None`, and `error_code: None` before type-checking, while preserving `flag_metadata` and running `after`/`finally` hooks.
-- **Wait-free, zero-allocation local evaluation (`eval` + `FlagshipServerProvider`)**
+- **Wait-free local evaluation (`eval` + `FlagshipServerProvider`)**
   - Pure, runtime-free local evaluation engine (`cloudflare_flagship::eval`) is the unconditional core of the crate (`serde`, `serde_json`, and `ryu-js` only). Compiling with `default-features = false` pulls in zero async runtime or HTTP dependencies (the networked SDK lives behind the default-enabled `client` feature).
   - Implements targeting rules, nested dotted paths, leaf-level `case_sensitive`, ECMAScript `Number::toString` coercions (`ryu-js`), `SemVer` comparisons, and `MurmurHash3` percentage rollouts — verified 100% against the shared Flagship evaluation spec (`spec/local-evaluation/cases.json`).
-  - Snapshots compile once into immutable `Arc<ValidatedSnapshot>` cells published atomically via `arc_swap::ArcSwap`. Synchronous reads (`bool_value`, `int_value`, `float_value`) perform zero locks, zero `.await`, and zero heap allocations on the hot path.
+  - Snapshots compile once into immutable `Arc<ValidatedSnapshot>` cells published atomically via `arc_swap::ArcSwap`. Synchronous scalar reads (`bool_value`, `int_value`, `float_value`) perform zero locks, zero `.await`, and zero heap allocations on steady-state fast paths.
 - **Client-side static-context mode with real-time SSE (`FlagshipStaticClient` / `FlagshipClientProvider`)**
   - Supports OFREP bulk evaluation (`POST /ofrep/v1/evaluate/flags`), real-time SSE configuration streams (`refetchEvaluation` / `deleted`), `If-None-Match` / `304 Not Modified`, `pause()` / `resume()`, and 3-state static context reconciliation with `ReconcileSnapshotPolicy::ClearOnIdentityChange` (default on `targetingKey`) so newly authenticated users never read a prior user's flags.
 - **Ergonomic high-level facades & transport customization**

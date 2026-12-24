@@ -1,0 +1,31 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+doc-valid-idents = ["OpenFeature", ".."]
+
+disallowed-methods = [
+	{ path = "tokio::spawn", reason = "use `crate::runtime::tasks::spawn` so all background tasks are tracked" },
+	{ path = "tokio::task::spawn", reason = "use `crate::runtime::tasks::spawn` so all background tasks are tracked" },
+	{ path = "tokio::task::spawn_blocking", reason = "use `crate::runtime::tasks` so all background tasks are tracked" },
+	{ path = "tokio::task::spawn_local", reason = "use `crate::runtime::tasks::spawn` so all background tasks are tracked" },
+	{ path = "tokio::runtime::Handle::spawn", reason = "use `crate::runtime::tasks::spawn_on` so all background tasks are tracked" },
+	{ path = "tokio::runtime::Handle::spawn_blocking", reason = "use `crate::runtime::tasks` so all background tasks are tracked" },
+	{ path = "tokio::task::JoinSet::spawn", reason = "use `crate::runtime::tasks::TaskTracker` so all background tasks are tracked" },
+	{ path = "tokio::task::JoinSet::spawn_local", reason = "use `crate::runtime::tasks::TaskTracker` so all background tasks are tracked" },
+	{ path = "tokio::task::JoinSet::spawn_blocking", reason = "use `crate::runtime::tasks::TaskTracker` so all background tasks are tracked" },
+	{ path = "tokio::task::JoinSet::spawn_on", reason = "use `crate::runtime::tasks::TaskTracker` so all background tasks are tracked" },
+	{ path = "std::thread::spawn", reason = "use `crate::runtime::tasks::spawn` instead of spawning unmanaged OS threads" },
+	{ path = "std::time::Instant::now", reason = "use `crate::runtime::clock::Clock` so time is deterministic and testable" },
+	{ path = "tokio::time::Instant::now", reason = "use `crate::runtime::clock::Clock` so time is deterministic and testable" },
+	{ path = "std::time::SystemTime::now", reason = "use `crate::runtime::clock::Clock::system_time` so wall-clock time is deterministic and testable" },
+	{ path = "std::thread::sleep", reason = "use async timers via `crate::runtime::clock`" },
+	{ path = "tokio::time::sleep", reason = "use `crate::runtime::clock::sleep` so timers are centralized" },
+	{ path = "tokio::time::sleep_until", reason = "use `crate::runtime::clock::sleep_until` so timers are centralized" },
+	{ path = "tokio::time::interval", reason = "use `crate::runtime::clock` timers so periodic scheduling is centralized" },
+	{ path = "tokio::time::interval_at", reason = "use `crate::runtime::clock` timers so periodic scheduling is centralized" },
+	{ path = "tokio::time::timeout", reason = "use `crate::runtime::clock::timeout` so timeouts are centralized" },
+	{ path = "tokio::time::timeout_at", reason = "use `crate::runtime::clock::timeout` so timeouts are centralized" },
+]

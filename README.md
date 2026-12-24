@@ -17,7 +17,7 @@ The TypeScript SDK is recommended for most use cases. It supports HTTP evaluatio
 | TypeScript | [`@cloudflare/flagship`](https://www.npmjs.com/package/@cloudflare/flagship) | Node.js, Cloudflare Workers, browsers | Workers binding, HTTP, browser prefetch cache | [`sdks/typescript`](sdks/typescript) |
 | Python     | [`cloudflare-flagship`](https://pypi.org/project/cloudflare-flagship/)       | Python server applications            | HTTP                                          | [`sdks/python`](sdks/python)         |
 | Go         | [`github.com/cloudflare/flagship/sdks/go`](sdks/go)                          | Go server applications                | HTTP                                          | [`sdks/go`](sdks/go)                 |
-| Rust       | [`cloudflare-flagship`](https://crates.io/crates/cloudflare-flagship)        | Rust server applications              | HTTP, local evaluation, cache                 | [`sdks/rust`](sdks/rust)             |
+| Rust       | [`cloudflare-flagship`](https://crates.io/crates/cloudflare-flagship)        | Rust server & client applications     | HTTP, local evaluation, OFREP + SSE, cache    | [`sdks/rust`](sdks/rust)             |
 
 ## TypeScript
 
@@ -158,7 +158,7 @@ Install from crates.io:
 cargo add cloudflare-flagship
 ```
 
-See the [Rust SDK README](sdks/rust/README.md) for remote evaluation, local evaluation, caching, TLS options, and OpenFeature examples. The Rust SDK is for server applications and does not provide the Cloudflare Workers binding.
+See the [Rust SDK README](sdks/rust/README.md) for feature profiles (including the pure runtime-free evaluator under `default-features = false`), wait-free local evaluation, remote evaluation + caching, client-side OFREP + SSE, TLS options, and OpenFeature v0.9.0 examples. Upgrading from `0.7.x`? See [`RELEASE_NOTES.md`](sdks/rust/RELEASE_NOTES.md) or install the migration Agent Skill (`npx skills add cloudflare/flagship --skill flagship-rust-migrate-v08`). The Rust SDK does not provide the Cloudflare Workers binding.
 
 ## Repository Layout
 

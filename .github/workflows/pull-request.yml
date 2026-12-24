@@ -255,14 +255,47 @@ jobs:
           key: rust-stable-${{ runner.os }}-${{ hashFiles('sdks/rust/Cargo.lock') }}
           restore-keys: rust-stable-${{ runner.os }}-
       - working-directory: sdks/rust
-        run: cmp --silent ../../spec/local-evaluation/cases.json src/local/cases.json
+        run: cmp --silent ../../spec/local-evaluation/cases.json src/eval/cases.json
       - working-directory: sdks/rust
         run: cargo fmt --check
       - working-directory: sdks/rust
+        run: cargo clippy --locked --lib -- -D warnings
+      - working-directory: sdks/rust
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - name: Check TLS feature combinations
+      - name: Check evaluator-only build (no runtime or HTTP deps)
+        working-directory: sdks/rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked --lib --no-default-features
+          cargo clippy --locked --lib --no-default-features -- -D warnings
+          cargo check --locked --example eval --no-default-features
+          cargo test --locked --no-default-features
+          RUSTDOCFLAGS='-D warnings' cargo test --locked --doc --no-default-features
+          RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --no-default-features
+          actual="$(
+            cargo tree --locked --no-default-features \
+              -p cloudflare-flagship \
+              --edges normal,build --depth 1 --prefix none \
+              --format '{p}' |
+            awk 'NR > 1 { print $1 }' |
+            LC_ALL=C sort -u
+          )"
+          diff -u <(printf '%s\n' ryu-js serde serde_json) <(printf '%s\n' "$actual")
+          tree="$(
+            cargo tree --locked --no-default-features \
+              -p cloudflare-flagship \
+              --edges normal,build --target all \
+              --prefix none --format '{p}'
+          )"
+          if grep -E '^(tokio|tokio-util|reqwest|hyper|http|rustls|native-tls|async-std|smol) ' <<< "$tree"; then
+            echo "Evaluator-only build includes runtime or transport dependencies"
+            exit 1
+          fi
+      - name: Check client and TLS feature combinations
         working-directory: sdks/rust
         run: |
+          cargo test --locked --no-default-features --features client
           cargo test --locked --no-default-features --features rustls
           cargo test --locked --no-default-features --features native-tls
           cargo test --locked --no-default-features --features rustls-no-provider
@@ -277,6 +310,8 @@ jobs:
         run: |
           RUSTDOCFLAGS='-D warnings' cargo test --locked --doc --all-features
           RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --all-features
+      - working-directory: sdks/rust
+        run: cargo package --locked --no-default-features
       - working-directory: sdks/rust
         run: cargo package --locked
       - working-directory: sdks/rust
@@ -300,9 +335,34 @@ jobs:
           key: rust-msrv-${{ runner.os }}-${{ hashFiles('sdks/rust/Cargo.lock') }}
           restore-keys: rust-msrv-${{ runner.os }}-
       - working-directory: sdks/rust
+        run: |
+          cargo check --locked --lib --no-default-features
+          cargo test --locked --no-default-features
+      - working-directory: sdks/rust
         run: cargo check --locked --all-features
       - working-directory: sdks/rust
         run: cargo test --locked --all-features
+
+  rust-deny:
+    name: Rust / Deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Cache cargo-deny binary
+        id: cache-cargo-deny
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: cargo-deny-0.22.3-${{ runner.os }}
+      - name: Install cargo-deny
+        if: steps.cache-cargo-deny.outputs.cache-hit != 'true'
+        run: cargo install --locked --version 0.22.3 cargo-deny
+      - working-directory: sdks/rust
+        run: cargo deny --all-features --locked check
 
   # ── Aggregator (required status check for branch protection) ──────────────
 
@@ -328,6 +388,7 @@ jobs:
       - go-test
       - rust-stable
       - rust-msrv
+      - rust-deny
     steps:
       - name: Check job results
         run: |

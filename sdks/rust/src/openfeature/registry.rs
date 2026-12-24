@@ -50,13 +50,11 @@ fn next_binding_token() -> u64 {
 }
 
 fn claim_or_reuse_binding_token(
+    registry_id: u64,
     snapshot: &RegistrySnapshot,
     domain: Option<&Arc<str>>,
     provider: &ProviderKind,
 ) -> Result<(Option<u64>, bool), EvaluationError> {
-    if !provider.requires_static_context() {
-        return Ok((None, false));
-    }
     let same_slot_rebind_token = match domain {
         Some(d) => snapshot
             .domain_bindings
@@ -70,12 +68,20 @@ fn claim_or_reuse_binding_token(
             .then_some(snapshot.default_binding.binding_token)
             .flatten(),
     };
-    if let Some(existing) = same_slot_rebind_token {
-        Ok((Some(existing), true))
+
+    if provider.requires_static_context() {
+        if let Some(existing) = same_slot_rebind_token {
+            Ok((Some(existing), true))
+        } else {
+            let token = next_binding_token();
+            provider.try_claim_binding(token)?;
+            Ok((Some(token), false))
+        }
+    } else if provider.owns_registry_binding() {
+        provider.try_claim_binding(registry_id)?;
+        Ok((Some(registry_id), same_slot_rebind_token.is_some()))
     } else {
-        let token = next_binding_token();
-        provider.try_claim_static_binding(token)?;
-        Ok((Some(token), false))
+        Ok((None, false))
     }
 }
 
@@ -898,6 +904,7 @@ where
 ///
 /// Strict global lock ordering: `write_lock` -> `reconcile` -> `dispatcher`.
 pub(crate) struct ProviderRegistry {
+    registry_id: u64,
     snapshot: ArcSwap<RegistrySnapshot>,
     write_lock: Mutex<WriteState>,
     dispatcher: Arc<EventDispatcher>,
@@ -962,6 +969,7 @@ impl ProviderRegistry {
             global_hooks: Arc::from([]),
         };
         Arc::new(Self {
+            registry_id: next_binding_token(),
             snapshot: ArcSwap::from_pointee(initial),
             write_lock: Mutex::new(WriteState {
                 next_provider_id: 1,
@@ -1227,7 +1235,7 @@ impl ProviderRegistry {
                 if binding.provider.has_async_shutdown() {
                     async_binding_tokens.push((binding.provider, token));
                 } else {
-                    binding.provider.release_static_binding(token);
+                    binding.provider.release_binding(token);
                 }
             }
         }
@@ -1274,7 +1282,7 @@ impl ProviderRegistry {
                     if CatchUnwindFuture::new(provider.shutdown()).await.is_ok() {
                         for (bound, token) in &async_binding_tokens {
                             if bound.same_instance(&provider) {
-                                bound.release_static_binding(*token);
+                                bound.release_binding(*token);
                             }
                         }
                     } else {
@@ -2299,7 +2307,7 @@ impl ProviderRegistry {
             )?;
 
             let (binding_token, reused_existing_token) =
-                claim_or_reuse_binding_token(&next, domain.as_ref(), &provider)?;
+                claim_or_reuse_binding_token(self.registry_id, &next, domain.as_ref(), &provider)?;
 
             let generation = state.next_generation;
             state.next_generation = state.next_generation.wrapping_add(1);
@@ -2449,10 +2457,11 @@ impl ProviderRegistry {
             if let Some(old_sink_id) = old.sink_id {
                 old.provider.detach_sink(old_sink_id);
             }
-            if (!plan.shutdown_old || !old.provider.has_async_shutdown())
+            if plan.shutdown_old
+                && !old.provider.has_async_shutdown()
                 && let Some(old_token) = old.binding_token
             {
-                old.provider.release_static_binding(old_token);
+                old.provider.release_binding(old_token);
             }
         }
     }
@@ -2992,7 +3001,7 @@ fn schedule_old_provider_shutdown(
         if run_provider_shutdown_isolated(tracked_provider.clone(), shutdown_timeout).await
             && let Some(token) = old_binding_token
         {
-            tracked_provider.release_static_binding(token);
+            tracked_provider.release_binding(token);
         }
         let _ = sd_tx.send(());
     }) {
@@ -3006,7 +3015,7 @@ fn schedule_old_provider_shutdown(
                 if run_provider_shutdown_isolated(old_provider.clone(), shutdown_timeout).await
                     && let Some(token) = old_binding_token
                 {
-                    old_provider.release_static_binding(token);
+                    old_provider.release_binding(token);
                 }
                 let _ = fallback_tx.send(());
             }) {
@@ -3053,7 +3062,7 @@ async fn run_all_provider_shutdowns(
         match crate::runtime::tasks::spawn(async move {
             if run_provider_shutdown_isolated(provider.clone(), shutdown_timeout).await {
                 for token in tokens_for_provider {
-                    provider.release_static_binding(token);
+                    provider.release_binding(token);
                 }
             }
         }) {

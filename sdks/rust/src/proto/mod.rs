@@ -22,8 +22,10 @@ pub use codec::{
     SseConnectOutcome, SseConnectRequest, build_definitions_request, build_evaluate_get_request,
     build_evaluate_request, build_ofrep_bulk_request, build_ofrep_single_request,
     build_sse_connect_request, classify_sse_connect_response, escape_path_segment,
-    merge_request_headers, parse_base_url, parse_definitions_response, parse_evaluate_response,
-    parse_ofrep_bulk_response, parse_ofrep_single_response, validate_header_pair,
+    merge_request_headers, parse_base_url, parse_definitions_response,
+    parse_definitions_response_with_scheme_policy, parse_evaluate_response,
+    parse_ofrep_bulk_response, parse_ofrep_bulk_response_with_scheme_policy,
+    parse_ofrep_single_response, validate_header_pair,
 };
 pub use context::{
     ContextError, EvaluationCacheKey, ExpectedFlagType, NormalizedContext, normalize_context,

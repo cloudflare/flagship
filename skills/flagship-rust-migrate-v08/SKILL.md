@@ -71,20 +71,20 @@ Do **not** blindly enable default features or assume server-remote mode. Before 
 
 Enable **only** the minimal Cargo features required by the chosen path:
 
-| Path                                 | When to choose                                                  | Minimal `Cargo.toml` entry                                            | Primary API                                                                                                     |
-| ------------------------------------ | --------------------------------------------------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| **A. Pure sync evaluator**           | Sync / FFI / custom transport / no Tokio                        | `cloudflare-flagship = { version = "0.8", default-features = false }` | `cloudflare_flagship::eval::{WireDefinitions, ValidatedSnapshot}`                                               |
-| **B1. Server local (sync hot path)** | Multi-user Tokio service, lowest latency                        | `cloudflare-flagship = "0.8"` _(or minimal TLS feature below)_        | `FlagshipClient::new_server(cfg.with_local_evaluation(...))` → `client.bool_value(...)`                         |
-| **B2. Server remote (async)**        | Multi-user Tokio service, remote `/evaluate` (+ optional cache) | `cloudflare-flagship = "0.8"` _(or minimal TLS feature below)_        | `FlagshipClient::new_server(cfg)` → `client.bool_value_async(...).await`                                        |
-| **C. Client static + SSE**           | Single active user/session, OFREP bulk + live updates           | `cloudflare-flagship = "0.8"` _(or minimal TLS feature below)_        | `FlagshipStaticClient::new(cfg, initial_ctx)` → `client.bool_value(...)`, `set_context()`, `pause()`/`resume()` |
-| **D. Direct OpenFeature v0.9.0**     | Multi-domain, provider swapping, or custom `Provider`s          | `cloudflare-flagship = "0.8"` _(or minimal TLS feature below)_        | `OpenFeature::new()` or `StaticOpenFeature::new()` + `FlagshipServerProvider` / `FlagshipClientProvider`        |
+| Path                                 | When to choose                                                  | Minimal `Cargo.toml` entry                                                    | Primary API                                                                                                     |
+| ------------------------------------ | --------------------------------------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| **A. Pure sync evaluator**           | Sync / FFI / custom transport / no Tokio                        | `cloudflare-flagship = { version = "0.8.0-alpha", default-features = false }` | `cloudflare_flagship::eval::{WireDefinitions, ValidatedSnapshot}`                                               |
+| **B1. Server local (sync hot path)** | Multi-user Tokio service, lowest latency                        | `cloudflare-flagship = "0.8.0-alpha"` _(or minimal TLS feature below)_        | `FlagshipClient::new_server(cfg.with_local_evaluation(...))` → `client.bool_value(...)`                         |
+| **B2. Server remote (async)**        | Multi-user Tokio service, remote `/evaluate` (+ optional cache) | `cloudflare-flagship = "0.8.0-alpha"` _(or minimal TLS feature below)_        | `FlagshipClient::new_server(cfg)` → `client.bool_value_async(...).await`                                        |
+| **C. Client static + SSE**           | Single active user/session, OFREP bulk + live updates           | `cloudflare-flagship = "0.8.0-alpha"` _(or minimal TLS feature below)_        | `FlagshipStaticClient::new(cfg, initial_ctx)` → `client.bool_value(...)`, `set_context()`, `pause()`/`resume()` |
+| **D. Direct OpenFeature v0.9.0**     | Multi-domain, provider swapping, or custom `Provider`s          | `cloudflare-flagship = "0.8.0-alpha"` _(or minimal TLS feature below)_        | `OpenFeature::new()` or `StaticOpenFeature::new()` + `FlagshipServerProvider` / `FlagshipClientProvider`        |
 
-**Minimal TLS feature override for Paths B–D** (never enable unused TLS backends):
+**Minimal TLS feature override for Paths B–D** (never enable unused TLS backends; replace `"0.8.0-alpha"` with `"0.8"` once stable `0.8.0` is published):
 
-- **Rustls (default):** `cloudflare-flagship = "0.8"` (`default = ["client", "rustls"]`)
-- **Platform native TLS:** `cloudflare-flagship = { version = "0.8", default-features = false, features = ["native-tls"] }`
-- **Custom rustls `CryptoProvider`:** `cloudflare-flagship = { version = "0.8", default-features = false, features = ["rustls-no-provider"] }`
-- **No TLS (HTTP-only / internal loopback):** `cloudflare-flagship = { version = "0.8", default-features = false, features = ["client"] }`
+- **Rustls (default):** `cloudflare-flagship = "0.8.0-alpha"` (`default = ["client", "rustls"]`)
+- **Platform native TLS:** `cloudflare-flagship = { version = "0.8.0-alpha", default-features = false, features = ["native-tls"] }`
+- **Custom rustls `CryptoProvider`:** `cloudflare-flagship = { version = "0.8.0-alpha", default-features = false, features = ["rustls-no-provider"] }`
+- **No TLS (HTTP-only / internal loopback):** `cloudflare-flagship = { version = "0.8.0-alpha", default-features = false, features = ["client"] }`
 
 Note: `rustls`, `native-tls`, and `rustls-no-provider` each imply `client`, so do not add redundant feature flags.
 

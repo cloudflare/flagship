@@ -1261,6 +1261,13 @@ struct WireEvalResponse {
     metadata: Option<JsonValue>,
 }
 
+fn is_json_object_bytes(body: &[u8]) -> bool {
+    body.iter()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        == Some(b'{')
+}
+
 /// Parses an HTTP response from `POST /evaluate` or `GET /evaluate`.
 ///
 /// # Errors
@@ -1283,6 +1290,13 @@ pub fn parse_evaluate_response(
     }
 
     check_body_size(status, body, MAX_RESPONSE_BODY_BYTES)?;
+
+    if !is_json_object_bytes(body) {
+        return Err(CodecError::ParseError {
+            status,
+            message: "evaluation response JSON must be an object".to_owned(),
+        });
+    }
 
     let wire: WireEvalResponse =
         serde_json::from_slice(body).map_err(|_| CodecError::ParseError {
@@ -1330,6 +1344,21 @@ pub fn parse_definitions_response(
     response: &Response<Vec<u8>>,
     now_epoch_secs: u64,
 ) -> Result<DefinitionsResponse, CodecError> {
+    parse_definitions_response_with_scheme_policy(response, now_epoch_secs, true)
+}
+
+/// Parses an HTTP response from `GET /definitions`, applying `allow_insecure_http`
+/// when selecting an SSE advertisement from `eventStreams`.
+///
+/// # Errors
+///
+/// Returns [`CodecError`] on non-200/304 statuses, oversized bodies, excessive
+/// flag counts, or invalid definitions JSON.
+pub fn parse_definitions_response_with_scheme_policy(
+    response: &Response<Vec<u8>>,
+    now_epoch_secs: u64,
+    allow_insecure_http: bool,
+) -> Result<DefinitionsResponse, CodecError> {
     let status = response.status();
     let etag = extract_etag(response.headers());
 
@@ -1367,7 +1396,7 @@ pub fn parse_definitions_response(
     let event_stream = if contains_subslice(body, b"eventStreams") {
         serde_json::from_slice::<EventStreamsEnvelopeOnly>(body)
             .ok()
-            .and_then(|env| extract_event_stream(env.event_streams.as_ref()))
+            .and_then(|env| extract_event_stream(env.event_streams.as_ref(), allow_insecure_http))
     } else {
         None
     };
@@ -1405,6 +1434,21 @@ pub fn parse_ofrep_bulk_response(
     response: &Response<Vec<u8>>,
     now_epoch_secs: u64,
 ) -> Result<OfrepBulkResponse, CodecError> {
+    parse_ofrep_bulk_response_with_scheme_policy(response, now_epoch_secs, true)
+}
+
+/// Parses an HTTP response from `POST /ofrep/v1/evaluate/flags`, applying
+/// `allow_insecure_http` when selecting an SSE advertisement from `eventStreams`.
+///
+/// # Errors
+///
+/// Returns [`CodecError`] on error statuses, oversized bodies, excessive flag
+/// counts, or malformed OFREP JSON.
+pub fn parse_ofrep_bulk_response_with_scheme_policy(
+    response: &Response<Vec<u8>>,
+    now_epoch_secs: u64,
+    allow_insecure_http: bool,
+) -> Result<OfrepBulkResponse, CodecError> {
     let status = response.status();
     let etag = extract_etag(response.headers());
 
@@ -1423,6 +1467,13 @@ pub fn parse_ofrep_bulk_response(
     }
 
     check_body_size(status, body, MAX_DEFINITIONS_BODY_BYTES)?;
+
+    if !is_json_object_bytes(body) {
+        return Err(CodecError::ParseError {
+            status,
+            message: "OFREP bulk response JSON must be an object".to_owned(),
+        });
+    }
 
     let wire: WireBulkResponse =
         serde_json::from_slice(body).map_err(|_| CodecError::ParseError {
@@ -1451,7 +1502,7 @@ pub fn parse_ofrep_bulk_response(
     }
 
     let version = extract_version(wire.metadata.as_ref());
-    let event_stream = extract_event_stream(wire.event_streams.as_ref());
+    let event_stream = extract_event_stream(wire.event_streams.as_ref(), allow_insecure_http);
 
     Ok(OfrepBulkResponse::Evaluated(OfrepBulkPayload {
         flags,
@@ -1546,7 +1597,10 @@ fn parse_inactivity_delay(value: Option<&JsonValue>) -> Option<Duration> {
     None
 }
 
-fn extract_event_stream(streams: Option<&JsonValue>) -> Option<EventStreamAdvertisement> {
+fn extract_event_stream(
+    streams: Option<&JsonValue>,
+    allow_insecure_http: bool,
+) -> Option<EventStreamAdvertisement> {
     let entries = streams?.as_array()?;
     for entry in entries {
         let Some(obj) = entry.as_object() else {
@@ -1572,13 +1626,16 @@ fn extract_event_stream(streams: Option<&JsonValue>) -> Option<EventStreamAdvert
             );
             continue;
         };
-        if !matches!(parsed_url.scheme(), "https" | "http")
-            || !parsed_url.has_host()
-            || has_invalid_host(&parsed_url)
-        {
+        let scheme_allowed = parsed_url.scheme() == "https"
+            || (allow_insecure_http && parsed_url.scheme() == "http");
+        if !scheme_allowed || !parsed_url.has_host() || has_invalid_host(&parsed_url) {
             tracing::warn!(
-                reason = "unsafe_url",
-                "skipping SSE eventStreams entry with unsupported scheme or invalid host"
+                reason = if parsed_url.scheme() == "http" && !allow_insecure_http {
+                    "insecure_http_disallowed"
+                } else {
+                    "unsafe_url"
+                },
+                "skipping SSE eventStreams entry with disallowed scheme or invalid host"
             );
             continue;
         }

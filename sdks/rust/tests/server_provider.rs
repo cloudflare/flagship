@@ -4239,3 +4239,209 @@ async fn remote_default_total_timeout_retries_timed_out_attempt_and_recovers() {
         "expected initial timed-out attempt plus successful retry"
     );
 }
+
+#[tokio::test]
+async fn remote_rejects_mismatched_flag_key_without_caching_and_subsequent_request_hits_network() {
+    let server = MockServer::start(vec![
+        // 1) Proxy erroneously returns flag_b when asked for flag_a.
+        MockResponse::json(
+            200,
+            br#"{"flagKey":"flag_b","value":true,"variant":"b-on","reason":"TARGETING_MATCH"}"#,
+        ),
+        // 2) Subsequent request for flag_a returns the matching flag_a response.
+        MockResponse::json(
+            200,
+            br#"{"flagKey":"flag_a","value":false,"variant":"a-off","reason":"STATIC"}"#,
+        ),
+    ])
+    .await
+    .expect("start mock server");
+
+    let provider = FlagshipServerProvider::new(
+        remote_builder(server.base_url())
+            .cache_capacity(64)
+            .cache_ttl(Duration::from_secs(60))
+            .build()
+            .expect("config"),
+    )
+    .expect("provider");
+
+    let ctx = EvaluationContext::new();
+    let err = provider
+        .resolve_bool("flag_a", &ctx.as_view())
+        .await
+        .expect_err("mismatched flagKey must be rejected");
+    assert_eq!(err.code, EvaluationErrorCode::ParseError);
+    assert_eq!(server.request_count(), 1);
+
+    // Mismatched response must NOT have been cached under flag_a; next request hits network.
+    let details = provider
+        .resolve_bool("flag_a", &ctx.as_view())
+        .await
+        .expect("subsequent request for flag_a must hit network and succeed");
+    assert!(!details.value);
+    assert_eq!(details.variant.as_deref(), Some("a-off"));
+    assert_eq!(server.request_count(), 2);
+}
+
+#[tokio::test]
+async fn server_provider_cannot_be_shared_across_independent_registries_and_surviving_registry_stays_healthy()
+ {
+    use cloudflare_flagship::openfeature::{NoOpProvider, OpenFeature};
+
+    let server = MockServer::start(vec![
+        MockResponse::json(
+            200,
+            br#"{"flagKey":"f","value":true,"variant":"on","reason":"STATIC"}"#,
+        ),
+        MockResponse::json(
+            200,
+            br#"{"flagKey":"f","value":true,"variant":"on","reason":"STATIC"}"#,
+        ),
+    ])
+    .await
+    .expect("start mock server");
+
+    let provider = Arc::new(
+        FlagshipServerProvider::new(remote_builder(server.base_url()).build().expect("config"))
+            .expect("provider"),
+    );
+
+    let api1 = OpenFeature::new();
+    let api2 = OpenFeature::new();
+
+    // Sharing across multiple domains within the SAME registry is permitted.
+    api1.set_provider_and_wait(Arc::clone(&provider))
+        .await
+        .expect("bind default in api1");
+    api1.set_domain_provider_and_wait("billing", Arc::clone(&provider))
+        .await
+        .expect("bind domain in same api1");
+
+    // Binding the same provider to a second independent registry MUST fail.
+    let err = api2
+        .set_provider_and_wait(Arc::clone(&provider))
+        .await
+        .expect_err("second independent registry must not bind already-owned server provider");
+    assert_eq!(err.code, EvaluationErrorCode::InvalidContext);
+
+    // Replacing one domain in api1 must NOT release registry ownership while default still holds it.
+    api1.set_domain_provider_and_wait("billing", NoOpProvider::new())
+        .await
+        .expect("unbind billing domain");
+    let err_still_bound = api2
+        .set_provider_and_wait(Arc::clone(&provider))
+        .await
+        .expect_err("server provider still bound in api1 default slot must remain owned");
+    assert_eq!(err_still_bound.code, EvaluationErrorCode::InvalidContext);
+
+    // Shutting down api2 must NOT break api1's healthy provider.
+    api2.shutdown().await;
+    let client1 = api1.client();
+    let details = client1
+        .bool_details_async("f", false, &EvaluationContext::new())
+        .await;
+    assert!(details.value);
+    assert_eq!(details.error_code, None);
+
+    api1.shutdown().await;
+}
+
+#[tokio::test]
+async fn shut_down_remote_provider_is_rejected_by_set_provider_and_wait() {
+    use cloudflare_flagship::openfeature::OpenFeature;
+
+    let server = MockServer::start(Vec::new())
+        .await
+        .expect("start mock server");
+    let provider = Arc::new(
+        FlagshipServerProvider::new(remote_builder(server.base_url()).build().expect("config"))
+            .expect("provider"),
+    );
+    provider.shutdown().await;
+
+    let api = OpenFeature::new();
+    let err = api
+        .set_provider_and_wait(Arc::clone(&provider))
+        .await
+        .expect_err("shut-down remote provider must not register as Ready");
+    assert_eq!(err.code, EvaluationErrorCode::General);
+    api.shutdown().await;
+}
+
+#[tokio::test]
+async fn retry_preparation_deadline_exhaustion_preserves_http_429_and_5xx_response() {
+    use http::header::{HeaderMap, HeaderValue};
+    use std::sync::atomic::AtomicUsize;
+
+    for (status, body) in [
+        (
+            429_u16,
+            br#"{"errorCode":"GENERAL","errorDetails":"rate limited"}"#.as_slice(),
+        ),
+        (
+            503_u16,
+            br#"{"errorCode":"GENERAL","errorDetails":"backend unavailable"}"#.as_slice(),
+        ),
+    ] {
+        let server = MockServer::start(vec![MockResponse::json(status, body)])
+            .await
+            .expect("start mock server");
+
+        let clock = Arc::new(ManualClock::at_epoch(1_700_000_000));
+        let clock_in_factory = Arc::clone(&clock);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let slow_factory: HeaderFactory = Arc::new(move || {
+            let n = calls_cb.fetch_add(1, Ordering::SeqCst);
+            if n >= 1 {
+                // On retry preparation (attempt 2), advance clock past total_timeout.
+                clock_in_factory.advance(Duration::from_millis(500));
+            }
+            let mut headers = HeaderMap::new();
+            headers.insert("x-attempt", HeaderValue::from_static("ok"));
+            Ok(headers)
+        });
+
+        let transport = HttpTransport::new(
+            HttpTransportConfig {
+                request_timeout: Duration::from_secs(5),
+                allow_insecure_http: true,
+                retry_policy: RetryPolicy::new(
+                    2,
+                    Duration::from_millis(5),
+                    Duration::from_millis(5),
+                    0.0,
+                ),
+                ..HttpTransportConfig::default()
+            },
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Some(slow_factory),
+        )
+        .expect("transport")
+        .with_total_timeout(Duration::from_millis(200))
+        .expect("total timeout");
+
+        let url = format!("{}/retry-prep-status-{status}", server.base_url());
+        let resp = transport
+            .execute_with_retry(
+                move || {
+                    http::Request::builder()
+                        .method(http::Method::GET)
+                        .uri(url.as_str())
+                        .body(Vec::new())
+                        .map_err(|e| TransportError::InvalidRequest(e.to_string()))
+                },
+                None,
+            )
+            .await
+            .expect("slow retry preparation must preserve real HTTP 429/5xx response");
+        assert_eq!(resp.status().as_u16(), status);
+        assert_eq!(resp.body().as_slice(), body);
+        assert_eq!(
+            server.request_count(),
+            1,
+            "second attempt must not be sent after retry preparation exhausts total_timeout"
+        );
+    }
+}

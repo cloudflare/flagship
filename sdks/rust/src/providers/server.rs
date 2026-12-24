@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -1065,6 +1066,7 @@ struct ServerProviderInner {
     hooks: Arc<[Arc<dyn Hook>]>,
     tracker: TaskTracker,
     lifecycle: Mutex<LocalLifecycle>,
+    bound_registry_id: AtomicU64,
 }
 
 impl ServerProviderInner {
@@ -1469,6 +1471,7 @@ impl FlagshipServerProvider {
                 hooks: Arc::from(config.hooks),
                 tracker: TaskTracker::new(),
                 lifecycle: Mutex::new(LocalLifecycle::default()),
+                bound_registry_id: AtomicU64::new(0),
             }),
         })
     }
@@ -1588,6 +1591,48 @@ impl FlagshipServerProvider {
     #[allow(dead_code)]
     pub(crate) fn detach_sink(&self, id: SinkId) {
         self.inner.emitter.detach(id);
+    }
+
+    pub(crate) fn try_claim_binding(&self, registry_id: u64) -> Result<(), EvaluationError> {
+        if registry_id == 0 {
+            return Err(EvaluationError::invalid_context(
+                "internal error: zero registry binding token",
+            ));
+        }
+        let state = self
+            .inner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.shut_down {
+            return Err(EvaluationError::general("provider has been shut down"));
+        }
+        let current = self.inner.bound_registry_id.load(Ordering::SeqCst);
+        if current == registry_id {
+            return Ok(());
+        }
+        match self.inner.bound_registry_id.compare_exchange(
+            0,
+            registry_id,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => Ok(()),
+            Err(existing) if existing == registry_id => Ok(()),
+            Err(_) => Err(EvaluationError::invalid_context(
+                "FlagshipServerProvider is already bound to another OpenFeature registry; \
+                 construct one provider per registry",
+            )),
+        }
+    }
+
+    pub(crate) fn release_binding(&self, registry_id: u64) {
+        let _ = self.inner.bound_registry_id.compare_exchange(
+            registry_id,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
     }
 
     /// Initializes the provider.
@@ -2550,6 +2595,12 @@ impl FlagshipServerProvider {
 
         let response = parse_evaluate_response(&http_response, self.inner.clock.unix_epoch_secs())
             .map_err(|err| map_codec_error(err, flag_key, false))?;
+
+        if response.flag_key != flag_key {
+            return Err(EvaluationError::parse_error(
+                "evaluation response flagKey did not match requested flag key",
+            ));
+        }
 
         let reason = parse_reason_str(&response.reason);
         let is_disabled = reason == EvaluationReason::Disabled;

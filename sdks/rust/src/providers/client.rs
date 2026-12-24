@@ -45,7 +45,7 @@ use crate::proto::codec::{
     ApiPathStyle, CodecError, DEFAULT_BASE_URL, EndpointBase, OfrepBulkRequestParams,
     OfrepBulkResponse, OfrepFlagError, OfrepFlagOutcome, RequestOptions, SseConnectOutcome,
     build_ofrep_bulk_request, build_sse_connect_request, classify_sse_connect_response,
-    parse_base_url, parse_ofrep_bulk_response, validate_header_pair,
+    parse_base_url, parse_ofrep_bulk_response_with_scheme_policy, validate_header_pair,
 };
 use crate::proto::context::{NormalizedContext, normalize_context};
 use crate::proto::lifecycle::{
@@ -4022,7 +4022,11 @@ fn classify_bulk_http_response(
     context_rev: u64,
     http_resp: &http::Response<Vec<u8>>,
 ) -> BulkFetchOutcome {
-    match parse_ofrep_bulk_response(http_resp, inner.clock.unix_epoch_secs()) {
+    match parse_ofrep_bulk_response_with_scheme_policy(
+        http_resp,
+        inner.clock.unix_epoch_secs(),
+        inner.allow_insecure_http,
+    ) {
         Ok(OfrepBulkResponse::Evaluated(payload)) => {
             let snapshot = OfrepBulkSnapshot::from_payload(payload.flags, payload.version.clone());
             let (ticket, stream_url, inactivity_delay) = if inner.enable_sse {
@@ -4317,29 +4321,37 @@ async fn read_sse_stream(
     tx: &mpsc::Sender<InternalEvent>,
 ) {
     let mut parser = SseParser::new();
-    let mut deadline = inner.clock.now() + inactivity_timeout;
+    let mut deadline = inner.clock.now().checked_add(inactivity_timeout);
 
     loop {
-        let now = inner.clock.now();
-        if now >= deadline {
-            send_sse_disconnect(
-                tx,
-                connection_id,
-                true,
-                None,
-                parser.last_retry_ms().map(Duration::from_millis),
-                "SSE stream inactivity timeout".to_owned(),
-            )
-            .await;
-            return;
-        }
+        let chunk_outcome = if let Some(dl) = deadline {
+            let now = inner.clock.now();
+            if now >= dl {
+                send_sse_disconnect(
+                    tx,
+                    connection_id,
+                    true,
+                    None,
+                    parser.last_retry_ms().map(Duration::from_millis),
+                    "SSE stream inactivity timeout".to_owned(),
+                )
+                .await;
+                return;
+            }
 
-        let remaining = deadline.saturating_duration_since(now);
-        let Some(chunk_outcome) = cancel
-            .run_until_cancelled(clock::timeout(remaining, stream.next_chunk()))
-            .await
-        else {
-            return;
+            let remaining = dl.saturating_duration_since(now);
+            let Some(outcome) = cancel
+                .run_until_cancelled(clock::timeout(remaining, stream.next_chunk()))
+                .await
+            else {
+                return;
+            };
+            outcome
+        } else {
+            let Some(res) = cancel.run_until_cancelled(stream.next_chunk()).await else {
+                return;
+            };
+            Ok(res)
         };
 
         let chunk = match chunk_outcome {
@@ -4405,13 +4417,13 @@ async fn process_sse_chunk(
     parser: &mut SseParser,
     chunk: &[u8],
     inactivity_timeout: Duration,
-    deadline: &mut tokio::time::Instant,
+    deadline: &mut Option<tokio::time::Instant>,
     tx: &mpsc::Sender<InternalEvent>,
 ) -> bool {
     match parser.feed(chunk) {
         Ok(output) => {
             if output.saw_activity {
-                *deadline = inner.clock.now() + inactivity_timeout;
+                *deadline = inner.clock.now().checked_add(inactivity_timeout);
             }
             match dispatch_sse_frames(connection_id, &output.frames, tx).await {
                 FrameDispatch::Continue => true,

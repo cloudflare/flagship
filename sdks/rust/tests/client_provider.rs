@@ -7714,3 +7714,57 @@ async fn a_to_b_to_a_epoch_guard_rejects_stale_in_flight_200_and_304()
     api_304.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn sse_reader_does_not_panic_on_duration_max_inactivity_timeout()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = LoopbackServer::start().await?;
+    let sse_url = server.sse_url();
+    let tk1 = make_ticket("ticket-dmax-1-");
+
+    server.enqueue_bulk(MockReply::json(
+        200,
+        bulk_payload_json(
+            VERSION_V1,
+            &simple_bool_flag("f", true, "v1"),
+            Some((&sse_url, &tk1, None)),
+        ),
+    ));
+    let (sse_reply, sse_rx) = MockReply::sse_live();
+    server.enqueue_sse(sse_reply);
+    server.enqueue_bulk(MockReply::json(
+        200,
+        bulk_payload_json(VERSION_V2, &simple_bool_flag("f", false, "v2"), None),
+    ));
+
+    let config = FlagshipClientConfig::builder("acct-1", "app-1")
+        .api_token(CANARY_TOKEN)
+        .base_url(server.base_url())
+        .allow_insecure_http(true)
+        .enable_sse(true)
+        .poll_interval(None)
+        .sse_inactivity_timeout_fallback(Duration::MAX)
+        .retry_policy(fast_retry())
+        .build()?;
+    let provider = FlagshipClientProvider::new(config)?;
+    provider.initialize(&context("alice")).await?;
+
+    let sse = timeout(Duration::from_secs(5), sse_rx)
+        .await
+        .map_err(|_| "SSE connect timed out")??;
+    // Send a live SSE frame so both initial deadline computation and activity reset execute.
+    sse.send_refetch(VERSION_V2)?;
+    server.wait_for_bulk_requests(2).await?;
+    wait_until(
+        "SSE update applied under Duration::MAX inactivity timeout",
+        || {
+            provider
+                .resolve_bool_sync("f")
+                .is_ok_and(|d| !d.value && d.variant.as_deref() == Some("v2"))
+        },
+    )
+    .await?;
+
+    provider.shutdown().await;
+    Ok(())
+}

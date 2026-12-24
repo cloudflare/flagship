@@ -796,20 +796,26 @@ impl ProviderKind {
         matches!(self, Self::FlagshipClient(_))
     }
 
-    pub(crate) fn try_claim_static_binding(
-        &self,
-        binding_token: u64,
-    ) -> Result<(), EvaluationError> {
+    /// Returns `true` if this provider owns a single-registry lifecycle binding
+    /// (may be shared across multiple domains within the same registry, but must
+    /// not be bound across two independent registries simultaneously).
+    pub(crate) const fn owns_registry_binding(&self) -> bool {
+        matches!(self, Self::FlagshipServer(_))
+    }
+
+    pub(crate) fn try_claim_binding(&self, binding_token: u64) -> Result<(), EvaluationError> {
         match self {
             Self::FlagshipClient(p) => p.try_claim_binding(binding_token),
-            Self::NoOp(_) | Self::InMemory(_) | Self::FlagshipServer(_) => Ok(()),
+            Self::FlagshipServer(p) => p.try_claim_binding(binding_token),
+            Self::NoOp(_) | Self::InMemory(_) => Ok(()),
         }
     }
 
-    pub(crate) fn release_static_binding(&self, binding_token: u64) {
+    pub(crate) fn release_binding(&self, binding_token: u64) {
         match self {
             Self::FlagshipClient(p) => p.release_binding(binding_token),
-            Self::NoOp(_) | Self::InMemory(_) | Self::FlagshipServer(_) => {}
+            Self::FlagshipServer(p) => p.release_binding(binding_token),
+            Self::NoOp(_) | Self::InMemory(_) => {}
         }
     }
 

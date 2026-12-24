@@ -6002,3 +6002,73 @@ fn sse_parse_configuration_event_degrades_invalid_versions_to_unhinted_changed()
         );
     }
 }
+
+#[test]
+fn codec_rejects_positional_json_array_envelopes_for_evaluate_and_ofrep_bulk() {
+    let single_resp = http::Response::builder()
+        .status(200)
+        .body(br#"["flag_a",true,"on","STATIC",{}]"#.to_vec())
+        .unwrap();
+    let single_failure = parse_evaluate_response(&single_resp, 1_700_000_000)
+        .expect_err("positional JSON array must not decode as evaluate response");
+    assert!(matches!(single_failure, CodecError::ParseError { .. }));
+
+    let ofrep_resp = http::Response::builder()
+        .status(200)
+        .body(br"[[],null,null]".to_vec())
+        .unwrap();
+    let ofrep_failure = parse_ofrep_bulk_response(&ofrep_resp, 1_700_000_000)
+        .expect_err("positional JSON array must not decode as empty OFREP bulk snapshot");
+    assert!(matches!(ofrep_failure, CodecError::ParseError { .. }));
+}
+
+#[test]
+fn sse_discovery_skips_disallowed_http_entry_and_selects_subsequent_https_entry() {
+    use cloudflare_flagship::proto::parse_ofrep_bulk_response_with_scheme_policy;
+
+    let body = serde_json::json!({
+        "flags": [],
+        "metadata": { "version": "v1" },
+        "eventStreams": [
+            {
+                "type": "sse",
+                "url": "http://insecure.example.com/events?ticket=http-ticket-1234567890"
+            },
+            {
+                "type": "sse",
+                "url": "https://secure.example.com/events?ticket=https-ticket-1234567890"
+            }
+        ]
+    });
+    let resp = http::Response::builder()
+        .status(200)
+        .body(serde_json::to_vec(&body).unwrap())
+        .unwrap();
+
+    // When insecure HTTP is disallowed, the preceding http:// entry is skipped and the
+    // subsequent valid https:// entry is selected.
+    let parsed_strict = parse_ofrep_bulk_response_with_scheme_policy(&resp, 1_700_000_000, false)
+        .expect("parse strict");
+    let OfrepBulkResponse::Evaluated(payload_strict) = parsed_strict else {
+        panic!("expected Evaluated");
+    };
+    let adv = payload_strict
+        .event_stream
+        .expect("must fall through to valid https:// SSE advertisement");
+    assert_eq!(adv.stream_url.as_str(), "https://secure.example.com/events");
+    assert_eq!(adv.ticket.consume(), "https-ticket-1234567890");
+
+    // When insecure HTTP is allowed, the first entry is selected.
+    let parsed_relaxed = parse_ofrep_bulk_response_with_scheme_policy(&resp, 1_700_000_000, true)
+        .expect("parse relaxed");
+    let OfrepBulkResponse::Evaluated(payload_relaxed) = parsed_relaxed else {
+        panic!("expected Evaluated");
+    };
+    let adv_http = payload_relaxed
+        .event_stream
+        .expect("expected http:// entry when allow_insecure_http is true");
+    assert_eq!(
+        adv_http.stream_url.as_str(),
+        "http://insecure.example.com/events"
+    );
+}

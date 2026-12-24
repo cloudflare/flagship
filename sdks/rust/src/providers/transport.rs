@@ -885,6 +885,33 @@ impl HttpTransport {
         Ok(self.timeout_disabled || !remaining_budget(self.clock.as_ref(), deadline).is_zero())
     }
 
+    async fn maybe_wait_for_status_retry(
+        &self,
+        response: &Response<Vec<u8>>,
+        attempt: &mut u32,
+        deadline: Option<tokio::time::Instant>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<bool, TransportError> {
+        if !is_retryable_status(response.status()) || is_server_parse_error(response.body()) {
+            return Ok(false);
+        }
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|val| val.to_str().ok())
+            .and_then(|raw| parse_retry_after(raw, self.clock.unix_epoch_secs()));
+        if let Some(delay) =
+            self.config
+                .retry_policy
+                .next_delay(*attempt, retry_after, self.next_jitter_unit())
+            && self.sleep_within_deadline(delay, deadline, cancel).await?
+        {
+            *attempt = attempt.saturating_add(1);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     async fn maybe_retry_error(
         &self,
         err: TransportError,
@@ -905,15 +932,19 @@ impl HttpTransport {
         Err(err)
     }
 
-    fn check_deadline_or_auth_fallback(
+    fn check_deadline_or_fallback(
         &self,
         deadline: Option<tokio::time::Instant>,
         total_timeout: Duration,
         pending_auth_fallback: &mut Option<Response<Vec<u8>>>,
+        pending_retry_fallback: &mut Option<Response<Vec<u8>>>,
     ) -> Result<Option<Response<Vec<u8>>>, TransportError> {
         if !self.timeout_disabled && remaining_budget(self.clock.as_ref(), deadline).is_zero() {
-            if let Some(auth_resp) = pending_auth_fallback.take() {
-                return Ok(Some(auth_resp));
+            if let Some(resp) = pending_auth_fallback
+                .take()
+                .or_else(|| pending_retry_fallback.take())
+            {
+                return Ok(Some(resp));
             }
             return Err(TransportError::Timeout {
                 duration: total_timeout,
@@ -959,23 +990,26 @@ impl HttpTransport {
         let mut attempt: u32 = 0;
         let mut auth_refresh_retried = false;
         let mut pending_auth_fallback: Option<Response<Vec<u8>>> = None;
+        let mut pending_retry_fallback: Option<Response<Vec<u8>>> = None;
 
         loop {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(TransportError::Cancelled);
             }
-            if let Some(auth_resp) = self.check_deadline_or_auth_fallback(
+            if let Some(resp) = self.check_deadline_or_fallback(
                 deadline,
                 total_timeout,
                 &mut pending_auth_fallback,
+                &mut pending_retry_fallback,
             )? {
-                return Ok(auth_resp);
+                return Ok(resp);
             }
 
             let request = match build_request() {
                 Ok(req) => req,
                 Err(err) => {
                     pending_auth_fallback = None;
+                    pending_retry_fallback = None;
                     self.maybe_retry_error(err, &mut attempt, deadline, cancel)
                         .await?;
                     continue;
@@ -1001,15 +1035,17 @@ impl HttpTransport {
             // Recompute remaining deadline immediately before sending the HTTP
             // attempt so slow request builders or HeaderFactory calls cannot
             // overrun `total_timeout` or issue a request past the deadline.
-            if let Some(auth_resp) = self.check_deadline_or_auth_fallback(
+            if let Some(resp) = self.check_deadline_or_fallback(
                 deadline,
                 total_timeout,
                 &mut pending_auth_fallback,
+                &mut pending_retry_fallback,
             )? {
-                return Ok(auth_resp);
+                return Ok(resp);
             }
 
             pending_auth_fallback = None;
+            pending_retry_fallback = None;
             let remaining = remaining_budget(self.clock.as_ref(), deadline);
             let attempt_timeout =
                 (!self.timeout_disabled).then(|| self.config.request_timeout.min(remaining));
@@ -1034,22 +1070,12 @@ impl HttpTransport {
                         }
                         return Ok(response);
                     }
-                    if is_retryable_status(status) && !is_server_parse_error(response.body()) {
-                        let retry_after = response
-                            .headers()
-                            .get(RETRY_AFTER)
-                            .and_then(|val| val.to_str().ok())
-                            .and_then(|raw| parse_retry_after(raw, self.clock.unix_epoch_secs()));
-
-                        if let Some(delay) = self.config.retry_policy.next_delay(
-                            attempt,
-                            retry_after,
-                            self.next_jitter_unit(),
-                        ) && self.sleep_within_deadline(delay, deadline, cancel).await?
-                        {
-                            attempt = attempt.saturating_add(1);
-                            continue;
-                        }
+                    if self
+                        .maybe_wait_for_status_retry(&response, &mut attempt, deadline, cancel)
+                        .await?
+                    {
+                        pending_retry_fallback = Some(response);
+                        continue;
                     }
                     return Ok(response);
                 }

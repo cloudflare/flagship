@@ -1,201 +1,276 @@
-# cloudflare-flagship
+# Cloudflare Flagship Rust SDK (`cloudflare-flagship`)
 
-[![crates.io](https://img.shields.io/crates/v/cloudflare-flagship.svg)](https://crates.io/crates/cloudflare-flagship)
-[![docs.rs](https://img.shields.io/docsrs/cloudflare-flagship)](https://docs.rs/cloudflare-flagship)
+[![crates.io version](https://img.shields.io/crates/v/cloudflare-flagship.svg)](https://crates.io/crates/cloudflare-flagship)
+[![docs.rs](https://docs.rs/cloudflare-flagship/badge.svg)](https://docs.rs/cloudflare-flagship)
 [![license](https://img.shields.io/crates/l/cloudflare-flagship.svg)](LICENSE)
 
-[OpenFeature](https://openfeature.dev)-compliant provider SDK for [Cloudflare Flagship](https://developers.cloudflare.com/flagship/) in async Rust server applications.
+Rust SDK and built-in **OpenFeature v0.9.0** runtime for [Cloudflare Flagship](https://developers.cloudflare.com/flagship/), written with `#![forbid(unsafe_code)]` and **Rust 1.88+** (Edition 2024).
 
-> The Rust SDK supports HTTP mode only. The Cloudflare Workers binding mode is exclusive to the TypeScript SDK.
+## Features at a Glance
 
-## Installation
+- **Modular single-crate architecture:** the pure, runtime-free local evaluation engine (`cloudflare_flagship::eval`) is the unconditional core (`ryu-js`, `serde`, and `serde_json` only), while the networked SDK lives behind the default-enabled `client` feature.
+- **Wait-free server-side local evaluation:** polls `/definitions` in the background, compiles immutable snapshots atomically via `arc-swap`, and serves synchronous scalar reads (`bool_value`, `int_value`, `float_value`) with zero locks, zero `.await`, and zero heap allocations on steady-state fast paths (allocating only when case-insensitive matching must fold uppercase strings or coerce multiple distinct string attributes).
+- **Server-side remote evaluation + caching:** per-request `/evaluate` calls with optional LRU+TTL caching, automatic GET→POST promotion for large contexts, and 32 KiB payload validation.
+- **Client-side static context + real-time SSE (`FlagshipStaticClient`):** OFREP bulk evaluation (`POST /ofrep/v1/evaluate/flags`), real-time SSE configuration streams (`refetchEvaluation` / `deleted`), `If-None-Match` / `304 Not Modified`, `pause()` / `resume()`, and identity-safe `set_context()` reconciliation (`ReconcileSnapshotPolicy::ClearOnIdentityChange` by default on `targetingKey`).
+- **Built-in OpenFeature v0.9.0 runtime:** `OpenFeature` (dynamic) and `StaticOpenFeature` (static) with multi-domain routing, provider hot-swapping (`set_provider_and_wait`), sticky lifecycle events, hook lifecycles (`before`, `after`, `error`, `finally`), and strict disabled-flag semantics (always returns the caller's code default with `EvaluationReason::Disabled` and `variant: None`).
+- **Transport, security, and observability:** `#![forbid(unsafe_code)]`, `reqwest::ClientBuilder` / `reqwest::Client` injection, explicit full `.endpoint(...)` override, remote-mode `TimeoutPolicy::Disabled`, no HTTP redirects (`Policy::none()`), ambient proxy opt-in, `AuthFailurePolicy::Grace` during token rotation, redacted `Secret` / SSE tickets, and zero-allocation callback hooks (`LoggingHook::with_sink` / `TelemetryHook::with_sink`).
+
+> **Upgrading from `0.7.x`?**
+>
+> - Read [`RELEASE_NOTES.md`](RELEASE_NOTES.md) (also rendered as `cloudflare_flagship::changelog` on docs.rs) for the full 0.8.0 changelog and migration table.
+> - Using a coding agent? Install the migration skill from [`skills/flagship-rust-migrate-v08`](https://github.com/cloudflare/flagship/tree/main/skills/flagship-rust-migrate-v08):
+>   ```sh
+>   npx skills add cloudflare/flagship --skill flagship-rust-migrate-v08
+>   ```
+
+## Installation & Cargo Feature Flags
+
+Requires **Rust 1.88+** (Edition 2024).
+
+| Feature                               | Default | Implies  | Description                                                                                                                                                                                      |
+| ------------------------------------- | ------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| _(none — `default-features = false`)_ | —       | —        | Pure runtime-free `eval` engine only. Depends strictly on `serde`, `serde_json`, and `ryu-js` — zero Tokio, Reqwest, Hyper, or TLS dependencies.                                                 |
+| `client`                              | **Yes** | —        | Full networked SDK, OpenFeature v0.9.0 runtime, background polling, OFREP, and SSE (`tokio`, `reqwest`, `arc-swap`, `tracing`, `http`, `url`) without a TLS backend (HTTP-only / local testing). |
+| `rustls`                              | **Yes** | `client` | Enables `client` with HTTPS transport via `reqwest`'s `rustls` backend (`reqwest/rustls`).                                                                                                       |
+| `native-tls`                          | No      | `client` | Enables `client` with HTTPS transport via the platform native TLS backend (`reqwest/native-tls`).                                                                                                |
+| `rustls-no-provider`                  | No      | `client` | Enables `client` with `rustls` (`reqwest/rustls-no-provider`) without installing a default crypto provider. Install a `rustls::crypto::CryptoProvider` before making HTTPS requests.             |
+
+### Choosing a Dependency Profile
 
 ```sh
+# 1. Full SDK with rustls (default — recommended for most services)
 cargo add cloudflare-flagship
+# Direct dependencies used by the async/typed quickstarts below:
+cargo add tokio --features macros,rt-multi-thread
+cargo add serde --features derive
+cargo add serde_json
+
+# 2. Pure runtime-free evaluator only (serde + serde_json + ryu-js; ideal for sync, FFI, or custom transport)
+cargo add cloudflare-flagship --no-default-features
+cargo add serde_json
+
+# 3. Full SDK with platform native TLS
+cargo add cloudflare-flagship --no-default-features --features native-tls
+
+# 4. Full SDK with custom rustls CryptoProvider
+cargo add cloudflare-flagship --no-default-features --features rustls-no-provider
+
+# 5. Full SDK without TLS (HTTP-only / loopback testing)
+cargo add cloudflare-flagship --no-default-features --features client
 ```
 
-Requires Rust 1.88+ and a Tokio runtime.
+Or in `Cargo.toml`:
 
-## Quick start
+```toml
+[dependencies]
+# Full SDK with rustls (default)
+cloudflare-flagship = "0.8"
 
-```rust,no_run
+# Pure runtime-free evaluator only (`serde` + `serde_json` + `ryu-js`, zero Tokio/Reqwest)
+cloudflare-flagship = { version = "0.8", default-features = false }
+
+# Full SDK with native TLS
+cloudflare-flagship = { version = "0.8", default-features = false, features = ["native-tls"] }
+
+# Full SDK with custom rustls CryptoProvider
+cloudflare-flagship = { version = "0.8", default-features = false, features = ["rustls-no-provider"] }
+
+# Full SDK without TLS (HTTP-only / local testing)
+cloudflare-flagship = { version = "0.8", default-features = false, features = ["client"] }
+```
+
+## Quickstarts
+
+### 1. Pure Runtime-Free Local Evaluator (`default-features = false`)
+
+Evaluates Flagship `/definitions` payloads synchronously with only `serde`, `serde_json`, and `ryu-js` — no Tokio runtime and no HTTP client (on targets without an OS entropy source such as `wasm32-unknown-unknown`, pass a custom `BucketRandom` via `evaluate_with_random` when using percentage rollouts without a rollout attribute):
+
+```rust
+use std::collections::BTreeMap;
+use cloudflare_flagship::eval::{ValidatedSnapshot, Value, WireDefinitions};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let raw_json = r#"{
+      "flags": {
+        "new-checkout": {
+          "key": "new-checkout",
+          "enabled": true,
+          "default_variation": "off",
+          "variations": { "on": true, "off": false },
+          "rules": [
+            {
+              "conditions": [
+                { "attribute": "plan", "operator": "equals", "value": "enterprise" }
+              ],
+              "serve_variation": "on"
+            }
+          ]
+        }
+      }
+    }"#;
+
+    let wire: WireDefinitions = serde_json::from_str(raw_json)?;
+    let snapshot = ValidatedSnapshot::from_wire(wire);
+
+    let mut ctx = BTreeMap::new();
+    ctx.insert("targetingKey".to_owned(), Value::from("user-123"));
+    ctx.insert("plan".to_owned(), Value::from("enterprise"));
+
+    let outcome = snapshot.evaluate_bool("new-checkout", &ctx, "account-id")?;
+    println!("new-checkout = {} ({:?})", outcome.value, outcome.reason);
+    Ok(())
+}
+```
+
+### 2. Server-Side Local Evaluation (Wait-Free, Zero Allocation)
+
+Downloads `/definitions` once on startup, refreshes in the background, and serves synchronous reads over an immutable `ArcSwap` snapshot:
+
+```rust
+use std::time::Duration;
+use cloudflare_flagship::{context, FlagshipClient, FlagshipServerConfig};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct CheckoutConfig {
+    max_retries: u32,
+    banner: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = FlagshipServerConfig::builder("account-id", "app-id")
+        .auth_token("read-token")
+        .with_local_evaluation(Duration::from_secs(30))
+        .build()?;
+
+    let client = FlagshipClient::new_server(config).await?;
+    let ctx = context!(
+        targeting_key: "user-123",
+        "plan" => "enterprise",
+        "beta" => true,
+    );
+
+    let enabled = client.bool_value("new-checkout", false, &ctx);
+    let cfg = client.object_details::<CheckoutConfig>(
+        "checkout-config",
+        CheckoutConfig::default(),
+        &ctx,
+    );
+    println!("enabled={enabled}, max_retries={}", cfg.value.max_retries);
+
+    client.shutdown().await;
+    Ok(())
+}
+```
+
+### 3. Server-Side Remote Evaluation + Optional Cache
+
+```rust
+use std::time::Duration;
+use cloudflare_flagship::{context, FlagshipClient, FlagshipServerConfig};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = FlagshipServerConfig::builder("account-id", "app-id")
+        .auth_token("evaluate-token")
+        .cache_ttl(Duration::from_secs(30))
+        .cache_capacity(1_000)
+        .build()?;
+
+    let client = FlagshipClient::new_server(config).await?;
+    let ctx = context!(targeting_key: "user-123", "country" => "US");
+
+    let dark_mode = client.bool_value_async("dark-mode", false, &ctx).await;
+    println!("dark-mode = {dark_mode}");
+
+    client.shutdown().await;
+    Ok(())
+}
+```
+
+### 4. Client-Side Static Context + Real-Time SSE (`FlagshipStaticClient`)
+
+```rust
+use std::time::Duration;
 use cloudflare_flagship::{
-    FlagshipClientOptions, FlagshipServerProvider,
-    open_feature::{EvaluationContext, OpenFeature},
+    EvaluationContext, FlagshipClientConfig, FlagshipStaticClient, ProviderEvent,
 };
 
-# async fn run() -> Result<(), Box<dyn std::error::Error>> {
-let options = FlagshipClientOptions::builder()
-    .app_id("your-app-id")
-    .account_id("your-account-id")
-    .auth_token("your-token")
-    .build()?;
-let provider = FlagshipServerProvider::new(options)?;
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = FlagshipClientConfig::builder("account-id", "app-id")
+        .auth_token("evaluate-token")
+        .enable_sse(true)
+        .refresh_interval(Some(Duration::from_secs(30)))
+        .build()?;
 
-let mut api = OpenFeature::default();
-api.set_provider(provider).await;
+    let client = FlagshipStaticClient::new(
+        config,
+        EvaluationContext::new()
+            .with_targeting_key("user-123")
+            .with("plan", "free"),
+    )
+    .await?;
 
-let client = api.create_client();
-let context = EvaluationContext::default()
-    .with_targeting_key("user-123")
-    .with_custom_field("plan", "premium");
-let enabled = client
-    .get_bool_value("dark-mode", Some(&context), None)
-    .await
-    .unwrap_or(false);
-# let _ = enabled;
-# Ok(())
-# }
+    let sub = client.on(ProviderEvent::ConfigurationChanged, |event| {
+        println!("flags updated: {:?}", event.flags_changed);
+    });
+
+    let enabled = client.bool_value("new-checkout", false);
+    println!("new-checkout = {enabled}");
+
+    client
+        .set_context(
+            EvaluationContext::new()
+                .with_targeting_key("user-123")
+                .with("plan", "enterprise"),
+        )
+        .await?;
+
+    client.pause();
+    client.resume();
+    sub.unsubscribe();
+    client.shutdown().await;
+    Ok(())
+}
 ```
 
-See [`examples/server.rs`](examples/server.rs) and [`examples/local.rs`](examples/local.rs) for complete programs.
+### 5. Transport Customization, Timeouts, Hooks, and Direct OpenFeature v0.9.0
 
-## Configuration
+- **Explicit endpoint override:** `FlagshipServerConfig::builder_for_endpoint("https://proxy.example.com/evaluate")` or `FlagshipClientConfig::builder_for_endpoint("https://proxy.example.com/ofrep/bulk")` (in local server mode, also set `.account_id(...)` and use a path ending in `/evaluate` or `/definitions`).
+- **Custom HTTP client:** prefer `.http_client_builder(reqwest::Client::builder().no_proxy()...)` so the SDK unconditionally enforces `reqwest::redirect::Policy::none()`, `connect_timeout`, and `User-Agent`. Proxy settings are owned by caller-supplied builders/clients (`allow_env_proxy` applies only to the default SDK-constructed client). To share an existing pool, use `.http_client(client)` with `redirect::Policy::none()`.
+- **Timeouts & delegation:** `.request_timeout(...)` sets the per-attempt timeout (default `10s`) and `.total_timeout(...)` bounds overall elapsed time across retries (defaulting to cover all configured retry attempts plus backoff; set `.total_timeout(...)` explicitly for a strict wall-clock cap). In remote server mode, `.timeout_policy(TimeoutPolicy::Disabled)` delegates deadlines to an outer `tokio::time::timeout` or Tower layer (rejected in background polling modes so background tasks always stay bounded).
+- **Zero-allocation callback hooks:** `LoggingHook::with_sink(|event| ...)` and `TelemetryHook::with_sink(|event| ...)` deliver borrowed, redacted events to `log`, `slog`, `metrics`, Prometheus, or custom exporters (or use `::new()` for `tracing`, and `.also_emit_tracing(true)` to run both).
+- **Direct OpenFeature v0.9.0 runtime:** use `OpenFeature::new()` or `StaticOpenFeature::new()` directly for multi-domain routing, `set_provider_and_wait(...)`, transaction context propagation, and custom `Hook` implementations.
 
-`FlagshipClientOptions::builder()` accepts either `app_id` plus `account_id` or a full `endpoint` URL.
+## Examples
 
-| Option           | Description                                                                     |
-| ---------------- | ------------------------------------------------------------------------------- |
-| `app_id`         | Flagship app ID. Mutually exclusive with `endpoint`.                            |
-| `account_id`     | Required with `app_id`, and always required for local evaluation.               |
-| `base_url`       | Base URL override used with `app_id`; defaults to `https://api.cloudflare.com`. |
-| `endpoint`       | Full absolute evaluation endpoint URL.                                          |
-| `auth_token`     | Adds `Authorization: Bearer <token>` to each request.                           |
-| `static_headers` | Static headers. Explicit `Authorization` overrides `auth_token`.                |
-| `header_factory` | Async per-request headers. Values override `static_headers` and `auth_token`.   |
-| `http_client`    | Custom `reqwest::Client`.                                                       |
-| `timeout`        | Per-attempt timeout; defaults to 5 seconds. `disable_timeout()` removes it.     |
-| `retries`        | Retry attempts on transient errors; defaults to 1 and is capped at 10.          |
-| `retry_delay`    | Delay between retries; defaults to 1 second and is capped at 30 seconds.        |
+Runnable examples live in [`examples/`](examples):
 
-`FlagshipServerProvider::builder(options)` adds provider options:
+- [`examples/eval.rs`](examples/eval.rs) — synchronous, runtime-free local evaluation (`cargo run --example eval --no-default-features`)
+- [`examples/local.rs`](examples/local.rs) — local wait-free evaluation with callback `LoggingHook`
+- [`examples/server.rs`](examples/server.rs) — remote evaluation via `OpenFeature` v0.9.0 with caching and hooks
+- [`examples/client_sse.rs`](examples/client_sse.rs) — static-context OFREP bulk evaluation with real-time SSE
 
-| Option              | Description                                                           |
-| ------------------- | --------------------------------------------------------------------- |
-| `cache_ttl`         | Cache TTL; enables response caching when greater than zero.           |
-| `cache_max_entries` | Maximum cached entries; defaults to 1000.                             |
-| `local_evaluation`  | Downloads definitions and evaluates flags in-process; off by default. |
-| `refresh_interval`  | Background definitions refresh period in local mode; defaults to 30s. |
-| `hook`              | Adds a provider-level OpenFeature hook.                               |
+## Development & Verification
 
-## Local evaluation
-
-With local evaluation, the provider downloads the app's flag definitions, evaluates flags in-process with no network call per evaluation, and refreshes definitions in the background.
-
-OpenFeature 0.3 has no provider initialization or shutdown callbacks, so call `initialize_provider` before registering the provider and `shutdown_provider` when you're done:
-
-```rust,no_run
-use std::time::Duration;
-use cloudflare_flagship::{FlagshipClientOptions, FlagshipServerProvider, open_feature::OpenFeature};
-
-# async fn run() -> Result<(), Box<dyn std::error::Error>> {
-let options = FlagshipClientOptions::builder()
-    .app_id("your-app-id")
-    .account_id("your-account-id")
-    .auth_token("your-read-token")
-    .build()?;
-let provider = FlagshipServerProvider::builder(options)
-    .local_evaluation(true)
-    .refresh_interval(Duration::from_secs(30))
-    .build()?;
-
-provider.initialize_provider().await?; // fails if the first definitions fetch fails
-let mut api = OpenFeature::default();
-api.set_provider(provider.clone()).await;
-
-// ... evaluate flags ...
-
-provider.shutdown_provider().await;
-# Ok(())
-# }
-```
-
-- The auth token needs app **read** permission, not `evaluate`.
-- `endpoint`, when set, must end in `/evaluate` so the definitions URL can be derived, and `account_id` must match the account in that URL, because rollout bucketing uses it.
-- Incompatible with `cache_ttl`.
-- Local evaluations do **not** appear in server-side analytics.
-- Later refresh failures mark the provider `STALE` and keep the last good definitions. `last_refresh_error()` returns the most recent fetch failure.
-
-## Response caching
-
-Caching is off by default and enabled by setting `cache_ttl`. Entries are keyed by flag key, flag type, and the full evaluation context, and are LRU-evicted beyond `cache_max_entries`. Cache hits resolve with the `CACHED` reason. Disabled flags, errors, and type mismatches are never cached. `shutdown_provider` clears the cache. Each entry stores the serialized context, so large contexts use more memory.
-
-## Hooks
-
-`LoggingHook` reports evaluation stages without context or values; strings are passed raw, so escape them for your log format. `TelemetryHook` includes the evaluation context and resolved value, so treat its events as sensitive.
-
-```rust,no_run
-use cloudflare_flagship::{FlagshipClientOptions, FlagshipServerProvider, LoggingHook};
-
-# fn build(options: FlagshipClientOptions) -> Result<(), Box<dyn std::error::Error>> {
-let provider = FlagshipServerProvider::builder(options)
-    .hook(LoggingHook::new(|event| eprintln!("{:?}: {:?}", event.kind, event.flag_key)))
-    .build()?;
-# let _ = provider;
-# Ok(())
-# }
-```
-
-## Direct client
-
-`FlagshipClient` evaluates flags without OpenFeature and returns the raw JSON value, variant, reason, and metadata:
-
-```rust,no_run
-use cloudflare_flagship::{FlagshipClient, FlagshipClientOptions, open_feature::EvaluationContext};
-
-# async fn run(options: FlagshipClientOptions) -> Result<(), Box<dyn std::error::Error>> {
-let client = FlagshipClient::new(options);
-let context = EvaluationContext::default().with_targeting_key("user-123");
-let response = client.evaluate("dark-mode", &context).await?;
-println!("{} ({})", response.value, response.reason);
-# Ok(())
-# }
-```
-
-## Evaluation context
-
-Primitive-only context is sent as URL query parameters, so it can appear in request logs. Context containing structs, arrays, or nulls uses a JSON POST request. Context over [Flagship's limits](https://developers.cloudflare.com/flagship/reference/limits/) returns `INVALID_CONTEXT` before any request is made.
-
-## Error handling
-
-The lower-level `FlagshipClient` returns `FlagshipError` with an `ErrorCode`, HTTP status, and server error code when available. The server's message is kept for 400 and 404 responses. Provider errors use the matching OpenFeature error code with a fixed message, so server error text never reaches OpenFeature logs.
-
-| Error code           | Cause                                                                |
-| -------------------- | -------------------------------------------------------------------- |
-| `FLAG_NOT_FOUND`     | Flag key does not exist (HTTP 404 or missing from local definitions) |
-| `BAD_REQUEST`        | Evaluation request was invalid (HTTP 400)                            |
-| `INVALID_CONTEXT`    | Evaluation context is unsupported or over Flagship's limits          |
-| `NETWORK_ERROR`      | Network request failed                                               |
-| `TIMEOUT_ERROR`      | Request timed out                                                    |
-| `PARSE_ERROR`        | API response or flag definition was invalid                          |
-| `PROVIDER_NOT_READY` | Local evaluation used before initialization or after shutdown        |
-| `GENERAL`            | Any other transient or unexpected failure                            |
-
-Network errors, timeouts, and HTTP 408, 425, 429, and 5xx responses are retried. Other HTTP errors, including 400, 401, 403, and 404, are not, and neither is a server-side flag configuration error. The default HTTP client does not follow redirects.
-
-## Differences from other SDKs
-
-These come from limits of the `open-feature` 0.3 crate:
-
-- A disabled flag resolves to the value served by Flagship, not your default, because providers never receive the default. Check for the `Disabled` reason if you need to fall back.
-- Flag values that are JSON `null` or arrays at the root return `TYPE_MISMATCH`. Use `FlagshipClient` for arbitrary JSON.
-- `EvaluationError` does not implement `std::error::Error`, so it needs converting before you can use `?`.
-
-## TLS
-
-The default `rustls` feature uses Rustls with its default crypto provider. For platform TLS, or to install your own Rustls provider before building a client:
-
-```sh
-cargo add cloudflare-flagship --no-default-features --features native-tls
-cargo add cloudflare-flagship --no-default-features --features rustls-no-provider
-```
-
-## Development
+Run from `sdks/rust/`:
 
 ```sh
 cargo fmt --check
+cargo check --locked --lib --no-default-features
+cargo clippy --locked --lib --no-default-features -- -D warnings
+cargo test --locked --no-default-features
+cargo clippy --locked --lib -- -D warnings
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-features
+RUSTDOCFLAGS='-D warnings' cargo test --locked --doc --all-features
+RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --no-default-features
+RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --all-features
+cargo package --locked --no-default-features
+cargo package --locked
+cargo publish --dry-run --locked
 ```
 
 ## License

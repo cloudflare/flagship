@@ -1,48 +1,40 @@
-//! In-process evaluation with periodically refreshed definitions.
+//! Wait-free, in-process local flag evaluation with background `/definitions`
+//! polling and a zero-allocation callback [`LoggingHook`].
 //!
-//! Requires `FLAGSHIP_APP_ID`, `FLAGSHIP_ACCOUNT_ID`, and `FLAGSHIP_READ_TOKEN`
-//! (a token with app read permission).
+//! Requires `FLAGSHIP_ACCOUNT_ID`, `FLAGSHIP_APP_ID`, and `FLAGSHIP_READ_TOKEN`.
 
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
+use std::sync::Arc;
 use std::time::Duration;
 
-use cloudflare_flagship::open_feature::{EvaluationContext, EvaluationError, OpenFeature};
-use cloudflare_flagship::{FlagshipClientOptions, FlagshipServerProvider, LoggingHook};
+use cloudflare_flagship::{FlagshipClient, FlagshipServerConfig, LoggingHook, context};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let app_id = std::env::var("FLAGSHIP_APP_ID")?;
     let account_id = std::env::var("FLAGSHIP_ACCOUNT_ID")?;
+    let app_id = std::env::var("FLAGSHIP_APP_ID")?;
     let read_token = std::env::var("FLAGSHIP_READ_TOKEN")?;
-    let options = FlagshipClientOptions::builder()
-        .app_id(app_id)
-        .account_id(account_id)
+
+    let config = FlagshipServerConfig::builder(account_id, app_id)
         .auth_token(read_token)
-        .build()?;
-    let provider = FlagshipServerProvider::builder(options)
-        .local_evaluation(true)
-        .refresh_interval(Duration::from_secs(30))
-        .hook(LoggingHook::new(|event| {
-            eprintln!("{:?}: {:?}", event.kind, event.flag_key);
-        }))
+        .with_local_evaluation(Duration::from_secs(30))
+        .hook(Arc::new(LoggingHook::with_sink(|event| {
+            eprintln!(
+                "{:?}: flag={} reason={:?}",
+                event.kind, event.flag_key, event.reason
+            );
+        })))
         .build()?;
 
-    // OpenFeature 0.3 has no provider init or shutdown callbacks.
-    provider.initialize_provider().await?;
+    let client = FlagshipClient::new_server(config).await?;
+    let ctx = context!(
+        targeting_key: "user-123",
+        "plan" => "premium",
+    );
 
-    let mut api = OpenFeature::default();
-    api.set_provider(provider.clone()).await;
-    let client = api.create_named_client("local-example");
-    let context = EvaluationContext::default()
-        .with_targeting_key("user-123")
-        .with_custom_field("plan", "premium");
-    let dark_mode = client
-        .get_bool_value("dark-mode", Some(&context), None)
-        .await
-        .map_err(eval_error)?;
-    let details = client
-        .get_bool_details("premium-features", Some(&context), None)
-        .await
-        .map_err(eval_error)?;
+    let dark_mode = client.bool_value("dark-mode", false, &ctx);
+    let details = client.bool_details("premium-features", false, &ctx);
 
     println!("dark-mode: {dark_mode}");
     println!(
@@ -50,13 +42,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         details.value, details.reason, details.variant
     );
 
-    provider.shutdown_provider().await;
-
+    client.shutdown().await;
     Ok(())
-}
-
-fn eval_error(error: EvaluationError) -> std::io::Error {
-    let message = error.message.unwrap_or_default();
-
-    std::io::Error::other(format!("{:?}: {message}", error.code))
 }

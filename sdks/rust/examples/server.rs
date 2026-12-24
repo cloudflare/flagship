@@ -1,114 +1,83 @@
-//! Remote evaluation through `OpenFeature` and the direct client.
+//! Remote flag evaluation through the built-in OpenFeature v0.9.0 runtime and
+//! [`FlagshipClient`], with optional LRU+TTL caching and redacted hooks.
 //!
-//! Requires `FLAGSHIP_APP_ID`, `FLAGSHIP_ACCOUNT_ID`, and `FLAGSHIP_AUTH_TOKEN`.
+//! Requires `FLAGSHIP_ACCOUNT_ID`, `FLAGSHIP_APP_ID`, and `FLAGSHIP_AUTH_TOKEN`.
 
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
+use std::sync::Arc;
 use std::time::Duration;
 
-use cloudflare_flagship::open_feature::{
-    EvaluationContext, EvaluationError, EvaluationErrorCode, OpenFeature, StructValue,
-};
 use cloudflare_flagship::{
-    FlagshipClient, FlagshipClientOptions, FlagshipServerProvider, LoggingHook, TelemetryHook,
+    FlagshipServerConfig, FlagshipServerProvider, LoggingHook, OpenFeature, TelemetryHook, context,
 };
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ThemeConfig {
+    accent: String,
+    compact: bool,
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let app_id = std::env::var("FLAGSHIP_APP_ID")?;
     let account_id = std::env::var("FLAGSHIP_ACCOUNT_ID")?;
+    let app_id = std::env::var("FLAGSHIP_APP_ID")?;
     let auth_token = std::env::var("FLAGSHIP_AUTH_TOKEN")?;
-    let options = FlagshipClientOptions::builder()
-        .app_id(app_id)
-        .account_id(account_id)
-        .auth_token(auth_token)
-        .build()?;
 
-    let logging = LoggingHook::new(|event| {
-        eprintln!("{:?}: {:?}", event.kind, event.flag_key);
-    });
-    // Telemetry events contain the evaluation context and resolved values.
-    let telemetry = TelemetryHook::new(|event| {
-        let _ = event;
-    });
-    let provider = FlagshipServerProvider::builder(options.clone())
+    let logging = Arc::new(LoggingHook::with_sink(|event| {
+        eprintln!(
+            "{:?}: flag={} is_error={}",
+            event.kind, event.flag_key, event.is_error
+        );
+    }));
+    let telemetry = Arc::new(TelemetryHook::with_sink(|event| {
+        let _ = (event.flag_key, event.reason, event.variant);
+    }));
+
+    let config = FlagshipServerConfig::builder(account_id, app_id)
+        .auth_token(auth_token)
         .cache_ttl(Duration::from_secs(30))
-        .cache_max_entries(1_000)
+        .cache_capacity(1_000)
         .hook(logging)
         .hook(telemetry)
         .build()?;
 
-    let mut api = OpenFeature::default();
-    api.set_provider(provider).await;
-    let client = api.create_named_client("server-example");
-    let context = EvaluationContext::default()
-        .with_targeting_key("user-123")
-        .with_custom_field("plan", "premium")
-        .with_custom_field("country", "US")
-        .with_custom_field("age", 25);
+    let api = OpenFeature::new();
+    let provider = Arc::new(FlagshipServerProvider::new(config)?);
+    api.set_provider_and_wait(provider).await?;
 
-    let dark_mode = client
-        .get_bool_value("dark-mode", Some(&context), None)
-        .await
-        .map_err(eval_error)?;
-    let welcome_message = client
-        .get_string_value("welcome-message", Some(&context), None)
-        .await
-        .map_err(eval_error)?;
-    let max_uploads = client
-        .get_int_value("max-uploads", Some(&context), None)
-        .await
-        .map_err(eval_error)?;
-    let sample_rate = client
-        .get_float_value("sample-rate", Some(&context), None)
-        .await
-        .map_err(eval_error)?;
-    let theme_config = client
-        .get_struct_value::<StructValue>("theme-config", Some(&context), None)
-        .await
-        .map_err(eval_error)?;
+    let client = api.named_client("server-example");
+    let ctx = context!(
+        targeting_key: "user-123",
+        "plan" => "premium",
+        "country" => "US",
+        "age" => 25_i64,
+    );
+
+    let dark_mode = client.bool_value_async("dark-mode", false, &ctx).await;
+    let welcome = client
+        .string_value_async("welcome-message", "Welcome!", &ctx)
+        .await;
+    let max_uploads = client.int_value_async("max-uploads", 10, &ctx).await;
+    let sample_rate = client.float_value_async("sample-rate", 0.5, &ctx).await;
+    let theme = client
+        .object_details_async::<ThemeConfig>("theme-config", ThemeConfig::default(), &ctx)
+        .await;
     let details = client
-        .get_bool_details("premium-features", Some(&context), None)
-        .await
-        .map_err(eval_error)?;
+        .bool_details_async("premium-features", false, &ctx)
+        .await;
 
     println!("dark-mode: {dark_mode}");
-    println!("welcome-message: {welcome_message:?}");
+    println!("welcome-message: {welcome:?}");
     println!("max-uploads: {max_uploads}");
     println!("sample-rate: {sample_rate}");
-    println!("theme-config: {theme_config:?}");
+    println!("theme-config: {:?}", theme.value);
     println!(
         "premium-features: value={} reason={:?} variant={:?}",
         details.value, details.reason, details.variant
     );
 
-    // OpenFeature 0.3 takes no default value, so fall back explicitly.
-    let unknown_flag = match client
-        .get_bool_value("non-existent-flag", Some(&context), None)
-        .await
-    {
-        Ok(value) => value,
-        Err(error) if error.code == EvaluationErrorCode::FlagNotFound => false,
-        Err(error) => return Err(eval_error(error).into()),
-    };
-    println!("non-existent-flag: {unknown_flag}");
-
-    let beta_access = client
-        .get_bool_value("beta-access", None, None)
-        .await
-        .map_err(eval_error)?;
-    println!("beta-access: {beta_access}");
-
-    let direct_client = FlagshipClient::new(options);
-    let response = direct_client.evaluate("welcome-message", &context).await?;
-    println!(
-        "direct welcome-message: {:?} ({:?})",
-        response.value, response.reason
-    );
-
+    api.shutdown().await;
     Ok(())
-}
-
-fn eval_error(error: EvaluationError) -> std::io::Error {
-    let message = error.message.unwrap_or_default();
-
-    std::io::Error::other(format!("{:?}: {message}", error.code))
 }

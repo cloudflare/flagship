@@ -1,0 +1,4020 @@
+{
+	"version": 1,
+	"accountId": "aaaabbbbccccdddd1111222233334444",
+	"murmurVectors": [
+		{
+			"name": "empty_seed_0",
+			"input": "",
+			"seed": 0,
+			"expected": 0
+		},
+		{
+			"name": "ascii_seed_0",
+			"input": "user-123",
+			"seed": 0,
+			"expected": 2674956871
+		},
+		{
+			"name": "account_flag_seed",
+			"input": "aaaabbbbccccdddd1111222233334444:rollout_split",
+			"seed": 0,
+			"expected": 3670064080
+		},
+		{
+			"name": "nonzero_seed",
+			"input": "user-123",
+			"seed": 42,
+			"expected": 3615391193
+		},
+		{
+			"name": "utf8_japanese",
+			"input": "日本語ユーザー",
+			"seed": 17,
+			"expected": 3765912280
+		},
+		{
+			"name": "utf8_emoji",
+			"input": "user-🚀-🔥",
+			"seed": 99,
+			"expected": 4293364324
+		},
+		{
+			"name": "midpoint_float_str",
+			"input": "1000000000000000.2",
+			"seed": 7,
+			"expected": 802786584
+		},
+		{
+			"name": "long_ascii",
+			"input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			"seed": 31,
+			"expected": 3439211974
+		}
+	],
+	"floatStringification": [
+		{
+			"bitsHex": "0000000000000000",
+			"expected": "0"
+		},
+		{
+			"bitsHex": "8000000000000000",
+			"expected": "0"
+		},
+		{
+			"bitsHex": "3ff0000000000000",
+			"expected": "1"
+		},
+		{
+			"bitsHex": "bff0000000000000",
+			"expected": "-1"
+		},
+		{
+			"bitsHex": "3fb999999999999a",
+			"expected": "0.1"
+		},
+		{
+			"bitsHex": "3fc999999999999a",
+			"expected": "0.2"
+		},
+		{
+			"bitsHex": "3fd3333333333334",
+			"expected": "0.30000000000000004"
+		},
+		{
+			"bitsHex": "3fe0000000000000",
+			"expected": "0.5"
+		},
+		{
+			"bitsHex": "3ff8000000000000",
+			"expected": "1.5"
+		},
+		{
+			"bitsHex": "3e7ad7f29abcaf48",
+			"expected": "1e-7"
+		},
+		{
+			"bitsHex": "3eb0c6f7a0b5ed8d",
+			"expected": "0.000001"
+		},
+		{
+			"bitsHex": "3eb4b66dc015e19b",
+			"expected": "0.00000123456789"
+		},
+		{
+			"bitsHex": "3e8091f16677e7af",
+			"expected": "1.23456789e-7"
+		},
+		{
+			"bitsHex": "4415af1d78b58c40",
+			"expected": "100000000000000000000"
+		},
+		{
+			"bitsHex": "444b1ae4d6e2ef50",
+			"expected": "1e+21"
+		},
+		{
+			"bitsHex": "c415af1d78b58c40",
+			"expected": "-100000000000000000000"
+		},
+		{
+			"bitsHex": "c44b1ae4d6e2ef50",
+			"expected": "-1e+21"
+		},
+		{
+			"bitsHex": "433fffffffffffff",
+			"expected": "9007199254740991"
+		},
+		{
+			"bitsHex": "4340000000000000",
+			"expected": "9007199254740992"
+		},
+		{
+			"bitsHex": "4340000000000001",
+			"expected": "9007199254740994"
+		},
+		{
+			"bitsHex": "4330000000000000",
+			"expected": "4503599627370496"
+		},
+		{
+			"bitsHex": "430c6bf526340002",
+			"expected": "1000000000000000.2"
+		},
+		{
+			"bitsHex": "c30c6bf526340002",
+			"expected": "-1000000000000000.2"
+		},
+		{
+			"bitsHex": "430c6bf526340006",
+			"expected": "1000000000000000.8"
+		},
+		{
+			"bitsHex": "c30c6bf526340006",
+			"expected": "-1000000000000000.8"
+		},
+		{
+			"bitsHex": "430c6bf52634000a",
+			"expected": "1000000000000001.2"
+		},
+		{
+			"bitsHex": "430c6bf52634000e",
+			"expected": "1000000000000001.8"
+		},
+		{
+			"bitsHex": "431c6bf526340002",
+			"expected": "2000000000000000.5"
+		},
+		{
+			"bitsHex": "431c6bf526340006",
+			"expected": "2000000000000001.5"
+		},
+		{
+			"bitsHex": "431c6bf52634000a",
+			"expected": "2000000000000002.5"
+		},
+		{
+			"bitsHex": "431c6bf52634000e",
+			"expected": "2000000000000003.5"
+		},
+		{
+			"bitsHex": "7fefffffffffffff",
+			"expected": "1.7976931348623157e+308"
+		},
+		{
+			"bitsHex": "ffefffffffffffff",
+			"expected": "-1.7976931348623157e+308"
+		},
+		{
+			"bitsHex": "0000000000000001",
+			"expected": "5e-324"
+		},
+		{
+			"bitsHex": "8000000000000001",
+			"expected": "-5e-324"
+		},
+		{
+			"bitsHex": "0010000000000000",
+			"expected": "2.2250738585072014e-308"
+		},
+		{
+			"bitsHex": "0000000000000002",
+			"expected": "1e-323"
+		},
+		{
+			"bitsHex": "8000000000000002",
+			"expected": "-1e-323"
+		},
+		{
+			"bitsHex": "0000000000000003",
+			"expected": "1.5e-323"
+		},
+		{
+			"bitsHex": "8000000000000003",
+			"expected": "-1.5e-323"
+		},
+		{
+			"bitsHex": "0000000000000004",
+			"expected": "2e-323"
+		},
+		{
+			"bitsHex": "8000000000000004",
+			"expected": "-2e-323"
+		},
+		{
+			"bitsHex": "0000000000000005",
+			"expected": "2.5e-323"
+		},
+		{
+			"bitsHex": "8000000000000005",
+			"expected": "-2.5e-323"
+		},
+		{
+			"bitsHex": "0000000000000006",
+			"expected": "3e-323"
+		},
+		{
+			"bitsHex": "8000000000000006",
+			"expected": "-3e-323"
+		},
+		{
+			"bitsHex": "0000000000000007",
+			"expected": "3.5e-323"
+		},
+		{
+			"bitsHex": "8000000000000007",
+			"expected": "-3.5e-323"
+		},
+		{
+			"bitsHex": "0000000000000008",
+			"expected": "4e-323"
+		},
+		{
+			"bitsHex": "8000000000000008",
+			"expected": "-4e-323"
+		},
+		{
+			"bitsHex": "000fffffffffffff",
+			"expected": "2.225073858507201e-308"
+		},
+		{
+			"bitsHex": "3eb0c6f7a0b5ed8c",
+			"expected": "9.999999999999997e-7"
+		},
+		{
+			"bitsHex": "4415af1d78b58c3f",
+			"expected": "99999999999999980000"
+		},
+		{
+			"bitsHex": "4415af1d78b58c41",
+			"expected": "100000000000000020000"
+		},
+		{
+			"bitsHex": "430c6bf526340001",
+			"expected": "1000000000000000.1"
+		},
+		{
+			"bitsHex": "4341c37937e07fff",
+			"expected": "9999999999999998"
+		},
+		{
+			"bitsHex": "4341c37937e08001",
+			"expected": "10000000000000002"
+		},
+		{
+			"bitsHex": "3e7ad7f29abcaf47",
+			"expected": "9.999999999999998e-8"
+		},
+		{
+			"bitsHex": "3e7ad7f29abcaf49",
+			"expected": "1.0000000000000001e-7"
+		},
+		{
+			"bitsHex": "54b249ad2594c37c",
+			"expected": "9.999999999999998e+99"
+		},
+		{
+			"bitsHex": "2b2bff2ee48e0531",
+			"expected": "1.0000000000000001e-100"
+		},
+		{
+			"bitsHex": "0010000000000001",
+			"expected": "2.225073858507202e-308"
+		},
+		{
+			"bitsHex": "3ca0000000000000",
+			"expected": "1.1102230246251565e-16"
+		},
+		{
+			"bitsHex": "3c9fffffffffffff",
+			"expected": "1.1102230246251564e-16"
+		},
+		{
+			"bitsHex": "3ca0000000000001",
+			"expected": "1.1102230246251568e-16"
+		},
+		{
+			"bitsHex": "3cb0000000000000",
+			"expected": "2.220446049250313e-16"
+		},
+		{
+			"bitsHex": "3cafffffffffffff",
+			"expected": "2.2204460492503128e-16"
+		},
+		{
+			"bitsHex": "3cb0000000000001",
+			"expected": "2.2204460492503136e-16"
+		},
+		{
+			"bitsHex": "3fdfffffffffffff",
+			"expected": "0.49999999999999994"
+		},
+		{
+			"bitsHex": "3fe0000000000001",
+			"expected": "0.5000000000000001"
+		},
+		{
+			"bitsHex": "3fefffffffffffff",
+			"expected": "0.9999999999999999"
+		},
+		{
+			"bitsHex": "3ff0000000000001",
+			"expected": "1.0000000000000002"
+		},
+		{
+			"bitsHex": "4000000000000000",
+			"expected": "2"
+		},
+		{
+			"bitsHex": "3fffffffffffffff",
+			"expected": "1.9999999999999998"
+		},
+		{
+			"bitsHex": "4000000000000001",
+			"expected": "2.0000000000000004"
+		},
+		{
+			"bitsHex": "432fffffffffffff",
+			"expected": "4503599627370495.5"
+		},
+		{
+			"bitsHex": "4330000000000001",
+			"expected": "4503599627370497"
+		},
+		{
+			"bitsHex": "5f30000000000000",
+			"expected": "3.273390607896142e+150"
+		},
+		{
+			"bitsHex": "5f2fffffffffffff",
+			"expected": "3.2733906078961415e+150"
+		},
+		{
+			"bitsHex": "5f30000000000001",
+			"expected": "3.2733906078961426e+150"
+		},
+		{
+			"bitsHex": "7c90000000000000",
+			"expected": "9.9792015476736e+291"
+		},
+		{
+			"bitsHex": "7c8fffffffffffff",
+			"expected": "9.979201547673598e+291"
+		},
+		{
+			"bitsHex": "7c90000000000001",
+			"expected": "9.979201547673601e+291"
+		}
+	],
+	"evaluationCases": [
+		{
+			"name": "op_equals_match",
+			"category": "operator",
+			"flag": {
+				"key": "op_equals",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "equals",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "plan",
+								"operator": "equals",
+								"value": "enterprise"
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"plan": "enterprise"
+			},
+			"expected": {
+				"ok": true,
+				"value": true,
+				"variant": "on",
+				"reason": "TARGETING_MATCH",
+				"metadata": {
+					"owner": "core",
+					"op": "equals",
+					"active": true,
+					"rev": 1
+				},
+				"ofrep": {
+					"key": "op_equals",
+					"reason": "TARGETING_MATCH",
+					"metadata": {
+						"owner": "core",
+						"op": "equals",
+						"active": true,
+						"rev": 1
+					},
+					"value": true,
+					"variant": "on"
+				}
+			}
+		},
+		{
+			"name": "op_equals_miss",
+			"category": "operator",
+			"flag": {
+				"key": "op_equals",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "equals",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "plan",
+								"operator": "equals",
+								"value": "enterprise"
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"plan": "free"
+			},
+			"expected": {
+				"ok": true,
+				"value": false,
+				"variant": "off",
+				"reason": "DEFAULT",
+				"metadata": {
+					"owner": "core",
+					"op": "equals",
+					"active": true,
+					"rev": 1
+				}
+			}
+		},
+		{
+			"name": "op_not_equals_match",
+			"category": "operator",
+			"flag": {
+				"key": "op_not_equals",
+				"enabled": true,
+				"default_variation": "base",
+				"variations": {
+					"base": "blocked",
+					"ok": "allowed"
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "not_equals",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "region",
+								"operator": "not_equals",
+								"value": "BLOCKED"
+							}
+						],
+						"serve_variation": "ok"
+					}
+				]
+			},
+			"context": {
+				"region": "us-east"
+			},
+			"expected": {
+				"ok": true,
+				"value": "allowed",
+				"variant": "ok",
+				"reason": "TARGETING_MATCH",
+				"metadata": {
+					"owner": "core",
+					"op": "not_equals",
+					"active": true,
+					"rev": 1
+				},
+				"ofrep": {
+					"key": "op_not_equals",
+					"reason": "TARGETING_MATCH",
+					"metadata": {
+						"owner": "core",
+						"op": "not_equals",
+						"active": true,
+						"rev": 1
+					},
+					"value": "allowed",
+					"variant": "ok"
+				}
+			}
+		},
+		{
+			"name": "op_not_equals_miss",
+			"category": "operator",
+			"flag": {
+				"key": "op_not_equals",
+				"enabled": true,
+				"default_variation": "base",
+				"variations": {
+					"base": "blocked",
+					"ok": "allowed"
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "not_equals",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "region",
+								"operator": "not_equals",
+								"value": "BLOCKED"
+							}
+						],
+						"serve_variation": "ok"
+					}
+				]
+			},
+			"context": {
+				"region": "BLOCKED"
+			},
+			"expected": {
+				"ok": true,
+				"value": "blocked",
+				"variant": "base",
+				"reason": "DEFAULT",
+				"metadata": {
+					"owner": "core",
+					"op": "not_equals",
+					"active": true,
+					"rev": 1
+				}
+			}
+		},
+		{
+			"name": "op_greater_than_match",
+			"category": "operator",
+			"flag": {
+				"key": "op_greater_than",
+				"enabled": true,
+				"default_variation": "low",
+				"variations": {
+					"low": 0,
+					"high": 99.5
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "greater_than",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "score",
+								"operator": "greater_than",
+								"value": 50
+							}
+						],
+						"serve_variation": "high"
+					}
+				]
+			},
+			"context": {
+				"score": 75.5
+			},
+			"expected": {
+				"ok": true,
+				"value": 99.5,
+				"variant": "high",
+				"reason": "TARGETING_MATCH",
+				"metadata": {
+					"owner": "core",
+					"op": "greater_than",
+					"active": true,
+					"rev": 1
+				},
+				"ofrep": {
+					"key": "op_greater_than",
+					"reason": "TARGETING_MATCH",
+					"metadata": {
+						"owner": "core",
+						"op": "greater_than",
+						"active": true,
+						"rev": 1
+					},
+					"value": 99.5,
+					"variant": "high"
+				}
+			}
+		},
+		{
+			"name": "op_greater_than_miss",
+			"category": "operator",
+			"flag": {
+				"key": "op_greater_than",
+				"enabled": true,
+				"default_variation": "low",
+				"variations": {
+					"low": 0,
+					"high": 99.5
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "greater_than",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "score",
+								"operator": "greater_than",
+								"value": 50
+							}
+						],
+						"serve_variation": "high"
+					}
+				]
+			},
+			"context": {
+				"score": 50
+			},
+			"expected": {
+				"ok": true,
+				"value": 0,
+				"variant": "low",
+				"reason": "DEFAULT",
+				"metadata": {
+					"owner": "core",
+					"op": "greater_than",
+					"active": true,
+					"rev": 1
+				}
+			}
+		},
+		{
+			"name": "op_less_than_match",
+			"category": "operator",
+			"flag": {
+				"key": "op_less_than",
+				"enabled": true,
+				"default_variation": "def",
+				"variations": {
+					"def": {
+						"tier": "free"
+					},
+					"pro": {
+						"tier": "pro",
+						"limits": [1, 2]
+					}
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "less_than",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "score",
+								"operator": "less_than",
+								"value": 50
+							}
+						],
+						"serve_variation": "pro"
+					}
+				]
+			},
+			"context": {
+				"score": 12.25
+			},
+			"expected": {
+				"ok": true,
+				"value": {
+					"tier": "pro",
+					"limits": [1, 2]
+				},
+				"variant": "pro",
+				"reason": "TARGETING_MATCH",
+				"metadata": {
+					"owner": "core",
+					"op": "less_than",
+					"active": true,
+					"rev": 1
+				},
+				"ofrep": {
+					"key": "op_less_than",
+					"reason": "TARGETING_MATCH",
+					"metadata": {
+						"owner": "core",
+						"op": "less_than",
+						"active": true,
+						"rev": 1
+					},
+					"value": {
+						"tier": "pro",
+						"limits": [1, 2]
+					},
+					"variant": "pro"
+				}
+			}
+		},
+		{
+			"name": "op_less_than_miss",
+			"category": "operator",
+			"flag": {
+				"key": "op_less_than",
+				"enabled": true,
+				"default_variation": "def",
+				"variations": {
+					"def": {
+						"tier": "free"
+					},
+					"pro": {
+						"tier": "pro",
+						"limits": [1, 2]
+					}
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "less_than",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "score",
+								"operator": "less_than",
+								"value": 50
+							}
+						],
+						"serve_variation": "pro"
+					}
+				]
+			},
+			"context": {
+				"score": 50
+			},
+			"expected": {
+				"ok": true,
+				"value": {
+					"tier": "free"
+				},
+				"variant": "def",
+				"reason": "DEFAULT",
+				"metadata": {
+					"owner": "core",
+					"op": "less_than",
+					"active": true,
+					"rev": 1
+				}
+			}
+		},
+		{
+			"name": "op_greater_than_or_equals_match",
+			"category": "operator",
+			"flag": {
+				"key": "op_greater_than_or_equals",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "greater_than_or_equals",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "score",
+								"operator": "greater_than_or_equals",
+								"value": 100
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"score": 100
+			},
+			"expected": {
+				"ok": true,
+				"value": true,
+				"variant": "on",
+				"reason": "TARGETING_MATCH",
+				"metadata": {
+					"owner": "core",
+					"op": "greater_than_or_equals",
+					"active": true,
+					"rev": 1
+				},
+				"ofrep": {
+					"key": "op_greater_than_or_equals",
+					"reason": "TARGETING_MATCH",
+					"metadata": {
+						"owner": "core",
+						"op": "greater_than_or_equals",
+						"active": true,
+						"rev": 1
+					},
+					"value": true,
+					"variant": "on"
+				}
+			}
+		},
+		{
+			"name": "op_greater_than_or_equals_miss",
+			"category": "operator",
+			"flag": {
+				"key": "op_greater_than_or_equals",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "greater_than_or_equals",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "score",
+								"operator": "greater_than_or_equals",
+								"value": 100
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"score": 99.9
+			},
+			"expected": {
+				"ok": true,
+				"value": false,
+				"variant": "off",
+				"reason": "DEFAULT",
+				"metadata": {
+					"owner": "core",
+					"op": "greater_than_or_equals",
+					"active": true,
+					"rev": 1
+				}
+			}
+		},
+		{
+			"name": "op_less_than_or_equals_match",
+			"category": "operator",
+			"flag": {
+				"key": "op_less_than_or_equals",
+				"enabled": true,
+				"default_variation": "a",
+				"variations": {
+					"a": 1,
+					"b": 2
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "less_than_or_equals",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "score",
+								"operator": "less_than_or_equals",
+								"value": 10
+							}
+						],
+						"serve_variation": "b"
+					}
+				]
+			},
+			"context": {
+				"score": 10
+			},
+			"expected": {
+				"ok": true,
+				"value": 2,
+				"variant": "b",
+				"reason": "TARGETING_MATCH",
+				"metadata": {
+					"owner": "core",
+					"op": "less_than_or_equals",
+					"active": true,
+					"rev": 1
+				},
+				"ofrep": {
+					"key": "op_less_than_or_equals",
+					"reason": "TARGETING_MATCH",
+					"metadata": {
+						"owner": "core",
+						"op": "less_than_or_equals",
+						"active": true,
+						"rev": 1
+					},
+					"value": 2,
+					"variant": "b"
+				}
+			}
+		},
+		{
+			"name": "op_less_than_or_equals_miss",
+			"category": "operator",
+			"flag": {
+				"key": "op_less_than_or_equals",
+				"enabled": true,
+				"default_variation": "a",
+				"variations": {
+					"a": 1,
+					"b": 2
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "less_than_or_equals",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "score",
+								"operator": "less_than_or_equals",
+								"value": 10
+							}
+						],
+						"serve_variation": "b"
+					}
+				]
+			},
+			"context": {
+				"score": 10.1
+			},
+			"expected": {
+				"ok": true,
+				"value": 1,
+				"variant": "a",
+				"reason": "DEFAULT",
+				"metadata": {
+					"owner": "core",
+					"op": "less_than_or_equals",
+					"active": true,
+					"rev": 1
+				}
+			}
+		},
+		{
+			"name": "op_contains_match",
+			"category": "operator",
+			"flag": {
+				"key": "op_contains",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": "no",
+					"on": "yes"
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "contains",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "email",
+								"operator": "contains",
+								"value": "@cf.com"
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"email": "alice@cf.com"
+			},
+			"expected": {
+				"ok": true,
+				"value": "yes",
+				"variant": "on",
+				"reason": "TARGETING_MATCH",
+				"metadata": {
+					"owner": "core",
+					"op": "contains",
+					"active": true,
+					"rev": 1
+				},
+				"ofrep": {
+					"key": "op_contains",
+					"reason": "TARGETING_MATCH",
+					"metadata": {
+						"owner": "core",
+						"op": "contains",
+						"active": true,
+						"rev": 1
+					},
+					"value": "yes",
+					"variant": "on"
+				}
+			}
+		},
+		{
+			"name": "op_contains_miss",
+			"category": "operator",
+			"flag": {
+				"key": "op_contains",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": "no",
+					"on": "yes"
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "contains",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "email",
+								"operator": "contains",
+								"value": "@cf.com"
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"email": "bob@example.org"
+			},
+			"expected": {
+				"ok": true,
+				"value": "no",
+				"variant": "off",
+				"reason": "DEFAULT",
+				"metadata": {
+					"owner": "core",
+					"op": "contains",
+					"active": true,
+					"rev": 1
+				}
+			}
+		},
+		{
+			"name": "op_starts_with_match",
+			"category": "operator",
+			"flag": {
+				"key": "op_starts_with",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "starts_with",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "path",
+								"operator": "starts_with",
+								"value": "/api/"
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"path": "/api/v1/flags"
+			},
+			"expected": {
+				"ok": true,
+				"value": true,
+				"variant": "on",
+				"reason": "TARGETING_MATCH",
+				"metadata": {
+					"owner": "core",
+					"op": "starts_with",
+					"active": true,
+					"rev": 1
+				},
+				"ofrep": {
+					"key": "op_starts_with",
+					"reason": "TARGETING_MATCH",
+					"metadata": {
+						"owner": "core",
+						"op": "starts_with",
+						"active": true,
+						"rev": 1
+					},
+					"value": true,
+					"variant": "on"
+				}
+			}
+		},
+		{
+			"name": "op_starts_with_miss",
+			"category": "operator",
+			"flag": {
+				"key": "op_starts_with",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "starts_with",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "path",
+								"operator": "starts_with",
+								"value": "/api/"
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"path": "/health"
+			},
+			"expected": {
+				"ok": true,
+				"value": false,
+				"variant": "off",
+				"reason": "DEFAULT",
+				"metadata": {
+					"owner": "core",
+					"op": "starts_with",
+					"active": true,
+					"rev": 1
+				}
+			}
+		},
+		{
+			"name": "op_ends_with_match",
+			"category": "operator",
+			"flag": {
+				"key": "op_ends_with",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": "com",
+					"on": "dev"
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "ends_with",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "email",
+								"operator": "ends_with",
+								"value": ".dev"
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"email": "worker.dev"
+			},
+			"expected": {
+				"ok": true,
+				"value": "dev",
+				"variant": "on",
+				"reason": "TARGETING_MATCH",
+				"metadata": {
+					"owner": "core",
+					"op": "ends_with",
+					"active": true,
+					"rev": 1
+				},
+				"ofrep": {
+					"key": "op_ends_with",
+					"reason": "TARGETING_MATCH",
+					"metadata": {
+						"owner": "core",
+						"op": "ends_with",
+						"active": true,
+						"rev": 1
+					},
+					"value": "dev",
+					"variant": "on"
+				}
+			}
+		},
+		{
+			"name": "op_ends_with_miss",
+			"category": "operator",
+			"flag": {
+				"key": "op_ends_with",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": "com",
+					"on": "dev"
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "ends_with",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "email",
+								"operator": "ends_with",
+								"value": ".dev"
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"email": "worker.com"
+			},
+			"expected": {
+				"ok": true,
+				"value": "com",
+				"variant": "off",
+				"reason": "DEFAULT",
+				"metadata": {
+					"owner": "core",
+					"op": "ends_with",
+					"active": true,
+					"rev": 1
+				}
+			}
+		},
+		{
+			"name": "op_in_match",
+			"category": "operator",
+			"flag": {
+				"key": "op_in",
+				"enabled": true,
+				"default_variation": "def",
+				"variations": {
+					"def": ["fallback"],
+					"hit": ["us", "ca"]
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "in",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "country",
+								"operator": "in",
+								"value": ["US", "CA", "GB", 42]
+							}
+						],
+						"serve_variation": "hit"
+					}
+				]
+			},
+			"context": {
+				"country": "US"
+			},
+			"expected": {
+				"ok": true,
+				"value": ["us", "ca"],
+				"variant": "hit",
+				"reason": "TARGETING_MATCH",
+				"metadata": {
+					"owner": "core",
+					"op": "in",
+					"active": true,
+					"rev": 1
+				},
+				"ofrep": {
+					"key": "op_in",
+					"reason": "TARGETING_MATCH",
+					"metadata": {
+						"owner": "core",
+						"op": "in",
+						"active": true,
+						"rev": 1
+					},
+					"value": ["us", "ca"],
+					"variant": "hit"
+				}
+			}
+		},
+		{
+			"name": "op_in_miss",
+			"category": "operator",
+			"flag": {
+				"key": "op_in",
+				"enabled": true,
+				"default_variation": "def",
+				"variations": {
+					"def": ["fallback"],
+					"hit": ["us", "ca"]
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "in",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "country",
+								"operator": "in",
+								"value": ["US", "CA", "GB", 42]
+							}
+						],
+						"serve_variation": "hit"
+					}
+				]
+			},
+			"context": {
+				"country": "DE"
+			},
+			"expected": {
+				"ok": true,
+				"value": ["fallback"],
+				"variant": "def",
+				"reason": "DEFAULT",
+				"metadata": {
+					"owner": "core",
+					"op": "in",
+					"active": true,
+					"rev": 1
+				}
+			}
+		},
+		{
+			"name": "op_not_in_match",
+			"category": "operator",
+			"flag": {
+				"key": "op_not_in",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "not_in",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "country",
+								"operator": "not_in",
+								"value": ["RU", "KP"]
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"country": "FR"
+			},
+			"expected": {
+				"ok": true,
+				"value": true,
+				"variant": "on",
+				"reason": "TARGETING_MATCH",
+				"metadata": {
+					"owner": "core",
+					"op": "not_in",
+					"active": true,
+					"rev": 1
+				},
+				"ofrep": {
+					"key": "op_not_in",
+					"reason": "TARGETING_MATCH",
+					"metadata": {
+						"owner": "core",
+						"op": "not_in",
+						"active": true,
+						"rev": 1
+					},
+					"value": true,
+					"variant": "on"
+				}
+			}
+		},
+		{
+			"name": "op_not_in_miss",
+			"category": "operator",
+			"flag": {
+				"key": "op_not_in",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "not_in",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "country",
+								"operator": "not_in",
+								"value": ["RU", "KP"]
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"country": "RU"
+			},
+			"expected": {
+				"ok": true,
+				"value": false,
+				"variant": "off",
+				"reason": "DEFAULT",
+				"metadata": {
+					"owner": "core",
+					"op": "not_in",
+					"active": true,
+					"rev": 1
+				}
+			}
+		},
+		{
+			"name": "op_has_match",
+			"category": "operator",
+			"flag": {
+				"key": "op_has",
+				"enabled": true,
+				"default_variation": "v0",
+				"variations": {
+					"v0": 0,
+					"v1": 42
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "has",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "tags",
+								"operator": "has",
+								"value": "beta"
+							}
+						],
+						"serve_variation": "v1"
+					}
+				]
+			},
+			"context": {
+				"tags": ["alpha", "beta", 1]
+			},
+			"expected": {
+				"ok": true,
+				"value": 42,
+				"variant": "v1",
+				"reason": "TARGETING_MATCH",
+				"metadata": {
+					"owner": "core",
+					"op": "has",
+					"active": true,
+					"rev": 1
+				},
+				"ofrep": {
+					"key": "op_has",
+					"reason": "TARGETING_MATCH",
+					"metadata": {
+						"owner": "core",
+						"op": "has",
+						"active": true,
+						"rev": 1
+					},
+					"value": 42,
+					"variant": "v1"
+				}
+			}
+		},
+		{
+			"name": "op_has_miss",
+			"category": "operator",
+			"flag": {
+				"key": "op_has",
+				"enabled": true,
+				"default_variation": "v0",
+				"variations": {
+					"v0": 0,
+					"v1": 42
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "has",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "tags",
+								"operator": "has",
+								"value": "beta"
+							}
+						],
+						"serve_variation": "v1"
+					}
+				]
+			},
+			"context": {
+				"tags": ["alpha", "gamma"]
+			},
+			"expected": {
+				"ok": true,
+				"value": 0,
+				"variant": "v0",
+				"reason": "DEFAULT",
+				"metadata": {
+					"owner": "core",
+					"op": "has",
+					"active": true,
+					"rev": 1
+				}
+			}
+		},
+		{
+			"name": "op_not_has_match",
+			"category": "operator",
+			"flag": {
+				"key": "op_not_has",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "not_has",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "tags",
+								"operator": "not_has",
+								"value": "blocked"
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"tags": ["alpha", "beta"]
+			},
+			"expected": {
+				"ok": true,
+				"value": true,
+				"variant": "on",
+				"reason": "TARGETING_MATCH",
+				"metadata": {
+					"owner": "core",
+					"op": "not_has",
+					"active": true,
+					"rev": 1
+				},
+				"ofrep": {
+					"key": "op_not_has",
+					"reason": "TARGETING_MATCH",
+					"metadata": {
+						"owner": "core",
+						"op": "not_has",
+						"active": true,
+						"rev": 1
+					},
+					"value": true,
+					"variant": "on"
+				}
+			}
+		},
+		{
+			"name": "op_not_has_miss",
+			"category": "operator",
+			"flag": {
+				"key": "op_not_has",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"metadata": {
+					"owner": "core",
+					"op": "not_has",
+					"active": true,
+					"rev": 1
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "tags",
+								"operator": "not_has",
+								"value": "blocked"
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"tags": ["alpha", "blocked"]
+			},
+			"expected": {
+				"ok": true,
+				"value": false,
+				"variant": "off",
+				"reason": "DEFAULT",
+				"metadata": {
+					"owner": "core",
+					"op": "not_has",
+					"active": true,
+					"rev": 1
+				}
+			}
+		},
+		{
+			"name": "static_boolean",
+			"category": "static",
+			"flag": {
+				"key": "static_bool",
+				"enabled": true,
+				"default_variation": "on",
+				"variations": {
+					"on": true,
+					"off": false
+				},
+				"metadata": {
+					"owner": "core",
+					"tier": 1
+				},
+				"rules": []
+			},
+			"context": {},
+			"expected": {
+				"ok": true,
+				"value": true,
+				"variant": "on",
+				"reason": "STATIC",
+				"metadata": {
+					"owner": "core",
+					"tier": 1
+				},
+				"ofrep": {
+					"key": "static_bool",
+					"reason": "STATIC",
+					"metadata": {
+						"owner": "core",
+						"tier": 1
+					},
+					"value": true,
+					"variant": "on"
+				}
+			}
+		},
+		{
+			"name": "disabled_boolean",
+			"category": "disabled",
+			"flag": {
+				"key": "disabled_bool",
+				"enabled": false,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"metadata": {
+					"owner": "ops",
+					"killSwitch": true
+				},
+				"rules": [
+					{
+						"conditions": [],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {},
+			"expected": {
+				"ok": true,
+				"value": false,
+				"variant": "off",
+				"reason": "DISABLED",
+				"metadata": {
+					"owner": "ops",
+					"killSwitch": true
+				},
+				"ofrep": {
+					"key": "disabled_bool",
+					"reason": "DISABLED",
+					"metadata": {
+						"owner": "ops",
+						"killSwitch": true
+					}
+				}
+			}
+		},
+		{
+			"name": "disabled_json",
+			"category": "disabled",
+			"flag": {
+				"key": "disabled_json",
+				"enabled": false,
+				"default_variation": "def",
+				"variations": {
+					"def": {
+						"mode": "safe"
+					},
+					"on": {
+						"mode": "fast"
+					}
+				},
+				"metadata": {
+					"owner": "ops"
+				},
+				"rules": [
+					{
+						"conditions": [],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {},
+			"expected": {
+				"ok": true,
+				"value": {
+					"mode": "safe"
+				},
+				"variant": "def",
+				"reason": "DISABLED",
+				"metadata": {
+					"owner": "ops"
+				},
+				"ofrep": {
+					"key": "disabled_json",
+					"reason": "DISABLED",
+					"metadata": {
+						"owner": "ops"
+					}
+				}
+			}
+		},
+		{
+			"name": "logical_empty_and_is_true",
+			"category": "logical",
+			"flag": {
+				"key": "logical_empty_and",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"logical_operator": "AND",
+								"clauses": []
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {},
+			"expected": {
+				"ok": true,
+				"value": true,
+				"variant": "on",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "logical_empty_or_is_false",
+			"category": "logical",
+			"flag": {
+				"key": "logical_empty_or",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"logical_operator": "OR",
+								"clauses": []
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {},
+			"expected": {
+				"ok": true,
+				"value": false,
+				"variant": "off",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "logical_depth_5_match",
+			"category": "logical",
+			"flag": {
+				"key": "logical_d5",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"logical_operator": "AND",
+								"clauses": [
+									{
+										"logical_operator": "OR",
+										"clauses": [
+											{
+												"attribute": "never_matches",
+												"operator": "equals",
+												"value": "nope"
+											},
+											{
+												"logical_operator": "AND",
+												"clauses": [
+													{
+														"logical_operator": "OR",
+														"clauses": [
+															{
+																"attribute": "never_matches",
+																"operator": "equals",
+																"value": "nope"
+															},
+															{
+																"logical_operator": "AND",
+																"clauses": [
+																	{
+																		"attribute": "plan",
+																		"operator": "equals",
+																		"value": "PRO",
+																		"case_sensitive": false
+																	},
+																	{
+																		"attribute": "always_true",
+																		"operator": "equals",
+																		"value": "yes"
+																	}
+																]
+															}
+														]
+													},
+													{
+														"attribute": "always_true",
+														"operator": "equals",
+														"value": "yes"
+													}
+												]
+											}
+										]
+									},
+									{
+										"attribute": "always_true",
+										"operator": "equals",
+										"value": "yes"
+									}
+								]
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"always_true": "yes",
+				"plan": "pro"
+			},
+			"expected": {
+				"ok": true,
+				"value": true,
+				"variant": "on",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "logical_depth_5_miss",
+			"category": "logical",
+			"flag": {
+				"key": "logical_d5",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"logical_operator": "AND",
+								"clauses": [
+									{
+										"logical_operator": "OR",
+										"clauses": [
+											{
+												"attribute": "never_matches",
+												"operator": "equals",
+												"value": "nope"
+											},
+											{
+												"logical_operator": "AND",
+												"clauses": [
+													{
+														"logical_operator": "OR",
+														"clauses": [
+															{
+																"attribute": "never_matches",
+																"operator": "equals",
+																"value": "nope"
+															},
+															{
+																"logical_operator": "AND",
+																"clauses": [
+																	{
+																		"attribute": "plan",
+																		"operator": "equals",
+																		"value": "PRO",
+																		"case_sensitive": false
+																	},
+																	{
+																		"attribute": "always_true",
+																		"operator": "equals",
+																		"value": "yes"
+																	}
+																]
+															}
+														]
+													},
+													{
+														"attribute": "always_true",
+														"operator": "equals",
+														"value": "yes"
+													}
+												]
+											}
+										]
+									},
+									{
+										"attribute": "always_true",
+										"operator": "equals",
+										"value": "yes"
+									}
+								]
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"always_true": "yes",
+				"plan": "free"
+			},
+			"expected": {
+				"ok": true,
+				"value": false,
+				"variant": "off",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "wire_rule_order_first_match_wins",
+			"category": "logical",
+			"flag": {
+				"key": "rule_order",
+				"enabled": true,
+				"default_variation": "def",
+				"variations": {
+					"def": "default",
+					"first": "first",
+					"second": "second"
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "plan",
+								"operator": "equals",
+								"value": "pro"
+							}
+						],
+						"serve_variation": "first"
+					},
+					{
+						"conditions": [
+							{
+								"attribute": "plan",
+								"operator": "equals",
+								"value": "pro"
+							}
+						],
+						"serve_variation": "second"
+					}
+				]
+			},
+			"context": {
+				"plan": "pro"
+			},
+			"expected": {
+				"ok": true,
+				"value": "first",
+				"variant": "first",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "missing_serve_variation_errors_when_matched",
+			"category": "error",
+			"flag": {
+				"key": "missing_serve_var",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "plan",
+								"operator": "equals",
+								"value": "pro"
+							}
+						],
+						"serve_variation": "nonexistent"
+					}
+				]
+			},
+			"context": {
+				"plan": "pro"
+			},
+			"expected": {
+				"ok": false,
+				"errorCode": "PARSE_ERROR"
+			}
+		},
+		{
+			"name": "missing_serve_variation_falls_back_when_unmatched",
+			"category": "error",
+			"flag": {
+				"key": "missing_serve_var",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "plan",
+								"operator": "equals",
+								"value": "pro"
+							}
+						],
+						"serve_variation": "nonexistent"
+					}
+				]
+			},
+			"context": {
+				"plan": "free"
+			},
+			"expected": {
+				"ok": true,
+				"value": false,
+				"variant": "off",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "rule_level_case_sensitive_ignored",
+			"category": "case_sensitive",
+			"flag": {
+				"key": "cs_rule_level_ignored",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"rules": [
+					{
+						"case_sensitive": false,
+						"conditions": [
+							{
+								"attribute": "plan",
+								"operator": "equals",
+								"value": "PRO"
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"plan": "pro"
+			},
+			"expected": {
+				"ok": true,
+				"value": false,
+				"variant": "off",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "rollout_split_win",
+			"category": "rollout",
+			"flag": {
+				"key": "rollout_split",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"rules": [
+					{
+						"conditions": [],
+						"serve_variation": "off",
+						"rollout": {
+							"percentage": 0,
+							"attribute": "targetingKey"
+						}
+					},
+					{
+						"conditions": [
+							{
+								"attribute": "plan",
+								"operator": "equals",
+								"value": "pro"
+							}
+						],
+						"serve_variation": "on",
+						"rollout": {
+							"percentage": 37.5,
+							"attribute": "targetingKey"
+						}
+					}
+				]
+			},
+			"context": {
+				"plan": "pro",
+				"targetingKey": "tk_rollout_split_5"
+			},
+			"expected": {
+				"ok": true,
+				"value": true,
+				"variant": "on",
+				"reason": "SPLIT",
+				"ofrep": {
+					"key": "rollout_split",
+					"reason": "SPLIT",
+					"value": true,
+					"variant": "on"
+				}
+			}
+		},
+		{
+			"name": "rollout_split_lose",
+			"category": "rollout",
+			"flag": {
+				"key": "rollout_split",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"rules": [
+					{
+						"conditions": [],
+						"serve_variation": "off",
+						"rollout": {
+							"percentage": 0,
+							"attribute": "targetingKey"
+						}
+					},
+					{
+						"conditions": [
+							{
+								"attribute": "plan",
+								"operator": "equals",
+								"value": "pro"
+							}
+						],
+						"serve_variation": "on",
+						"rollout": {
+							"percentage": 37.5,
+							"attribute": "targetingKey"
+						}
+					}
+				]
+			},
+			"context": {
+				"plan": "pro",
+				"targetingKey": "tk_rollout_split_0"
+			},
+			"expected": {
+				"ok": true,
+				"value": false,
+				"variant": "off",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "rollout_custom_attr_win",
+			"category": "rollout",
+			"flag": {
+				"key": "rollout_custom_attr",
+				"enabled": true,
+				"default_variation": "base",
+				"variations": {
+					"base": "control",
+					"treat": "experiment"
+				},
+				"rules": [
+					{
+						"conditions": [],
+						"serve_variation": "treat",
+						"rollout": {
+							"percentage": 50,
+							"attribute": "orgId"
+						}
+					}
+				]
+			},
+			"context": {
+				"orgId": "tk_rollout_custom_attr_0"
+			},
+			"expected": {
+				"ok": true,
+				"value": "experiment",
+				"variant": "treat",
+				"reason": "SPLIT"
+			}
+		},
+		{
+			"name": "rollout_custom_attr_lose",
+			"category": "rollout",
+			"flag": {
+				"key": "rollout_custom_attr",
+				"enabled": true,
+				"default_variation": "base",
+				"variations": {
+					"base": "control",
+					"treat": "experiment"
+				},
+				"rules": [
+					{
+						"conditions": [],
+						"serve_variation": "treat",
+						"rollout": {
+							"percentage": 50,
+							"attribute": "orgId"
+						}
+					}
+				]
+			},
+			"context": {
+				"orgId": "tk_rollout_custom_attr_1"
+			},
+			"expected": {
+				"ok": true,
+				"value": "control",
+				"variant": "base",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "rollout_non_scalar_attr_fails_rule",
+			"category": "rollout",
+			"flag": {
+				"key": "rollout_custom_attr",
+				"enabled": true,
+				"default_variation": "base",
+				"variations": {
+					"base": "control",
+					"treat": "experiment"
+				},
+				"rules": [
+					{
+						"conditions": [],
+						"serve_variation": "treat",
+						"rollout": {
+							"percentage": 50,
+							"attribute": "orgId"
+						}
+					}
+				]
+			},
+			"context": {
+				"orgId": ["not-scalar"]
+			},
+			"expected": {
+				"ok": true,
+				"value": "control",
+				"variant": "base",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "rollout_100_is_targeting_match",
+			"category": "rollout",
+			"flag": {
+				"key": "rollout_100",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"rules": [
+					{
+						"conditions": [],
+						"serve_variation": "on",
+						"rollout": {
+							"percentage": 100,
+							"attribute": "targetingKey"
+						}
+					}
+				]
+			},
+			"context": {
+				"targetingKey": "any-user"
+			},
+			"expected": {
+				"ok": true,
+				"value": true,
+				"variant": "on",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "raw_wire_float_below",
+			"category": "raw_wire_float",
+			"accountId": "acct",
+			"flag": {
+				"key": "raw_wire_float",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "x",
+								"operator": "greater_than_or_equals",
+								"value": 0.9007199254740993
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"x": "0.9007199254740992"
+			},
+			"expected": {
+				"ok": true,
+				"value": false,
+				"variant": "off",
+				"reason": "DEFAULT"
+			}
+		},
+		{
+			"name": "raw_wire_float_equal",
+			"category": "raw_wire_float",
+			"accountId": "acct",
+			"flag": {
+				"key": "raw_wire_float",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"rules": [
+					{
+						"conditions": [
+							{
+								"attribute": "x",
+								"operator": "greater_than_or_equals",
+								"value": 0.9007199254740993
+							}
+						],
+						"serve_variation": "on"
+					}
+				]
+			},
+			"context": {
+				"x": "0.9007199254740993"
+			},
+			"expected": {
+				"ok": true,
+				"value": true,
+				"variant": "on",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
+			"name": "midpoint_float_rollout",
+			"category": "raw_wire_float",
+			"accountId": "acct",
+			"flag": {
+				"key": "midpoint_rollout",
+				"enabled": true,
+				"default_variation": "off",
+				"variations": {
+					"off": false,
+					"on": true
+				},
+				"rules": [
+					{
+						"conditions": [],
+						"serve_variation": "on",
+						"rollout": {
+							"percentage": 10,
+							"attribute": "targetingKey"
+						}
+					}
+				]
+			},
+			"context": {
+				"targetingKey": 1000000000000000.2
+			},
+			"expected": {
+				"ok": true,
+				"value": false,
+				"variant": "off",
+				"reason": "DEFAULT"
+			}
+		}
+	],
+	"targetingVectors": [
+		{
+			"name": "dotted_exact_key_shadows_nested",
+			"category": "dotted_path",
+			"attribute": "user.plan",
+			"operator": "equals",
+			"target": "shadowed-exact",
+			"context": {
+				"user": {
+					"plan": "pro",
+					"nested": {
+						"plan": "enterprise"
+					}
+				},
+				"user.plan": "shadowed-exact",
+				"arr": [
+					{
+						"x": "hello"
+					},
+					"second",
+					42
+				]
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "dotted_nested_object",
+			"category": "dotted_path",
+			"attribute": "user.nested.plan",
+			"operator": "equals",
+			"target": "enterprise",
+			"context": {
+				"user": {
+					"plan": "pro",
+					"nested": {
+						"plan": "enterprise"
+					}
+				},
+				"user.plan": "shadowed-exact",
+				"arr": [
+					{
+						"x": "hello"
+					},
+					"second",
+					42
+				]
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "dotted_array_index_0_field",
+			"category": "dotted_path",
+			"attribute": "arr.0.x",
+			"operator": "equals",
+			"target": "hello",
+			"context": {
+				"user": {
+					"plan": "pro",
+					"nested": {
+						"plan": "enterprise"
+					}
+				},
+				"user.plan": "shadowed-exact",
+				"arr": [
+					{
+						"x": "hello"
+					},
+					"second",
+					42
+				]
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "dotted_array_index_1",
+			"category": "dotted_path",
+			"attribute": "arr.1",
+			"operator": "equals",
+			"target": "second",
+			"context": {
+				"user": {
+					"plan": "pro",
+					"nested": {
+						"plan": "enterprise"
+					}
+				},
+				"user.plan": "shadowed-exact",
+				"arr": [
+					{
+						"x": "hello"
+					},
+					"second",
+					42
+				]
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "dotted_array_index_2_numeric",
+			"category": "dotted_path",
+			"attribute": "arr.2",
+			"operator": "greater_than",
+			"target": 10,
+			"context": {
+				"user": {
+					"plan": "pro",
+					"nested": {
+						"plan": "enterprise"
+					}
+				},
+				"user.plan": "shadowed-exact",
+				"arr": [
+					{
+						"x": "hello"
+					},
+					"second",
+					42
+				]
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "dotted_array_leading_zero_miss",
+			"category": "dotted_path",
+			"attribute": "arr.01.x",
+			"operator": "equals",
+			"target": "hello",
+			"context": {
+				"user": {
+					"plan": "pro",
+					"nested": {
+						"plan": "enterprise"
+					}
+				},
+				"user.plan": "shadowed-exact",
+				"arr": [
+					{
+						"x": "hello"
+					},
+					"second",
+					42
+				]
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "dotted_array_neg_zero_miss",
+			"category": "dotted_path",
+			"attribute": "arr.-0.x",
+			"operator": "equals",
+			"target": "hello",
+			"context": {
+				"user": {
+					"plan": "pro",
+					"nested": {
+						"plan": "enterprise"
+					}
+				},
+				"user.plan": "shadowed-exact",
+				"arr": [
+					{
+						"x": "hello"
+					},
+					"second",
+					42
+				]
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "dotted_array_length_equals",
+			"category": "dotted_path",
+			"attribute": "arr.length",
+			"operator": "equals",
+			"target": 3,
+			"context": {
+				"user": {
+					"plan": "pro",
+					"nested": {
+						"plan": "enterprise"
+					}
+				},
+				"user.plan": "shadowed-exact",
+				"arr": [
+					{
+						"x": "hello"
+					},
+					"second",
+					42
+				]
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "dotted_array_length_gt",
+			"category": "dotted_path",
+			"attribute": "arr.length",
+			"operator": "greater_than",
+			"target": 2,
+			"context": {
+				"user": {
+					"plan": "pro",
+					"nested": {
+						"plan": "enterprise"
+					}
+				},
+				"user.plan": "shadowed-exact",
+				"arr": [
+					{
+						"x": "hello"
+					},
+					"second",
+					42
+				]
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "dotted_array_length_child_miss",
+			"category": "dotted_path",
+			"attribute": "arr.length.foo",
+			"operator": "equals",
+			"target": 3,
+			"context": {
+				"user": {
+					"plan": "pro",
+					"nested": {
+						"plan": "enterprise"
+					}
+				},
+				"user.plan": "shadowed-exact",
+				"arr": [
+					{
+						"x": "hello"
+					},
+					"second",
+					42
+				]
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "dotted_array_prototype_push_miss",
+			"category": "dotted_path",
+			"attribute": "arr.push",
+			"operator": "not_equals",
+			"target": "x",
+			"context": {
+				"user": {
+					"plan": "pro",
+					"nested": {
+						"plan": "enterprise"
+					}
+				},
+				"user.plan": "shadowed-exact",
+				"arr": [
+					{
+						"x": "hello"
+					},
+					"second",
+					42
+				]
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "num_hex_string_gt",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "greater_than",
+			"target": 15,
+			"context": {
+				"v": "0x10"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "num_blank_string_is_nan",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": 10,
+			"context": {
+				"v": "   "
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "num_bool_true_equals_1",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "greater_than_or_equals",
+			"target": 1,
+			"context": {
+				"v": true
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "num_bool_false_lt_1",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": 1,
+			"context": {
+				"v": false
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "num_null_not_ordered",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": 1,
+			"context": {
+				"v": null
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "num_null_attr_not_equals",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "not_equals",
+			"target": "null",
+			"context": {
+				"v": null
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "num_1e21_string_equals",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "equals",
+			"target": "1e+21",
+			"context": {
+				"v": 1e21
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_only_lt_iso",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": "2023-06-02T00:00:00Z",
+			"context": {
+				"v": "2023-06-01"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_year_month_lte",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than_or_equals",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "2023-06"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_year_only_lt",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "2023"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_no_tz_treated_as_utc",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than_or_equals",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "2023-06-01T00:00:00"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_lowercase_z",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "greater_than_or_equals",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "2023-06-01T00:00:00z"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_tz_offset_equivalent",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than_or_equals",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "2023-06-01T01:00:00+0100"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_tz_offset_later",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "greater_than",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "2023-06-01T00:00:00-0530"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_extended_pos_year",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than_or_equals",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "+002023-06-01T00:00:00Z"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_extended_neg_year",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "-002023-06-01T00:00:00Z"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_24_00_00_equals_next_day",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "greater_than_or_equals",
+			"target": "2023-06-02T00:00:00Z",
+			"context": {
+				"v": "2023-06-01T24:00:00Z"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_24_00_01_invalid",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": "2023-06-02T00:00:00Z",
+			"context": {
+				"v": "2023-06-01T24:00:01Z"
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "date_feb_30_rollover_date_only",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "2023-02-30"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_feb_30_rollover_time",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "2023-02-30T00:00:00Z"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_leap_2000_02_29",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "2000-02-29T00:00:00Z"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_non_leap_1900_02_29",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "1900-02-29T00:00:00Z"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_sub_100_year_0049_iso",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "0049-01-01T00:00:00Z"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_sub_100_year_0075_iso",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "0075-01-01"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_sub_100_year_ext_pos",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "+000050-01-01T00:00:00Z"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_year_0100_boundary",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "0100-01-01 00:00:00Z"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "date_out_of_range_tz_24_60",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "2023-06-01T00:00:00+24:60"
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "date_numeric_string_vs_iso_target",
+			"category": "coercion_date",
+			"attribute": "v",
+			"operator": "less_than",
+			"target": "2023-06-01T00:00:00Z",
+			"context": {
+				"v": "15.5"
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "cs_equals_ascii",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "equals",
+			"target": "PRO",
+			"caseSensitive": false,
+			"context": {
+				"attr": "pro"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "cs_equals_unicode_umlaut",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "equals",
+			"target": "ÄBC",
+			"caseSensitive": false,
+			"context": {
+				"attr": "äbc"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "cs_equals_unicode_eszett",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "equals",
+			"target": "STRAẞE",
+			"caseSensitive": false,
+			"context": {
+				"attr": "straße"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "cs_equals_unicode_greek_sigma",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "equals",
+			"target": "ΟΣ",
+			"caseSensitive": false,
+			"context": {
+				"attr": "ος"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "cs_not_equals_folded_miss",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "not_equals",
+			"target": "BLOCKED",
+			"caseSensitive": false,
+			"context": {
+				"attr": "blocked"
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "cs_contains_folded",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "contains",
+			"target": "@CF.COM",
+			"caseSensitive": false,
+			"context": {
+				"attr": "alice@cf.com"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "cs_starts_with_folded",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "starts_with",
+			"target": "/API/",
+			"caseSensitive": false,
+			"context": {
+				"attr": "/api/v1"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "cs_ends_with_folded",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "ends_with",
+			"target": ".DEV",
+			"caseSensitive": false,
+			"context": {
+				"attr": "worker.dev"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "cs_in_folded",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "in",
+			"target": ["US", "CA"],
+			"caseSensitive": false,
+			"context": {
+				"attr": "us"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "cs_not_in_folded_miss",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "not_in",
+			"target": ["RU", "KP"],
+			"caseSensitive": false,
+			"context": {
+				"attr": "ru"
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "cs_has_folded",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "has",
+			"target": "BETA",
+			"caseSensitive": false,
+			"context": {
+				"attr": ["alpha", "beta"]
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "cs_not_has_folded_miss",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "not_has",
+			"target": "BLOCKED",
+			"caseSensitive": false,
+			"context": {
+				"attr": ["alpha", "blocked"]
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "cs_equals_bool_vs_upper_string",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "equals",
+			"target": "TRUE",
+			"caseSensitive": false,
+			"context": {
+				"attr": true
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "cs_equals_upper_string_vs_bool",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "equals",
+			"target": true,
+			"caseSensitive": false,
+			"context": {
+				"attr": "TRUE"
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "cs_not_equals_bool_vs_upper_string",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "not_equals",
+			"target": "TRUE",
+			"caseSensitive": false,
+			"context": {
+				"attr": true
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "cs_contains_bool_vs_upper_string",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "contains",
+			"target": "RU",
+			"caseSensitive": false,
+			"context": {
+				"attr": true
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "cs_equals_1e21_vs_upper",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "equals",
+			"target": "1E+21",
+			"caseSensitive": false,
+			"context": {
+				"attr": 1e21
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "cs_in_bool_vs_upper_strings",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "in",
+			"target": ["TRUE", "FALSE"],
+			"caseSensitive": false,
+			"context": {
+				"attr": true
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "cs_in_upper_string_vs_bool_and_str",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "in",
+			"target": [true, "FOO"],
+			"caseSensitive": false,
+			"context": {
+				"attr": "TRUE"
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "cs_in_lower_string_vs_upper_str",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "in",
+			"target": [true, "FOO"],
+			"caseSensitive": false,
+			"context": {
+				"attr": "foo"
+			},
+			"expectedMatch": true,
+			"expectedReason": "TARGETING_MATCH"
+		},
+		{
+			"name": "cs_has_upper_string_in_bool_array",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "has",
+			"target": "TRUE",
+			"caseSensitive": false,
+			"context": {
+				"attr": [true, 1]
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "cs_has_bool_in_upper_string_array",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "has",
+			"target": true,
+			"caseSensitive": false,
+			"context": {
+				"attr": ["TRUE"]
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		},
+		{
+			"name": "cs_has_null_in_upper_string_array",
+			"category": "case_sensitive",
+			"attribute": "attr",
+			"operator": "has",
+			"target": null,
+			"caseSensitive": false,
+			"context": {
+				"attr": ["NULL"]
+			},
+			"expectedMatch": false,
+			"expectedReason": "DEFAULT"
+		}
+	],
+	"legacySub100YearDates": ["0049-01-01 00:00Z", "0075-01-01z", "+000050-01-01 00:00:00Z", "+000050-01-01Z", "0012-03-04 05:06:07+0100"],
+	"metadataFiltering": {
+		"definitions": {
+			"flags": {
+				"meta_with_null": {
+					"key": "meta_with_null",
+					"enabled": true,
+					"default_variation": "on",
+					"variations": {
+						"on": true
+					},
+					"metadata": {
+						"owner": "team-a",
+						"tier": 2,
+						"active": true,
+						"bad_null": null
+					},
+					"rules": []
+				},
+				"meta_with_object": {
+					"key": "meta_with_object",
+					"enabled": true,
+					"default_variation": "v1",
+					"variations": {
+						"v1": "hello"
+					},
+					"metadata": {
+						"owner": "team-b",
+						"ratio": 0.5,
+						"bad_obj": {
+							"nested": true
+						}
+					},
+					"rules": []
+				},
+				"meta_with_array": {
+					"key": "meta_with_array",
+					"enabled": true,
+					"default_variation": "v1",
+					"variations": {
+						"v1": 42
+					},
+					"metadata": {
+						"owner": "team-c",
+						"bad_arr": [1, 2, 3]
+					},
+					"rules": []
+				},
+				"meta_with_all_malformed_disabled": {
+					"key": "meta_with_all_malformed_disabled",
+					"enabled": false,
+					"default_variation": "off",
+					"variations": {
+						"off": false
+					},
+					"metadata": {
+						"owner": "ops",
+						"flag": false,
+						"bad_null": null,
+						"bad_obj": {
+							"a": 1
+						},
+						"bad_arr": ["x"]
+					},
+					"rules": []
+				},
+				"meta_non_object_array": {
+					"key": "meta_non_object_array",
+					"enabled": true,
+					"default_variation": "on",
+					"variations": {
+						"on": "ok"
+					},
+					"metadata": ["not", "an", "object"],
+					"rules": []
+				},
+				"meta_non_object_number": {
+					"key": "meta_non_object_number",
+					"enabled": true,
+					"default_variation": "on",
+					"variations": {
+						"on": "ok"
+					},
+					"metadata": 99,
+					"rules": []
+				}
+			}
+		},
+		"cases": [
+			{
+				"flagKey": "meta_with_null",
+				"expectedValue": true,
+				"expectedVariant": "on",
+				"expectedReason": "STATIC",
+				"expectedFilteredMetadata": {
+					"owner": "team-a",
+					"tier": 2,
+					"active": true
+				}
+			},
+			{
+				"flagKey": "meta_with_object",
+				"expectedValue": "hello",
+				"expectedVariant": "v1",
+				"expectedReason": "STATIC",
+				"expectedFilteredMetadata": {
+					"owner": "team-b",
+					"ratio": 0.5
+				}
+			},
+			{
+				"flagKey": "meta_with_array",
+				"expectedValue": 42,
+				"expectedVariant": "v1",
+				"expectedReason": "STATIC",
+				"expectedFilteredMetadata": {
+					"owner": "team-c"
+				}
+			},
+			{
+				"flagKey": "meta_with_all_malformed_disabled",
+				"expectedValue": false,
+				"expectedVariant": "off",
+				"expectedReason": "DISABLED",
+				"expectedFilteredMetadata": {
+					"owner": "ops",
+					"flag": false
+				}
+			},
+			{
+				"flagKey": "meta_non_object_array",
+				"expectedValue": "ok",
+				"expectedVariant": "on",
+				"expectedReason": "STATIC",
+				"expectedFilteredMetadata": {}
+			},
+			{
+				"flagKey": "meta_non_object_number",
+				"expectedValue": "ok",
+				"expectedVariant": "on",
+				"expectedReason": "STATIC",
+				"expectedFilteredMetadata": {}
+			}
+		]
+	},
+	"malformedIsolation": {
+		"definitions": {
+			"flags": {
+				"valid_sibling": {
+					"key": "valid_sibling",
+					"enabled": true,
+					"default_variation": "on",
+					"variations": {
+						"off": false,
+						"on": true
+					},
+					"rules": []
+				},
+				"depth_6": {
+					"key": "depth_6",
+					"enabled": true,
+					"default_variation": "off",
+					"variations": {
+						"off": false,
+						"on": true
+					},
+					"rules": [
+						{
+							"conditions": [
+								{
+									"logical_operator": "OR",
+									"clauses": [
+										{
+											"logical_operator": "AND",
+											"clauses": [
+												{
+													"logical_operator": "OR",
+													"clauses": [
+														{
+															"logical_operator": "AND",
+															"clauses": [
+																{
+																	"logical_operator": "OR",
+																	"clauses": [
+																		{
+																			"logical_operator": "AND",
+																			"clauses": [
+																				{
+																					"attribute": "plan",
+																					"operator": "equals",
+																					"value": "pro"
+																				}
+																			]
+																		}
+																	]
+																}
+															]
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							],
+							"serve_variation": "on"
+						}
+					]
+				},
+				"missing_cond_value": {
+					"key": "missing_cond_value",
+					"enabled": true,
+					"default_variation": "off",
+					"variations": {
+						"off": false,
+						"on": true
+					},
+					"rules": [
+						{
+							"conditions": [
+								{
+									"attribute": "plan",
+									"operator": "equals"
+								}
+							],
+							"serve_variation": "on"
+						}
+					]
+				},
+				"unknown_operator": {
+					"key": "unknown_operator",
+					"enabled": true,
+					"default_variation": "off",
+					"variations": {
+						"off": false,
+						"on": true
+					},
+					"rules": [
+						{
+							"conditions": [
+								{
+									"attribute": "plan",
+									"operator": "semver_eq",
+									"value": "1.0.0"
+								}
+							],
+							"serve_variation": "on"
+						}
+					]
+				},
+				"rollout_negative": {
+					"key": "rollout_negative",
+					"enabled": true,
+					"default_variation": "off",
+					"variations": {
+						"off": false,
+						"on": true
+					},
+					"rules": [
+						{
+							"conditions": [],
+							"serve_variation": "on",
+							"rollout": {
+								"percentage": -1
+							}
+						}
+					]
+				},
+				"rollout_over_100": {
+					"key": "rollout_over_100",
+					"enabled": true,
+					"default_variation": "off",
+					"variations": {
+						"off": false,
+						"on": true
+					},
+					"rules": [
+						{
+							"conditions": [],
+							"serve_variation": "on",
+							"rollout": {
+								"percentage": 100.5
+							}
+						}
+					]
+				},
+				"rollout_non_number": {
+					"key": "rollout_non_number",
+					"enabled": true,
+					"default_variation": "off",
+					"variations": {
+						"off": false,
+						"on": true
+					},
+					"rules": [
+						{
+							"conditions": [],
+							"serve_variation": "on",
+							"rollout": {
+								"percentage": "50"
+							}
+						}
+					]
+				},
+				"rollout_non_string_attr": {
+					"key": "rollout_non_string_attr",
+					"enabled": true,
+					"default_variation": "off",
+					"variations": {
+						"off": false,
+						"on": true
+					},
+					"rules": [
+						{
+							"conditions": [],
+							"serve_variation": "on",
+							"rollout": {
+								"percentage": 50,
+								"attribute": 123
+							}
+						}
+					]
+				},
+				"key_mismatch": {
+					"key": "different_key",
+					"enabled": true,
+					"default_variation": "off",
+					"variations": {
+						"off": false,
+						"on": true
+					},
+					"rules": []
+				},
+				"missing_default_var": {
+					"key": "missing_default_var",
+					"enabled": true,
+					"default_variation": "nonexistent",
+					"variations": {
+						"off": false,
+						"on": true
+					},
+					"rules": []
+				},
+				"non_object_variations": {
+					"key": "non_object_variations",
+					"enabled": true,
+					"default_variation": "off",
+					"variations": ["off", "on"],
+					"rules": []
+				},
+				"non_array_rules": {
+					"key": "non_array_rules",
+					"enabled": true,
+					"default_variation": "off",
+					"variations": {
+						"off": false,
+						"on": true
+					},
+					"rules": {}
+				},
+				"invalid_logical_op": {
+					"key": "invalid_logical_op",
+					"enabled": true,
+					"default_variation": "off",
+					"variations": {
+						"off": false,
+						"on": true
+					},
+					"rules": [
+						{
+							"conditions": [
+								{
+									"logical_operator": "XOR",
+									"clauses": []
+								}
+							],
+							"serve_variation": "on"
+						}
+					]
+				},
+				"cs_nonbool_string": {
+					"key": "cs_nonbool_string",
+					"enabled": true,
+					"default_variation": "off",
+					"variations": {
+						"off": false,
+						"on": true
+					},
+					"rules": [
+						{
+							"conditions": [
+								{
+									"attribute": "plan",
+									"operator": "equals",
+									"value": "PRO",
+									"case_sensitive": "false"
+								}
+							],
+							"serve_variation": "on"
+						}
+					]
+				},
+				"cs_nonbool_null": {
+					"key": "cs_nonbool_null",
+					"enabled": true,
+					"default_variation": "off",
+					"variations": {
+						"off": false,
+						"on": true
+					},
+					"rules": [
+						{
+							"conditions": [
+								{
+									"attribute": "plan",
+									"operator": "equals",
+									"value": "PRO",
+									"case_sensitive": null
+								}
+							],
+							"serve_variation": "on"
+						}
+					]
+				},
+				"cs_nonbool_zero": {
+					"key": "cs_nonbool_zero",
+					"enabled": true,
+					"default_variation": "off",
+					"variations": {
+						"off": false,
+						"on": true
+					},
+					"rules": [
+						{
+							"conditions": [
+								{
+									"attribute": "plan",
+									"operator": "equals",
+									"value": "PRO",
+									"case_sensitive": 0
+								}
+							],
+							"serve_variation": "on"
+						}
+					]
+				}
+			}
+		},
+		"validSiblings": [
+			{
+				"flagKey": "valid_sibling",
+				"context": {},
+				"expectedValue": true,
+				"expectedVariant": "on",
+				"expectedReason": "STATIC"
+			}
+		],
+		"parseErrorFlags": [
+			"depth_6",
+			"missing_cond_value",
+			"unknown_operator",
+			"rollout_negative",
+			"rollout_over_100",
+			"rollout_non_number",
+			"rollout_non_string_attr",
+			"key_mismatch",
+			"missing_default_var",
+			"non_object_variations",
+			"non_array_rules",
+			"invalid_logical_op"
+		],
+		"nonBooleanCaseSensitiveFlags": [
+			{
+				"flagKey": "cs_nonbool_string",
+				"lowerOutcome": {
+					"value": false,
+					"variant": "off",
+					"reason": "DEFAULT"
+				},
+				"exactOutcome": {
+					"value": true,
+					"variant": "on",
+					"reason": "TARGETING_MATCH"
+				}
+			},
+			{
+				"flagKey": "cs_nonbool_null",
+				"lowerOutcome": {
+					"value": false,
+					"variant": "off",
+					"reason": "DEFAULT"
+				},
+				"exactOutcome": {
+					"value": true,
+					"variant": "on",
+					"reason": "TARGETING_MATCH"
+				}
+			},
+			{
+				"flagKey": "cs_nonbool_zero",
+				"lowerOutcome": {
+					"value": false,
+					"variant": "off",
+					"reason": "DEFAULT"
+				},
+				"exactOutcome": {
+					"value": true,
+					"variant": "on",
+					"reason": "TARGETING_MATCH"
+				}
+			}
+		]
+	}
+}

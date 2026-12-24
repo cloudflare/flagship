@@ -1,0 +1,720 @@
+{
+	"version": 1,
+	"accountTag": "0123456789abcdef0123456789abcdef",
+	"appId": "11111111-2222-3333-4444-555555555555",
+	"canonicalVersion1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	"canonicalVersion2": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+	"opaqueVersion": "v2-opaque-config_rev-42",
+	"canonicalTicket": "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE",
+	"opaqueTicket": "opaque-sse-ticket_v2-token",
+	"contextLimits": {
+		"maxAttributes": 100,
+		"maxKeyUtf16Len": 256,
+		"maxDepth": 10,
+		"maxNodes": 10000,
+		"maxPayloadBytes": 32768,
+		"maxEvaluateGetUrlBytes": 8192,
+		"maxFlagKeyLen": 64
+	},
+	"validRequests": [
+		{
+			"name": "empty",
+			"flagKey": "flag_empty",
+			"transportMode": "get_safe",
+			"targetingKey": null,
+			"attributes": {},
+			"expectedContext": {},
+			"expectedEvaluatePostBody": {
+				"flagKey": "flag_empty",
+				"context": {}
+			},
+			"expectedOfrepPostBody": {
+				"context": {}
+			},
+			"expectedGetQueryParams": [["flagKey", "flag_empty"]]
+		},
+		{
+			"name": "all_variants_and_unicode",
+			"flagKey": "flag-all_1",
+			"transportMode": "post_by_value",
+			"targetingKey": "user-日本語-🚀",
+			"attributes": {
+				"null_attr": {
+					"kind": "null"
+				},
+				"bool_t": {
+					"kind": "bool",
+					"value": true
+				},
+				"bool_f": {
+					"kind": "bool",
+					"value": false
+				},
+				"int_v": {
+					"kind": "int",
+					"value": -42
+				},
+				"float_v": {
+					"kind": "float",
+					"value": 3.5
+				},
+				"str_v": {
+					"kind": "string",
+					"value": "hello 日本語 🚀"
+				},
+				"ts_epoch": {
+					"kind": "datetime",
+					"rfc3339": "1970-01-01T00:00:00Z"
+				},
+				"ts_sub_ms": {
+					"kind": "datetime",
+					"secs": 1700000000,
+					"nanos": 456999999
+				},
+				"ts_ext": {
+					"kind": "datetime",
+					"rfc3339": "+10000-01-01T00:00:00.042900Z"
+				},
+				"arr_v": {
+					"kind": "json",
+					"value": [true, 1, "x"]
+				},
+				"obj_v": {
+					"kind": "json",
+					"value": {
+						"plan": "pro",
+						"unicode": "日本語🚀straße"
+					}
+				}
+			},
+			"expectedContext": {
+				"arr_v": [true, 1, "x"],
+				"bool_f": false,
+				"bool_t": true,
+				"float_v": 3.5,
+				"int_v": -42,
+				"null_attr": null,
+				"obj_v": {
+					"plan": "pro",
+					"unicode": "日本語🚀straße"
+				},
+				"str_v": "hello 日本語 🚀",
+				"targetingKey": "user-日本語-🚀",
+				"ts_epoch": "1970-01-01T00:00:00.000Z",
+				"ts_ext": "+010000-01-01T00:00:00.042Z",
+				"ts_sub_ms": "2023-11-14T22:13:20.456Z"
+			},
+			"expectedEvaluatePostBody": {
+				"flagKey": "flag-all_1",
+				"context": {
+					"arr_v": [true, 1, "x"],
+					"bool_f": false,
+					"bool_t": true,
+					"float_v": 3.5,
+					"int_v": -42,
+					"null_attr": null,
+					"obj_v": {
+						"plan": "pro",
+						"unicode": "日本語🚀straße"
+					},
+					"str_v": "hello 日本語 🚀",
+					"targetingKey": "user-日本語-🚀",
+					"ts_epoch": "1970-01-01T00:00:00.000Z",
+					"ts_ext": "+010000-01-01T00:00:00.042Z",
+					"ts_sub_ms": "2023-11-14T22:13:20.456Z"
+				}
+			},
+			"expectedOfrepPostBody": {
+				"context": {
+					"arr_v": [true, 1, "x"],
+					"bool_f": false,
+					"bool_t": true,
+					"float_v": 3.5,
+					"int_v": -42,
+					"null_attr": null,
+					"obj_v": {
+						"plan": "pro",
+						"unicode": "日本語🚀straße"
+					},
+					"str_v": "hello 日本語 🚀",
+					"targetingKey": "user-日本語-🚀",
+					"ts_epoch": "1970-01-01T00:00:00.000Z",
+					"ts_ext": "+010000-01-01T00:00:00.042Z",
+					"ts_sub_ms": "2023-11-14T22:13:20.456Z"
+				}
+			},
+			"expectedGetQueryParams": null
+		},
+		{
+			"name": "empty_targeting_key",
+			"flagKey": "flag_empty_tk",
+			"transportMode": "get_safe",
+			"targetingKey": "",
+			"attributes": {
+				"plan": {
+					"kind": "string",
+					"value": "free"
+				}
+			},
+			"expectedContext": {
+				"plan": "free",
+				"targetingKey": ""
+			},
+			"expectedEvaluatePostBody": {
+				"flagKey": "flag_empty_tk",
+				"context": {
+					"plan": "free",
+					"targetingKey": ""
+				}
+			},
+			"expectedOfrepPostBody": {
+				"context": {
+					"plan": "free",
+					"targetingKey": ""
+				}
+			},
+			"expectedGetQueryParams": [
+				["flagKey", "flag_empty_tk"],
+				["plan", "free"],
+				["targetingKey", ""]
+			]
+		},
+		{
+			"name": "get_special_and_spaced_key",
+			"flagKey": "flag_get",
+			"transportMode": "get_safe",
+			"targetingKey": "user/with+special&chars=1?2#3%20",
+			"attributes": {
+				" spaced_key ": {
+					"kind": "string",
+					"value": " leading & trailing "
+				},
+				"plan": {
+					"kind": "string",
+					"value": "pro"
+				},
+				"score": {
+					"kind": "float",
+					"value": 15.5
+				},
+				"safe_max_int": {
+					"kind": "int",
+					"value": 9007199254740991
+				},
+				"beta": {
+					"kind": "bool",
+					"value": true
+				},
+				"disabled": {
+					"kind": "bool",
+					"value": false
+				},
+				"jp": {
+					"kind": "string",
+					"value": "日本語"
+				}
+			},
+			"expectedContext": {
+				" spaced_key ": " leading & trailing ",
+				"beta": true,
+				"disabled": false,
+				"jp": "日本語",
+				"plan": "pro",
+				"safe_max_int": 9007199254740991,
+				"score": 15.5,
+				"targetingKey": "user/with+special&chars=1?2#3%20"
+			},
+			"expectedEvaluatePostBody": {
+				"flagKey": "flag_get",
+				"context": {
+					" spaced_key ": " leading & trailing ",
+					"beta": true,
+					"disabled": false,
+					"jp": "日本語",
+					"plan": "pro",
+					"safe_max_int": 9007199254740991,
+					"score": 15.5,
+					"targetingKey": "user/with+special&chars=1?2#3%20"
+				}
+			},
+			"expectedOfrepPostBody": {
+				"context": {
+					" spaced_key ": " leading & trailing ",
+					"beta": true,
+					"disabled": false,
+					"jp": "日本語",
+					"plan": "pro",
+					"safe_max_int": 9007199254740991,
+					"score": 15.5,
+					"targetingKey": "user/with+special&chars=1?2#3%20"
+				}
+			},
+			"expectedGetQueryParams": [
+				[" spaced_key ", " leading & trailing "],
+				["beta", "true"],
+				["disabled", "false"],
+				["flagKey", "flag_get"],
+				["jp", "日本語"],
+				["plan", "pro"],
+				["safe_max_int", "9007199254740991"],
+				["score", "15.5"],
+				["targetingKey", "user/with+special&chars=1?2#3%20"]
+			]
+		},
+		{
+			"name": "post_promoted_unsafe_get",
+			"flagKey": "flag_post",
+			"transportMode": "post_by_value",
+			"targetingKey": "12345",
+			"attributes": {
+				"flagKey": {
+					"kind": "string",
+					"value": "collides-with-query-param"
+				},
+				"bool_str_t": {
+					"kind": "string",
+					"value": "true"
+				},
+				"bool_str_f": {
+					"kind": "string",
+					"value": "false"
+				},
+				"num_str": {
+					"kind": "string",
+					"value": "42.5"
+				},
+				"unsafe_int": {
+					"kind": "int",
+					"value": 9007199254740992
+				}
+			},
+			"expectedContext": {
+				"bool_str_f": "false",
+				"bool_str_t": "true",
+				"flagKey": "collides-with-query-param",
+				"num_str": "42.5",
+				"targetingKey": "12345",
+				"unsafe_int": 9007199254740992
+			},
+			"expectedEvaluatePostBody": {
+				"flagKey": "flag_post",
+				"context": {
+					"bool_str_f": "false",
+					"bool_str_t": "true",
+					"flagKey": "collides-with-query-param",
+					"num_str": "42.5",
+					"targetingKey": "12345",
+					"unsafe_int": 9007199254740992
+				}
+			},
+			"expectedOfrepPostBody": {
+				"context": {
+					"bool_str_f": "false",
+					"bool_str_t": "true",
+					"flagKey": "collides-with-query-param",
+					"num_str": "42.5",
+					"targetingKey": "12345",
+					"unsafe_int": 9007199254740992
+				}
+			},
+			"expectedGetQueryParams": null
+		}
+	],
+	"invalidFlagKeys": ["", "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "bad key", "bad/key", "flag.dot", "flag_🚀"],
+	"whitespacePaddedFlagKey": " valid_flag ",
+	"versionValidation": {
+		"valid": [
+			"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			"v2-opaque-config_rev-42",
+			"rev_2026-01"
+		],
+		"invalid": ["", "bad\nversion", "bad\rversion", "bad\u0000version", " leading", "trailing ", "has space"]
+	},
+	"ticketValidation": {
+		"valid": ["AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE", "opaque-sse-ticket_v2-token", "ticket-123_abc"],
+		"invalid": ["", "tok\n", "tok\r", "tok\u0000", " leading", "trailing ", "has space"]
+	},
+	"ofrepBulk": {
+		"canonicalOk": {
+			"status": 200,
+			"etag": "\"0a6af815fedc129cb4414a1cbb633613bcf88a1786db817967675960f6837c79\"",
+			"headers": {
+				"etag": "\"0a6af815fedc129cb4414a1cbb633613bcf88a1786db817967675960f6837c79\"",
+				"content-type": "application/json"
+			},
+			"body": {
+				"flags": [
+					{
+						"key": "flag_static_bool",
+						"reason": "STATIC",
+						"metadata": {
+							"owner": "core",
+							"tier": 1,
+							"active": true
+						},
+						"value": true,
+						"variant": "on"
+					},
+					{
+						"key": "flag_targeting",
+						"reason": "TARGETING_MATCH",
+						"metadata": {
+							"owner": "billing"
+						},
+						"value": "enterprise",
+						"variant": "pro"
+					},
+					{
+						"key": "flag_default",
+						"reason": "DEFAULT",
+						"value": {
+							"limit": 10,
+							"features": ["a"]
+						},
+						"variant": "def"
+					},
+					{
+						"key": "flag_split",
+						"reason": "SPLIT",
+						"value": 42.5,
+						"variant": "v1"
+					},
+					{
+						"key": "flag_disabled",
+						"reason": "DISABLED",
+						"metadata": {
+							"owner": "ops",
+							"reason_note": "kill-switch"
+						}
+					},
+					{
+						"key": "flag_broken_variation",
+						"errorCode": "PARSE_ERROR",
+						"errorDetails": "Flag 'flag_broken_variation' variation 'missing_var' is not defined"
+					},
+					{
+						"key": "flag_malformed_meta",
+						"reason": "STATIC",
+						"metadata": {
+							"owner": "meta-team",
+							"bad_null": null,
+							"bad_obj": {
+								"x": 1
+							}
+						},
+						"value": "ok",
+						"variant": "v"
+					}
+				],
+				"metadata": {
+					"version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+				},
+				"eventStreams": [
+					{
+						"type": "sse",
+						"url": "https://api.cloudflare.com/v1/0123456789abcdef0123456789abcdef/apps/11111111-2222-3333-4444-555555555555/configuration-events?ticket=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE",
+						"inactivityDelaySec": 120
+					}
+				]
+			}
+		},
+		"opaqueVersionAndTicketOk": {
+			"status": 200,
+			"etag": "\"opaque-etag-v2\"",
+			"headers": {
+				"etag": "\"opaque-etag-v2\"",
+				"content-type": "application/json"
+			},
+			"body": {
+				"flags": [
+					{
+						"key": "flag_targeting",
+						"reason": "TARGETING_MATCH",
+						"metadata": {
+							"owner": "billing"
+						},
+						"value": "enterprise",
+						"variant": "pro"
+					}
+				],
+				"metadata": {
+					"version": "v2-opaque-config_rev-42"
+				},
+				"eventStreams": [
+					{
+						"type": "sse",
+						"url": "https://api.cloudflare.com/v1/0123456789abcdef0123456789abcdef/apps/11111111-2222-3333-4444-555555555555/configuration-events?ticket=opaque-sse-ticket_v2-token",
+						"inactivityDelaySec": 300
+					}
+				]
+			}
+		},
+		"notModified": {
+			"status": 304,
+			"etag": "\"0a6af815fedc129cb4414a1cbb633613bcf88a1786db817967675960f6837c79\"",
+			"headers": {
+				"etag": "\"0a6af815fedc129cb4414a1cbb633613bcf88a1786db817967675960f6837c79\""
+			}
+		}
+	},
+	"ofrepSingle": {
+		"success": {
+			"status": 200,
+			"body": {
+				"key": "flag_targeting",
+				"reason": "TARGETING_MATCH",
+				"metadata": {
+					"owner": "billing"
+				},
+				"value": "enterprise",
+				"variant": "pro"
+			}
+		},
+		"disabled": {
+			"status": 200,
+			"body": {
+				"key": "flag_disabled",
+				"reason": "DISABLED",
+				"metadata": {
+					"owner": "ops",
+					"reason_note": "kill-switch"
+				}
+			}
+		}
+	},
+	"ofrepErrors": [
+		{
+			"name": "bad_request_invalid_context",
+			"status": 400,
+			"headers": {
+				"content-type": "application/json"
+			},
+			"body": {
+				"errorCode": "INVALID_CONTEXT",
+				"errorDetails": "Evaluation context exceeds size limit"
+			},
+			"expectedKind": "http_status",
+			"expectedErrorCode": "INVALID_CONTEXT",
+			"expectedRetryable": false
+		},
+		{
+			"name": "unauthorized",
+			"status": 401,
+			"headers": {
+				"content-type": "application/json"
+			},
+			"body": {
+				"errorCode": "GENERAL",
+				"errorDetails": "Unauthorized"
+			},
+			"expectedKind": "auth",
+			"expectedRetryable": false
+		},
+		{
+			"name": "forbidden",
+			"status": 403,
+			"headers": {
+				"content-type": "application/json"
+			},
+			"body": {
+				"errorCode": "GENERAL",
+				"errorDetails": "Forbidden"
+			},
+			"expectedKind": "auth",
+			"expectedRetryable": false
+		},
+		{
+			"name": "flag_not_found",
+			"status": 404,
+			"headers": {
+				"content-type": "application/json"
+			},
+			"body": {
+				"key": "missing_flag",
+				"errorCode": "FLAG_NOT_FOUND",
+				"errorDetails": "Flag 'missing_flag' not found"
+			},
+			"expectedKind": "http_status",
+			"expectedErrorCode": "FLAG_NOT_FOUND",
+			"expectedRetryable": false
+		},
+		{
+			"name": "rate_limited_with_retry_after",
+			"status": 429,
+			"headers": {
+				"content-type": "application/json",
+				"retry-after": "30"
+			},
+			"body": {
+				"errorCode": "GENERAL",
+				"errorDetails": "Too Many Requests"
+			},
+			"expectedKind": "rate_limited",
+			"expectedRetryable": true,
+			"expectedRetryAfterSecs": 30
+		},
+		{
+			"name": "internal_parse_error_non_retryable",
+			"status": 500,
+			"headers": {
+				"content-type": "application/json"
+			},
+			"body": {
+				"key": "flag_broken_variation",
+				"errorCode": "PARSE_ERROR",
+				"errorDetails": "Flag evaluation failed"
+			},
+			"expectedKind": "http_status",
+			"expectedErrorCode": "PARSE_ERROR",
+			"expectedRetryable": false
+		},
+		{
+			"name": "internal_general_error_retryable",
+			"status": 500,
+			"headers": {
+				"content-type": "application/json"
+			},
+			"body": {
+				"errorCode": "GENERAL",
+				"errorDetails": "Internal error"
+			},
+			"expectedKind": "http_status",
+			"expectedErrorCode": "GENERAL",
+			"expectedRetryable": true
+		},
+		{
+			"name": "service_unavailable_with_retry_after",
+			"status": 503,
+			"headers": {
+				"content-type": "application/json",
+				"retry-after": "15"
+			},
+			"body": {
+				"errorCode": "GENERAL",
+				"errorDetails": "Service Unavailable"
+			},
+			"expectedKind": "http_status",
+			"expectedErrorCode": "GENERAL",
+			"expectedRetryable": true,
+			"expectedRetryAfterSecs": 15
+		}
+	],
+	"sseHandshakeResponses": [
+		{
+			"name": "ok_event_stream",
+			"status": 200,
+			"headers": {
+				"cache-control": "no-cache, no-transform",
+				"content-type": "text/event-stream",
+				"referrer-policy": "no-referrer",
+				"vary": "Origin",
+				"x-accel-buffering": "no"
+			},
+			"expectedOutcome": "connected"
+		},
+		{
+			"name": "ok_wrong_content_type",
+			"status": 200,
+			"headers": {
+				"content-type": "application/json"
+			},
+			"expectedOutcome": "non_retryable"
+		},
+		{
+			"name": "unauthorized_extra_query_param",
+			"status": 401,
+			"headers": {},
+			"expectedOutcome": "ticket_rejected"
+		},
+		{
+			"name": "forbidden_notifications_disabled",
+			"status": 403,
+			"headers": {},
+			"expectedOutcome": "notifications_disabled"
+		},
+		{
+			"name": "not_found_invalid_account",
+			"status": 404,
+			"headers": {},
+			"expectedOutcome": "non_retryable"
+		},
+		{
+			"name": "method_not_allowed_post",
+			"status": 405,
+			"headers": {},
+			"expectedOutcome": "non_retryable"
+		},
+		{
+			"name": "upgrade_required_websocket_header",
+			"status": 426,
+			"headers": {},
+			"expectedOutcome": "non_retryable"
+		},
+		{
+			"name": "rate_limited_with_retry_after",
+			"status": 429,
+			"headers": {
+				"retry-after": "60"
+			},
+			"expectedOutcome": "retryable",
+			"expectedRetryAfterSecs": 60
+		},
+		{
+			"name": "service_unavailable",
+			"status": 503,
+			"headers": {},
+			"expectedOutcome": "retryable"
+		}
+	],
+	"sseStreams": {
+		"canonicalRecordedWire": ": connected\n\n: keepalive\n\ndata: {\"type\":\"refetchEvaluation\",\"etag\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n\ndata: {\"type\":\"refetchEvaluation\",\"etag\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}\n\ndata: {\"type\":\"refetchEvaluation\"}\n\ndata: {\"type\":\"refetchEvaluation\"}\n\n",
+		"canonicalExpectedEvents": [
+			{
+				"kind": "changed",
+				"version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			},
+			{
+				"kind": "changed",
+				"version": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+			},
+			{
+				"kind": "changed",
+				"version": null
+			},
+			{
+				"kind": "changed",
+				"version": null
+			}
+		],
+		"extendedWire": ": connected\n\n: keepalive\n\ndata: {\"type\":\"refetchEvaluation\",\"etag\":\"v2-opaque-config_rev-42\"}\n\ndata: {\"type\":\"refetchEvaluation\",\"etag\":\"\"}\n\ndata: {\"type\":\"refetchEvaluation\",\"etag\":\"invalid version with spaces\"}\n\ndata: {\"type\":\"refetchEvaluation\",\"etag\":null}\n\ndata: {\"type\":\"deleted\"}\n\ndata: {\"type\":\"heartbeat\"}\n\ndata: {\"type\":\"futureEvent\"}\n\n",
+		"extendedExpectedEvents": [
+			{
+				"kind": "changed",
+				"version": "v2-opaque-config_rev-42"
+			},
+			{
+				"kind": "changed",
+				"version": null
+			},
+			{
+				"kind": "changed",
+				"version": null
+			},
+			{
+				"kind": "changed",
+				"version": null
+			},
+			{
+				"kind": "deleted"
+			},
+			{
+				"kind": "heartbeat"
+			},
+			{
+				"kind": "unknown",
+				"eventType": "futureEvent"
+			}
+		]
+	}
+}

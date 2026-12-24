@@ -37,11 +37,14 @@ sdks/
     examples/        # OpenFeature usage examples
     go.mod           # Go module metadata
 
-  rust/              # cloudflare-flagship (crates.io) — OpenFeature provider SDK (HTTP and local evaluation)
-    src/             # Client, provider, context, cache, local evaluator, hooks, with inline unit tests
-    examples/        # Remote and local OpenFeature examples
-    Cargo.toml       # Crate metadata, features, and MSRV
+  rust/              # cloudflare-flagship (crates.io) — OpenFeature v0.9.0 SDK + pure eval core
+    src/             # Pure eval core (eval.rs + eval/) and client-gated OpenFeature runtime, providers, proto, cache, hooks
+    spec/            # OpenFeature v0.9.0 checklist, wire-contract notes, and TLA+ specs (spec/tla/)
+    tests/           # Unit/integration, parity, Loom, proptest, cancellation, and TLA+ conformance tests
+    examples/        # Pure eval, local, remote server, and client SSE examples
+    Cargo.toml       # Crate metadata, features (default = ["client", "rustls"]), and MSRV
     Cargo.lock       # Rust dependency lockfile
+    deny.toml        # cargo-deny policy (advisories, licenses, bans, sources)
 
 .changeset/          # Changeset config and pending changesets
 .github/             # CI workflows (pull-request, release, publish-pypi, bonk, semgrep), issue templates
@@ -149,12 +152,26 @@ The Go SDK is published through Go modules at `github.com/cloudflare/flagship/sd
 
 ### Rust
 
-The Rust SDK is published to crates.io as `cloudflare-flagship` and supports HTTP evaluation and local evaluation.
+The Rust SDK is published to crates.io as `cloudflare-flagship` (`#![forbid(unsafe_code)]`) and includes a pure, runtime-free local evaluation core (`eval`) plus a built-in OpenFeature v0.9.0 runtime (`client` feature, enabled by default) with remote HTTP evaluation, wait-free local `/definitions` evaluation, and client-side OFREP bulk evaluation with real-time SSE streams.
 
-- `FlagshipClient` handles endpoint construction, auth headers, retries, timeouts, and response parsing.
-- `FlagshipServerProvider` implements the `open-feature` 0.3 `FeatureProvider` trait, with remote, cached, and local evaluation.
-- `open-feature` 0.3 has no provider initialization, shutdown, or event callbacks and never passes a default value to the provider. Local providers are started and stopped explicitly, and disabled flags resolve to the served value.
+- `cloudflare_flagship::eval` (`flagship_eval`) is the unconditional core (`default-features = false`, strictly `serde`, `serde_json`, and `ryu-js` only — zero Tokio/Reqwest/TLS dependencies).
+- `FlagshipClient` and `FlagshipStaticClient` provide high-level server and static-context facades backed by `OpenFeature` and `StaticOpenFeature` behind `feature = "client"` (`default = ["client", "rustls"]`; `native-tls` and `rustls-no-provider` also imply `client`).
+- `FlagshipServerProvider` supports remote `/evaluate` (with optional LRU+TTL caching) and wait-free local `/definitions` evaluation (`cloudflare_flagship::eval` + `arc-swap`).
+- `FlagshipClientProvider` supports OFREP bulk evaluation (`POST /ofrep/v1/evaluate/flags`), real-time SSE configuration notifications, `pause`/`resume`, and identity-safe context reconciliation.
+- Disabled flags always return the caller's code default with `EvaluationReason::Disabled` and `variant: None`.
 - Native Cloudflare Workers binding mode is not available in Rust.
+
+#### Rust Formal Verification (TLA+ / `everystate`) & `cargo-deny`
+
+- Formal TLA+ state-machine specs live in `sdks/rust/spec/tla/` (`FlagshipClientLifecycle.tla` and `FlagshipComposite.tla`) alongside strict trace-conformance tests in `sdks/rust/tests/tla_conformance.rs`.
+- TLA+ model checking is **intentionally not a mandatory PR CI gate**, so routine changes that do not touch lifecycle/concurrency semantics are not blocked on TLA+ spec updates.
+- **When to update and run TLA+:** Whenever you modify client/provider lifecycle states, static context reconciliation (`set_context` / `ReconcileSnapshotPolicy`), `pause`/`resume`, `Retry-After` persistence, stale-epoch guards, SSE reconnection, or `AuthFailurePolicy` / `Fatal` transitions, update the relevant `.tla` spec as needed and verify locally from `sdks/rust/` with `everystate` (`cargo install --locked everystate`):
+  ```bash
+  everystate -workers auto -config spec/tla/FlagshipClientLifecycle.cfg spec/tla/FlagshipClientLifecycle.tla
+  everystate -workers auto -config spec/tla/FlagshipComposite.cfg spec/tla/FlagshipComposite.tla
+  FLAGSHIP_REQUIRE_EVERYSTATE=1 cargo test --lib internal_tests::tla_conformance --all-features --locked
+  ```
+- **Dependency auditing (`cargo-deny`):** `sdks/rust/deny.toml` defines the Rust dependency policy (RustSec advisories, allowed SPDX licenses, duplicate/wildcard crate bans, and crates.io-only sources) and is enforced in PR CI (`rust-deny`). Run `cargo deny --all-features --locked check` from `sdks/rust/` when adding or upgrading Rust dependencies.
 
 ## Code Standards
 
@@ -210,7 +227,7 @@ cd sdks/go
 go test ./...
 ```
 
-Rust tests run with Cargo. Unit tests live beside the code, and local evaluation tests run the shared `spec/local-evaluation/cases.json` cases from a copy in `sdks/rust/src/local/`:
+Rust tests run with Cargo. Unit tests live beside the code, integration tests live in `sdks/rust/tests/`, and local evaluation tests run the shared `spec/local-evaluation/cases.json` cases from a copy in `sdks/rust/src/eval/`:
 
 ```bash
 cd sdks/rust
@@ -285,6 +302,16 @@ Publishing is split across two workflows; `pull-request.yml` is the source of tr
 
 - `release.yml` runs on pushes to `main`. Changesets opens or updates a release PR that bumps versions; merging that PR triggers the same workflow, which publishes or tags only SDKs whose directories changed.
 - `publish-pypi.yml` is a reusable workflow (`workflow_call`) invoked by `release.yml` only for a canonical release that includes Python SDK changes.
+
+## Engineering Guidelines (Public SDKs)
+
+- **Treat this repository as strictly public.** Published sources (`src/**`), tests, docs, and commit messages must describe contracts strictly in terms of public HTTP/API behaviour. Never reference internal service paths, backend architecture/storage internals, or internal server symbols. If internal details ever land in an earlier PR commit, squash them out before merge.
+- **Keep CI tests self-contained.** Tests must run and assert unconditionally in public CI with zero skipped suites. Never depend on sibling checkouts or external local repos; commit deterministic fixtures under `spec/` instead.
+- **Be conservative in what you send, and liberal in what you accept.** Emit canonical, spec-compliant requests and payloads, while tolerating evolution on the receiving side: ignore unknown fields, validate safety invariants (bounds, character/URL safety) rather than brittle server-internal formats for values the SDK does not own, and prefer graceful degradation with observable, redacted warnings over silent drops or tearing down long-lived connections.
+- **Guard the public API surface and dependency footprint (Rust).**
+  - Never expose internal modules behind a published Cargo feature (any Cargo feature is part of the public semver surface). Keep white-box test harnesses strictly `#[cfg(test)]`.
+  - Keep `default-features = false` minimal and runtime-free, and verify the exact dependency tree in CI.
+  - Prefer well-maintained reference crates over hand-rolling subtle cross-language specifications (such as ECMAScript serialization or hashing edge cases).
 
 ## Boundaries
 

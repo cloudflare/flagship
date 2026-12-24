@@ -303,6 +303,16 @@ Publishing is split across two workflows; `pull-request.yml` is the source of tr
 - `release.yml` runs on pushes to `main`. Changesets opens or updates a release PR that bumps versions; merging that PR triggers the same workflow, which publishes or tags only SDKs whose directories changed.
 - `publish-pypi.yml` is a reusable workflow (`workflow_call`) invoked by `release.yml` only for a canonical release that includes Python SDK changes.
 
+## Engineering Guidelines (Public SDKs)
+
+- **Treat this repository as strictly public.** Published sources (`src/**`), tests, docs, and commit messages must describe contracts strictly in terms of public HTTP/API behaviour. Never reference internal service paths, backend architecture/storage internals, or internal server symbols. If internal details ever land in an earlier PR commit, squash them out before merge.
+- **Keep CI tests self-contained.** Tests must run and assert unconditionally in public CI with zero skipped suites. Never depend on sibling checkouts or external local repos; commit deterministic fixtures under `spec/` instead.
+- **Be forward-compatible at wire boundaries and fail observably.** For server-issued fields the SDK does not own, validate safety invariants (bounds, character/URL safety) rather than brittle server-internal formats. Prefer graceful degradation with observable, redacted warnings over silent drops or tearing down long-lived connections.
+- **Guard the public API surface and dependency footprint (Rust).**
+  - Never expose internal modules behind a published Cargo feature (any Cargo feature is part of the public semver surface). Keep white-box test harnesses strictly `#[cfg(test)]`.
+  - Keep `default-features = false` minimal and runtime-free, and verify the exact dependency tree in CI.
+  - Prefer well-maintained reference crates over hand-rolling subtle cross-language specifications (such as ECMAScript serialization or hashing edge cases).
+
 ## Boundaries
 
 **Always:**

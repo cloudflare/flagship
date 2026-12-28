@@ -144,6 +144,7 @@ func TestRemoteConfigurationEventsRefreshCacheAndReplaceTicket(t *testing.T) {
 	var current atomic.Int32
 	var discovery atomic.Int32
 	var evaluations atomic.Int32
+	var refetches atomic.Int32
 	opened := make(chan struct{}, 2)
 	publish := make(chan struct{})
 	var server *httptest.Server
@@ -162,6 +163,7 @@ func TestRemoteConfigurationEventsRefreshCacheAndReplaceTicket(t *testing.T) {
 			if current.Load() == 2 {
 				version = versionTwo
 			}
+			refetches.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"version": version}})
 		case "/events":
 			if r.Header.Get("Authorization") != "" {
@@ -205,8 +207,10 @@ func TestRemoteConfigurationEventsRefreshCacheAndReplaceTicket(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("remote stream did not connect")
 	}
-	// The refetch that follows the first connection clears the cache, so wait
-	// for it to finish before expecting a cached evaluation.
+	// The refetch that follows the first connection records the version and
+	// clears the cache, so wait for it before changing the version and before
+	// expecting a cached evaluation.
+	waitFor(t, func() bool { return refetches.Load() >= 1 })
 	waitFor(t, func() bool {
 		_ = provider.BooleanEvaluation(context.Background(), "flag", false, nil)
 		before := evaluations.Load()

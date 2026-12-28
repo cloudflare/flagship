@@ -5,7 +5,11 @@ from urllib.parse import urljoin, urlparse
 
 
 class StreamAuthError(Exception):
-    pass
+    """A request was rejected with ``401`` or ``403``."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 def stream_url(descriptors: list[dict[str, object]], base: str) -> str | None:

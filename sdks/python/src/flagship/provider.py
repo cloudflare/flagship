@@ -5,6 +5,7 @@ import random
 import threading
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -30,7 +31,7 @@ from openfeature.provider import AbstractProvider, Metadata
 
 from ._evaluate import FlagConfigError, evaluate_flag
 from ._metadata import to_flag_metadata
-from ._types import FlagshipEvaluationResponse
+from ._types import ChangeDetectionMode, ChangeDetectionStatus, FlagshipEvaluationResponse
 from .client import FLAGSHIP_DEFAULT_BASE_URL, FlagshipClient, _BadRequestError, resolve_definitions_endpoint
 from .context import normalize_context
 from .sse import StreamAuthError, parse_sse_lines, stream_url
@@ -41,10 +42,14 @@ _logger = logging.getLogger("flagship")
 
 _DEFAULT_REFRESH_INTERVAL = 30.0
 _REFRESH_JOIN_TIMEOUT = 5.0
+_RECONNECT_DELAY = 0.5
 # Waits after each failed attempt to apply a configuration event.
 _EVENT_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 16.0)
 # How often an event the server could not confirm is retried once those attempts run out.
 _PENDING_RETRY_INTERVAL = 30.0
+
+_NO_CREDENTIALS = "no credentials"
+_STREAM_UNAVAILABLE = "stream unavailable"
 
 
 class _NotPropagatedError(GeneralError):
@@ -90,6 +95,14 @@ class FlagshipServerProvider(AbstractProvider):
     flags in-process, and refresh definitions in the background. Requires
     ``account_id`` and a token with app **read** permission. Incompatible with
     ``cache_ttl``.
+
+    Without credentials (``app_id`` + ``account_id`` and neither ``auth_token`` nor
+    ``headers_factory``) the provider runs in public mode: each evaluation calls the
+    app's public route, which evaluates only flags marked public. Any other flag
+    resolves to the default with ``FLAG_NOT_FOUND``. Public mode has no event streams
+    and no definitions route, so ``configuration_events`` is ignored and
+    ``local_evaluation`` fails at ``initialize``. :attr:`change_detection` reports the
+    access mode.
     """
 
     def __init__(
@@ -175,6 +188,66 @@ class FlagshipServerProvider(AbstractProvider):
         self._stale = False
         self._terminal = False
 
+        self._access = self._client.access
+        self._public = self._access == "public"
+        self._stream_failures = 0
+        self._status = ChangeDetectionStatus(
+            access=self._access,
+            mode="polling" if self._local_evaluation and not self._public else "none",
+            fallback=False,
+            since=datetime.now(timezone.utc),
+            reason=_NO_CREDENTIALS if self._public else None,
+        )
+        if self._public:
+            # Streams need credentials, and every evaluation asks the server anyway.
+            self._configuration_events = False
+            _logger.info(
+                "[Flagship] No credentials configured: evaluating public flags only. "
+                "Pass auth_token to evaluate every flag."
+            )
+            if configuration_events:
+                _logger.debug('[Flagship] "configuration_events" needs credentials; ignoring it')
+
+    @property
+    def change_detection(self) -> ChangeDetectionStatus:
+        """The access mode and how the provider currently learns that flags changed.
+
+        ``mode`` is ``"stream"`` while a configuration event stream is connected,
+        ``"polling"`` while local definitions are refreshed on a timer only, and
+        ``"none"`` otherwise: HTTP evaluation asks the server on every call. ``fallback``
+        is true while the definitions timer stands in for a stream that is unavailable.
+        """
+        return self._status
+
+    def _set_status(self, mode: ChangeDetectionMode, fallback: bool, reason: str | None) -> None:
+        current = self._status
+        if (current.mode, current.fallback, current.reason) != (mode, fallback, reason):
+            self._status = ChangeDetectionStatus(
+                access=self._access, mode=mode, fallback=fallback, since=datetime.now(timezone.utc), reason=reason
+            )
+
+    def _stream_connected(self) -> None:
+        self._stream_failures = 0
+        lost = self._status.reason is not None
+        self._set_status("stream", False, None)
+        if lost:
+            _logger.info("[Flagship] Real-time updates resumed.")
+
+    def _stream_failed(self) -> None:
+        """Count a failed stream attempt; the second in a row means the stream is unavailable."""
+        self._stream_failures += 1
+        if self._stream_failures < 2 or self._status.reason is not None:
+            return
+        polling = self._local_evaluation
+        self._set_status("polling" if polling else "none", polling, _STREAM_UNAVAILABLE)
+        _logger.warning(
+            "[Flagship] Real-time updates are unavailable (%s). %s",
+            _STREAM_UNAVAILABLE,
+            f"Refreshing definitions every {self._refresh_interval:g} s until they resume."
+            if polling
+            else "Evaluations still ask the server on every call that is not cached.",
+        )
+
     def get_metadata(self) -> Metadata:
         return Metadata(name="Flagship Server Provider")
 
@@ -187,6 +260,11 @@ class FlagshipServerProvider(AbstractProvider):
         Called by the OpenFeature registry. Failure raises and puts the provider
         in ``ERROR``. No-op when local evaluation is disabled.
         """
+        if self._public and self._local_evaluation:
+            raise GeneralError(
+                "Flagship: local evaluation needs credentials, because flag definitions have no public route. "
+                "Pass auth_token, or turn local_evaluation off to evaluate public flags over HTTP."
+            )
         if not self._local_evaluation and not self._configuration_events:
             return
 
@@ -202,6 +280,8 @@ class FlagshipServerProvider(AbstractProvider):
             self._remote_version = None
             self._local_version = None
             self._pending_hint = None
+            self._stream_failures = 0
+            self._set_status("polling" if self._local_evaluation else "none", False, None)
             self._stop_event.set()
             old_thread = self._refresh_thread
             old_event_thread = self._event_thread
@@ -687,9 +767,10 @@ class FlagshipServerProvider(AbstractProvider):
         return True
 
     def _event_loop(self, epoch: int, stop: threading.Event) -> None:
-        delay = 0.5
+        delay = _RECONNECT_DELAY
         connected = False
         while not stop.is_set() and epoch == self._epoch:
+            opened = False
             try:
                 if self._local_evaluation:
                     discovery = self._client.fetch_definitions_response(request_event_stream=True)
@@ -730,6 +811,8 @@ class FlagshipServerProvider(AbstractProvider):
                     ):
                         raise GeneralError("Configuration catch-up failed")
                     connected = True
+                    opened = True
+                    self._stream_connected()
                     for hint in parse_sse_lines(response.iter_lines()):
                         if stop.is_set() or epoch != self._epoch:
                             return
@@ -764,6 +847,13 @@ class FlagshipServerProvider(AbstractProvider):
                 with self._lifecycle_lock:
                     if epoch == self._epoch:
                         self._active_stream = None
+            if stop.is_set() or epoch != self._epoch:
+                return
+            if opened:
+                # A stream that was open and dropped is not a failure; failed reconnects are.
+                self._stream_failures = 0
+            else:
+                self._stream_failed()
             if stop.wait(delay * (0.75 + random.random() * 0.5)):
                 return
             delay = min(30.0, delay * 2)

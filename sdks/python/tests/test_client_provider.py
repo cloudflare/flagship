@@ -19,6 +19,7 @@ from openfeature.exception import (
 )
 from openfeature.flag_evaluation import Reason
 
+import flagship.client_provider as client_provider_module
 from flagship import FlagshipClientProvider
 
 ENDPOINT = "https://api.example.com/v1/acct/apps/app/evaluate"
@@ -49,6 +50,12 @@ def wait_for(predicate: Callable[[], bool], timeout: float = 3.0) -> None:
         if time.monotonic() > deadline:
             raise AssertionError("condition not met")
         time.sleep(0.01)
+
+
+@pytest.fixture(autouse=True)
+def short_poll_intervals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let these tests poll every few hundredths of a second instead of the 5 s minimum."""
+    monkeypatch.setattr(client_provider_module, "_MIN_POLL_INTERVAL", 0.0)
 
 
 def events_of(provider: FlagshipClientProvider) -> list[tuple[ProviderEvent, Any]]:
@@ -168,9 +175,10 @@ def test_polling_is_opt_in_and_revalidates_with_the_response_etag() -> None:
     finally:
         provider.shutdown()
 
+    # Without a stream, the default provider now falls back to polling; "none" keeps it idle.
     idle = respx.post(BULK).mock(return_value=bulk([]))
     before = idle.call_count
-    quiet = FlagshipClientProvider(endpoint=ENDPOINT)
+    quiet = FlagshipClientProvider(endpoint=ENDPOINT, stream_fallback="none")
     quiet.initialize(EvaluationContext())
     time.sleep(0.2)
     assert idle.call_count == before + 1

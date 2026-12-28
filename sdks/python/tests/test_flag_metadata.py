@@ -107,7 +107,9 @@ def test_local_evaluation_maps_definition_metadata() -> None:
     flag = {"key": "f", "enabled": True, "default_variation": "on", "variations": {"on": True}, "rules": []}
     definitions = {"flags": {"f": {**flag, "metadata": METADATA}, "g": {**flag, "key": "g"}}}
     respx.get(url__regex=r".*/definitions.*").mock(return_value=httpx.Response(200, json=definitions))
-    provider = FlagshipServerProvider(app_id="app", account_id="acct", retries=0, local_evaluation=True)
+    provider = FlagshipServerProvider(
+        app_id="app", account_id="acct", auth_token="test-token", retries=0, local_evaluation=True
+    )
     provider.initialize(EvaluationContext())
     try:
         assert dict(provider.resolve_boolean_details("f", False).flag_metadata) == METADATA

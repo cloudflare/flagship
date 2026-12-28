@@ -27,6 +27,10 @@ class TelemetryEvent:
     error_message: str | None = None
     context: Any = None
     hints: Mapping[str, Any] | None = None
+    # From the provider's ``change_detection`` status, when it reports one:
+    # "authenticated", "public" or "proxied", and "stream", "polling" or "none".
+    access: str | None = None
+    change_detection_mode: str | None = None
 
 
 class TelemetryHook(Hook):
@@ -35,10 +39,16 @@ class TelemetryHook(Hook):
     Useful for sending evaluation metrics to an analytics service::
 
         api.add_hooks([TelemetryHook(analytics.track)])
+
+    Each event records the access mode and change-detection mode of the provider that
+    served the evaluation, so you can graph how often clients run in public mode or
+    in a polling fallback. The provider is the one registered for the evaluating
+    client's domain; pass ``provider`` to name it explicitly.
     """
 
-    def __init__(self, on_event: Callable[[TelemetryEvent], None]) -> None:
+    def __init__(self, on_event: Callable[[TelemetryEvent], None], provider: Any = None) -> None:
         self._on_event = on_event
+        self._provider = provider
         self._start_times: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
         self._hints: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
 
@@ -53,6 +63,7 @@ class TelemetryHook(Hook):
         details: "FlagEvaluationDetails[FlagValueType]",
         hints: "HookHints",
     ) -> None:
+        access, mode = self._change_detection(hook_context)
         self._on_event(
             TelemetryEvent(
                 type="evaluation",
@@ -66,6 +77,8 @@ class TelemetryHook(Hook):
                 error_message=details.error_message,
                 context=hook_context.evaluation_context,
                 hints=self._hints.get(hook_context),
+                access=access,
+                change_detection_mode=mode,
             )
         )
 
@@ -75,6 +88,7 @@ class TelemetryHook(Hook):
         exception: Exception,
         hints: "HookHints",
     ) -> None:
+        access, mode = self._change_detection(hook_context)
         self._on_event(
             TelemetryEvent(
                 type="error",
@@ -84,6 +98,8 @@ class TelemetryHook(Hook):
                 error_message=str(exception),
                 context=hook_context.evaluation_context,
                 hints=self._hints.get(hook_context),
+                access=access,
+                change_detection_mode=mode,
             )
         )
 
@@ -96,9 +112,27 @@ class TelemetryHook(Hook):
         self._start_times.pop(hook_context, None)
         self._hints.pop(hook_context, None)
 
+    def _change_detection(self, hook_context: "HookContext") -> tuple[str | None, str | None]:
+        provider = self._provider if self._provider is not None else _provider_for(hook_context)
+        status = getattr(provider, "change_detection", None)
+        access = getattr(status, "access", None)
+        mode = getattr(status, "mode", None)
+        return (access if isinstance(access, str) else None, mode if isinstance(mode, str) else None)
+
     def _pop_duration(self, hook_context: "HookContext") -> float | None:
         start = self._start_times.pop(hook_context, None)
         return None if start is None else (time.monotonic() - start) * 1000.0
+
+
+def _provider_for(hook_context: "HookContext") -> Any:
+    """The provider registered for the evaluating client's domain, if it can be found."""
+    try:
+        from openfeature.provider._registry import provider_registry
+
+        metadata = getattr(hook_context, "client_metadata", None)
+        return provider_registry.get_provider(getattr(metadata, "domain", None))
+    except Exception:
+        return None
 
 
 def _now_ms() -> int:

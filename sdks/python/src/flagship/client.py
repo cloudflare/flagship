@@ -1,6 +1,6 @@
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -15,7 +15,7 @@ from openfeature.exception import (
     ParseError,
 )
 
-from ._types import FlagshipEvaluationResponse
+from ._types import AccessMode, FlagshipEvaluationResponse
 from .context import JsonValue, context_to_query_params, normalize_context
 from .sse import StreamAuthError
 
@@ -33,12 +33,25 @@ class _BadRequestError(GeneralError):
     """400 Bad Request — terminal, never retried."""
 
 
-class RateLimitedError(GeneralError):
-    """429 Too Many Requests. Never retried; callers wait ``retry_after`` seconds."""
+PUBLIC_FLAG_NOT_FOUND = (
+    "Flag not found, or not public. This provider has no credentials, so it can only evaluate public flags."
+)
+
+
+class RetryAfterError(GeneralError):
+    """The server asked the caller to wait. Never retried; callers wait ``retry_after`` seconds."""
 
     def __init__(self, message: str, retry_after: float | None) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+
+
+class RateLimitedError(RetryAfterError):
+    """429 Too Many Requests."""
+
+
+class ServiceUnavailableError(RetryAfterError):
+    """503 Service Unavailable with a ``Retry-After`` header."""
 
 
 @dataclass(frozen=True)
@@ -74,6 +87,17 @@ class FlagshipClient:
 
         client = FlagshipClient(app_id="app-abc123", account_id="acct-456", auth_token="token")
 
+    The access mode (:attr:`access`) is fixed at construction:
+
+    - ``"authenticated"``: ``app_id`` + ``account_id`` with credentials, which are
+      ``auth_token``, an ``Authorization`` entry in ``headers``, or a ``headers_factory``
+      (counted without being called).
+    - ``"public"``: ``app_id`` + ``account_id`` without credentials. Requests go to the
+      app's public routes, which evaluate only flags marked public, and never carry an
+      ``Authorization`` header.
+    - ``"proxied"``: ``endpoint``. The URL is used as given, because a proxy behind it
+      may add credentials this client cannot see.
+
     Retries are attempted on transient errors. 404 and 400 responses are never retried.
     """
 
@@ -85,16 +109,32 @@ class FlagshipClient:
         endpoint: str | None = None,
         base_url: str = FLAGSHIP_DEFAULT_BASE_URL,
         auth_token: str | None = None,
+        headers: Mapping[str, str] | None = None,
         headers_factory: Callable[[], dict[str, str]] | None = None,
         timeout: float = 5.0,
         retries: int = 1,
         retry_delay: float = 1.0,
     ) -> None:
-        self.endpoint = _resolve_endpoint(app_id=app_id, account_id=account_id, endpoint=endpoint, base_url=base_url)
+        static_headers = dict(headers or {})
+        has_credentials = (
+            bool(auth_token)
+            or headers_factory is not None
+            or any(name.lower() == "authorization" for name in static_headers)
+        )
+        self.access: AccessMode = "proxied" if endpoint else "authenticated" if has_credentials else "public"
+        public = self.access == "public"
+        self.endpoint = _resolve_endpoint(
+            app_id=app_id, account_id=account_id, endpoint=endpoint, base_url=base_url, public=public
+        )
         # Definitions URL is derived when possible; left as None when the endpoint
-        # path does not end in /evaluate (local evaluation will reject that case).
-        self.definitions_endpoint = _try_resolve_definitions_endpoint(
-            app_id=app_id, account_id=account_id, endpoint=endpoint, base_url=base_url
+        # path does not end in /evaluate (local evaluation will reject that case)
+        # and in public mode, which has no definitions route.
+        self.definitions_endpoint = (
+            None
+            if public
+            else _try_resolve_definitions_endpoint(
+                app_id=app_id, account_id=account_id, endpoint=endpoint, base_url=base_url
+            )
         )
         parsed = urlsplit(self.endpoint)
         self.bulk_endpoint = (
@@ -113,6 +153,9 @@ class FlagshipClient:
         self.timeout = timeout
         self.retries = min(retries, _MAX_RETRIES)
         self.retry_delay = min(retry_delay, _MAX_RETRY_DELAY)
+        if static_headers:
+            dynamic = headers_factory
+            headers_factory = lambda: {**static_headers, **(dynamic() if dynamic else {})}  # noqa: E731
         self._headers_factory = _compose_headers_factory(auth_token, headers_factory)
         self._sync_client = httpx.Client(timeout=timeout)
         self._async_client = httpx.AsyncClient(timeout=timeout)
@@ -134,7 +177,7 @@ class FlagshipClient:
         Raises :class:`openfeature.exception.ParseError` on malformed responses.
         """
         request = self._build_request(flag_key, context)
-        return self._fetch_with_retry_sync(request, retries_left=self.retries, parse=_parse_evaluation_response)
+        return self._fetch_with_retry_sync(request, retries_left=self.retries, parse=self._parse_evaluation)
 
     async def evaluate_async(
         self, flag_key: str, context: EvaluationContext | None = None
@@ -144,7 +187,14 @@ class FlagshipClient:
         Same error contract as :meth:`evaluate`.
         """
         request = self._build_request(flag_key, context)
-        return await self._fetch_with_retry_async(request, retries_left=self.retries, parse=_parse_evaluation_response)
+        return await self._fetch_with_retry_async(request, retries_left=self.retries, parse=self._parse_evaluation)
+
+    def _parse_evaluation(self, response: httpx.Response) -> FlagshipEvaluationResponse:
+        # The public route answers 404 for a flag that is missing or not public, and 401
+        # for an app with no public flags at all. Both mean this provider cannot see the flag.
+        if self.access == "public" and response.status_code in (401, 404):
+            raise FlagNotFoundError(PUBLIC_FLAG_NOT_FOUND)
+        return _parse_evaluation_response(response)
 
     def fetch_definitions(self, etag: str | None = None) -> tuple[dict[str, Any], str] | None:
         """Fetch the app's flag definitions for local evaluation.
@@ -175,7 +225,7 @@ class FlagshipClient:
         if not self.definitions_endpoint:
             raise ValueError("Flagship: definitions endpoint is not configured")
         headers = {"If-None-Match": etag} if etag else {}
-        if request_event_stream:
+        if request_event_stream and self.access != "public":
             headers["Flagship-Event-Stream"] = "sse"
         request = _HttpRequest(
             method="GET",
@@ -197,7 +247,9 @@ class FlagshipClient:
             url=self.bulk_endpoint,
             params={"flagConfigEtag": flag_config_etag} if flag_config_etag else None,
             body={"context": {}},
-            extra_headers={"Flagship-Event-Stream": "sse"} if request_event_stream else None,
+            extra_headers={"Flagship-Event-Stream": "sse"}
+            if request_event_stream and self.access != "public"
+            else None,
         )
         return self._fetch_with_retry_sync(request, retries_left=self.retries, parse=_parse_bulk_version)
 
@@ -214,7 +266,9 @@ class FlagshipClient:
 
         Returns ``None`` on ``304 Not Modified``. ``flag_config_etag`` and
         ``flag_config_last_modified`` carry change-event metadata as query
-        parameters. Raises :class:`RateLimitedError` on ``429`` without retrying.
+        parameters. Raises :class:`RateLimitedError` on ``429`` and
+        :class:`ServiceUnavailableError` on ``503`` with ``Retry-After``, without
+        retrying. Event streams are never requested in public mode.
         """
         if not self.bulk_endpoint:
             raise ValueError('Flagship: bulk evaluation requires an endpoint ending in "/evaluate"')
@@ -226,7 +280,7 @@ class FlagshipClient:
         headers: dict[str, str] = {}
         if if_none_match:
             headers["If-None-Match"] = if_none_match
-        if request_event_stream:
+        if request_event_stream and self.access != "public":
             headers["Flagship-Event-Stream"] = "sse"
         request = _HttpRequest(
             method="POST",
@@ -251,6 +305,8 @@ class FlagshipClient:
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str] | None:
         base = self._headers_factory() if self._headers_factory else {}
+        if self.access == "public":
+            base = {name: value for name, value in base.items() if name.lower() != "authorization"}
         if extra:
             # Explicit per-request headers (e.g. If-None-Match) win over factory.
             merged = {**base, **extra}
@@ -277,8 +333,9 @@ class FlagshipClient:
             except httpx.HTTPError as e:
                 raise GeneralError(f"Network error: {e}") from e
             return parse(response)
-        except (FlagNotFoundError, _BadRequestError, ParseError, StreamAuthError, RateLimitedError):
-            # 404, 400, 401/403, 429, parse errors — deterministic or server-paced, never retry here.
+        except (FlagNotFoundError, _BadRequestError, ParseError, StreamAuthError, RetryAfterError):
+            # 404, 400, 401/403, 429, 503 with Retry-After, parse errors — deterministic or
+            # server-paced, never retry here.
             raise
         except Exception:
             if retries_left > 0:
@@ -415,9 +472,11 @@ def _parse_bulk_evaluation(response: httpx.Response) -> BulkEvaluation | None:
     if status == 304:
         return None
     if status in (401, 403):
-        raise StreamAuthError(f"Bulk evaluation was not authorized (HTTP {status})")
+        raise StreamAuthError(f"Bulk evaluation was not authorized (HTTP {status})", status)
     if status == 429:
         raise RateLimitedError("Bulk evaluation was rate limited (HTTP 429)", _retry_after(response))
+    if status == 503 and (wait := _retry_after(response)) is not None:
+        raise ServiceUnavailableError("Bulk evaluation is unavailable (HTTP 503)", wait)
     if status == 404:
         raise FlagNotFoundError(_error_detail(response))
     if status == 400:
@@ -496,6 +555,7 @@ def _resolve_endpoint(
     account_id: str | None,
     endpoint: str | None,
     base_url: str,
+    public: bool = False,
 ) -> str:
     if app_id and endpoint:
         raise ValueError('Flagship: provide either "app_id" or "endpoint", not both')
@@ -513,7 +573,8 @@ def _resolve_endpoint(
 
     assert app_id is not None
     base = base_url.rstrip("/")
-    return f"{base}/client/v4/accounts/{quote(account_id, safe='')}/flagship/apps/{quote(app_id, safe='')}/evaluate"
+    app = f"{base}/client/v4/accounts/{quote(account_id, safe='')}/flagship/apps/{quote(app_id, safe='')}"
+    return f"{app}/public/evaluate" if public else f"{app}/evaluate"
 
 
 def resolve_definitions_endpoint(

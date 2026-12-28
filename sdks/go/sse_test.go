@@ -205,11 +205,15 @@ func TestRemoteConfigurationEventsRefreshCacheAndReplaceTicket(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("remote stream did not connect")
 	}
-	_ = provider.BooleanEvaluation(context.Background(), "flag", false, nil)
-	_ = provider.BooleanEvaluation(context.Background(), "flag", false, nil)
-	if evaluations.Load() != 1 {
-		t.Fatalf("expected a cached evaluation, got %d requests", evaluations.Load())
-	}
+	// The refetch that follows the first connection clears the cache, so wait
+	// for it to finish before expecting a cached evaluation.
+	waitFor(t, func() bool {
+		_ = provider.BooleanEvaluation(context.Background(), "flag", false, nil)
+		before := evaluations.Load()
+		_ = provider.BooleanEvaluation(context.Background(), "flag", false, nil)
+		return evaluations.Load() == before
+	})
+	cached := evaluations.Load()
 	current.Store(2)
 	close(publish)
 	deadline := time.After(3 * time.Second)
@@ -218,7 +222,7 @@ func TestRemoteConfigurationEventsRefreshCacheAndReplaceTicket(t *testing.T) {
 		case event := <-provider.EventChannel():
 			if event.EventType == openfeature.ProviderConfigChange {
 				details := provider.BooleanEvaluation(context.Background(), "flag", false, nil)
-				if !details.Value || evaluations.Load() != 2 {
+				if !details.Value || evaluations.Load() != cached+1 {
 					t.Fatalf("remote cache was not invalidated before event: %#v, requests=%d", details, evaluations.Load())
 				}
 				select {

@@ -283,7 +283,7 @@ func (p *ServerProvider) refreshSnapshot(ctx context.Context, initial bool, epoc
 	}
 	result, err := p.client.fetchDefinitionsHint(ctx, requestETag, hint, false)
 	if err == nil && hint != "" && result.Version != hint {
-		err = fmt.Errorf("configuration version has not propagated")
+		err = errVersionNotPropagated
 	}
 	// Stale session (closed or superseded by a newer initialize).
 	if p.epoch.Load() != epoch {

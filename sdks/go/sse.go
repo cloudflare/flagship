@@ -243,8 +243,11 @@ func readConfigurationEvents(body io.Reader, onHint func(configurationHint) erro
 
 func (p *ServerProvider) configurationEventsLoop(ctx context.Context, epoch uint64) {
 	defer p.refreshWG.Done()
-	delay := 500 * time.Millisecond
+	delay := streamReconnectBaseDelay
 	connectedBefore := false
+	// pending is a hinted version whose refetch failed. It survives reconnects so
+	// the change is applied without waiting for another event.
+	var pending *string
 	for ctx.Err() == nil && p.epoch.Load() == epoch {
 		discovery := p.client.definitionsEndpoint
 		var descriptors []eventStreamDescriptor
@@ -272,15 +275,20 @@ func (p *ServerProvider) configurationEventsLoop(ctx context.Context, epoch uint
 					p.remoteVersion = discoveredVersion
 					p.snapshotMu.Unlock()
 				}
-				if p.refreshFromHint(ctx, epoch, "", connectedBefore) {
+				catchUp := ""
+				if pending != nil {
+					catchUp = *pending
+				}
+				if refreshErr := p.refreshFromHint(ctx, epoch, catchUp, connectedBefore); refreshErr == nil {
+					pending = nil
 					connectedBefore = true
-					delay = 500 * time.Millisecond
-					err = readConfigurationEvents(response.Body, func(hint configurationHint) error {
-						if !p.refreshFromHint(ctx, epoch, hint.ETag, true) {
-							return errors.New("configuration refresh failed")
-						}
-						return nil
-					})
+					delay = streamReconnectBaseDelay
+					err = p.consumeHints(ctx, epoch, response, &pending)
+				} else {
+					if !isTransientRefreshError(refreshErr) {
+						pending = nil
+					}
+					err = errors.New("configuration refresh failed")
 				}
 				response.Body.Close()
 				cancel()
@@ -318,51 +326,163 @@ func (p *ServerProvider) configurationEventsLoop(ctx context.Context, epoch uint
 		if sleepWithContext(ctx, wait) != nil {
 			return
 		}
-		delay = min(30*time.Second, delay*2)
+		delay = min(maxStreamReconnectDelay, delay*2)
 	}
 }
 
-func (p *ServerProvider) refreshFromHint(ctx context.Context, epoch uint64, hint string, notification bool) bool {
-	for attempt := 0; attempt < 5 && ctx.Err() == nil && p.epoch.Load() == epoch; attempt++ {
-		var err error
-		if p.localEvaluation {
-			err = p.refreshSnapshot(ctx, false, epoch, hint, true, notification)
-		} else {
-			var version string
-			version, _, err = p.client.fetchBulkVersion(ctx, hint, false)
-			if err == nil && hint != "" && version != hint {
-				err = errors.New("configuration version has not propagated")
+// consumeHints reads change events from an open stream and refetches for each.
+// A refetch that fails transiently, such as a 503 for a version the server
+// cannot confirm yet, stays pending and is retried with backoff until it
+// succeeds or a later event supersedes it. *pending still holds the hint when
+// the stream ends first, so the reconnect refetch can carry it.
+func (p *ServerProvider) consumeHints(ctx context.Context, epoch uint64, response *http.Response, pending **string) error {
+	readCtx, stop := context.WithCancel(ctx)
+	hints := make(chan configurationHint, 16)
+	done := make(chan error, 1)
+	go func() {
+		done <- readConfigurationEvents(response.Body, func(hint configurationHint) error {
+			select {
+			case hints <- hint:
+				return nil
+			case <-readCtx.Done():
+				return readCtx.Err()
 			}
-			if err == nil && p.epoch.Load() == epoch {
-				p.snapshotMu.Lock()
-				if p.epoch.Load() == epoch {
-					if p.cache != nil {
-						p.cache.clear()
-					}
-					if notification && version != p.remoteVersion {
-						p.emit(openfeature.ProviderConfigChange, openfeature.ProviderEventDetails{})
-					}
-					p.remoteVersion = version
-					if p.stale.CompareAndSwap(true, false) {
-						p.emit(openfeature.ProviderReady, openfeature.ProviderEventDetails{})
-					}
+		})
+	}()
+	finished := false
+	defer func() {
+		stop()
+		response.Body.Close()
+		if !finished {
+			<-done
+		}
+	}()
+	retry := time.NewTimer(time.Hour)
+	retry.Stop()
+	defer retry.Stop()
+	attempt := 0
+	for {
+		select {
+		case err := <-done:
+			finished = true
+			// An event read just before the stream ended is still owed a refetch.
+			for {
+				select {
+				case hint := <-hints:
+					etag := hint.ETag
+					*pending = &etag
+					continue
+				default:
 				}
-				p.snapshotMu.Unlock()
+				return err
 			}
+		case hint := <-hints:
+			etag := hint.ETag
+			*pending = &etag
+			attempt = 0
+		case <-retry.C:
 		}
+		if *pending == nil {
+			continue
+		}
+		err := p.refreshFromHintOnce(ctx, epoch, **pending, true)
 		if err == nil {
-			return true
+			*pending = nil
+			retry.Stop()
+			continue
 		}
-		if flagshipErr, ok := asFlagshipError(err); ok &&
-			(flagshipErr.StatusCode == http.StatusUnauthorized || flagshipErr.StatusCode == http.StatusForbidden || flagshipErr.StatusCode == http.StatusNotFound) {
-			if p.cache != nil {
-				p.cache.clear()
-			}
-			return false
+		if ctx.Err() != nil || p.epoch.Load() != epoch {
+			return err
 		}
-		if sleepWithContext(ctx, time.Second<<attempt) != nil {
-			return false
+		transient := isTransientRefreshError(err)
+		if !transient && (isGoneError(err) || attempt >= len(hintRetryDelays)-1) {
+			// Rejected credentials, a removed app, or a version that never
+			// matched: drop the hint and let the reconnect path resynchronize.
+			*pending = nil
+			return errors.New("configuration refresh failed")
+		}
+		if (p.localEvaluation || p.cache != nil) && p.stale.CompareAndSwap(false, true) {
+			p.emit(openfeature.ProviderStale, openfeature.ProviderEventDetails{Message: err.Error()})
+		}
+		retry.Reset(hintRetryDelays[min(attempt, len(hintRetryDelays)-1)])
+		attempt++
+	}
+}
+
+// refreshFromHint refetches until it succeeds, for a limited number of attempts.
+func (p *ServerProvider) refreshFromHint(ctx context.Context, epoch uint64, hint string, notification bool) error {
+	err := errors.New("configuration refresh cancelled")
+	for attempt := 0; attempt < len(hintRetryDelays) && ctx.Err() == nil && p.epoch.Load() == epoch; attempt++ {
+		if attempt > 0 && sleepWithContext(ctx, hintRetryDelays[attempt-1]) != nil {
+			break
+		}
+		if err = p.refreshFromHintOnce(ctx, epoch, hint, notification); err == nil || isGoneError(err) {
+			break
 		}
 	}
-	return false
+	return err
+}
+
+func (p *ServerProvider) refreshFromHintOnce(ctx context.Context, epoch uint64, hint string, notification bool) error {
+	var err error
+	if p.localEvaluation {
+		err = p.refreshSnapshot(ctx, false, epoch, hint, true, notification)
+	} else {
+		var version string
+		version, _, err = p.client.fetchBulkVersion(ctx, hint, false)
+		if err == nil && hint != "" && version != hint {
+			err = errVersionNotPropagated
+		}
+		if err == nil && p.epoch.Load() == epoch {
+			p.snapshotMu.Lock()
+			if p.epoch.Load() == epoch {
+				if p.cache != nil {
+					p.cache.clear()
+				}
+				if notification && version != p.remoteVersion {
+					p.emit(openfeature.ProviderConfigChange, openfeature.ProviderEventDetails{})
+				}
+				p.remoteVersion = version
+				if p.stale.CompareAndSwap(true, false) {
+					p.emit(openfeature.ProviderReady, openfeature.ProviderEventDetails{})
+				}
+			}
+			p.snapshotMu.Unlock()
+		}
+		if isGoneError(err) && p.cache != nil {
+			p.cache.clear()
+		}
+	}
+	return err
+}
+
+// errVersionNotPropagated reports a successful refetch that returned a version
+// other than the hinted one.
+var errVersionNotPropagated = errors.New("configuration version has not propagated")
+
+// isGoneError reports rejected credentials or a missing app.
+func isGoneError(err error) bool {
+	flagshipErr, ok := asFlagshipError(err)
+	return ok && (flagshipErr.StatusCode == http.StatusUnauthorized || flagshipErr.StatusCode == http.StatusForbidden || flagshipErr.StatusCode == http.StatusNotFound)
+}
+
+// isTransientRefreshError reports a failure worth retrying for as long as the
+// hint is pending: a 5xx (including the 503 a server returns while it cannot
+// confirm the hinted version), a 429, a timeout, or a network error.
+func isTransientRefreshError(err error) bool {
+	if err == nil || errors.Is(err, errVersionNotPropagated) {
+		return false
+	}
+	var limited *rateLimitError
+	if errors.As(err, &limited) {
+		return true
+	}
+	flagshipErr, ok := asFlagshipError(err)
+	if !ok {
+		return false
+	}
+	if flagshipErr.StatusCode == 0 {
+		return flagshipErr.Code == ErrorCodeNetwork || flagshipErr.Code == ErrorCodeTimeout
+	}
+	return flagshipErr.StatusCode >= 500 || flagshipErr.StatusCode == http.StatusTooManyRequests
 }

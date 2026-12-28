@@ -45,7 +45,13 @@ const (
 	maxStreamReconnectDelay = 30 * time.Second
 )
 
+// hintRetryDelays is the backoff between refetches for one change event. A
+// refetch that keeps failing transiently is retried at the last delay until it
+// succeeds or a later event supersedes it.
 var hintRetryDelays = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second}
+
+// streamReconnectBaseDelay is the first delay before reconnecting a stream.
+var streamReconnectBaseDelay = 500 * time.Millisecond
 
 // ClientProviderOptions configures a ClientProvider.
 //
@@ -289,7 +295,7 @@ func (p *ClientProvider) Resume(ctx context.Context) {
 		return
 	}
 	if p.changeDetection != ChangeDetectionNone && p.snapshot.Load() != nil && !fatal {
-		p.refresh(ctx, epoch, refreshRevalidate, configurationHint{}, false)
+		_, _ = p.refresh(ctx, epoch, refreshRevalidate, configurationHint{}, false)
 	}
 }
 
@@ -474,13 +480,14 @@ func (p *ClientProvider) pollLoop(ctx context.Context, epoch uint64) {
 		if p.changeDetection == ChangeDetectionSSE && session != nil && session.connected.Load() {
 			continue
 		}
-		p.refresh(ctx, epoch, refreshRevalidate, configurationHint{}, false)
+		_, _ = p.refresh(ctx, epoch, refreshRevalidate, configurationHint{}, false)
 	}
 }
 
 // fetch issues one bulk request: refreshDiscover is unconditional and requests
-// event streams, refreshHint forwards event metadata, and refreshRevalidate
-// sends the stored ETag. A nil result means 304 Not Modified.
+// event streams (forwarding the metadata of a still-pending event, if any),
+// refreshHint forwards event metadata, and refreshRevalidate sends the stored
+// ETag. A nil result means 304 Not Modified.
 func (p *ClientProvider) fetch(ctx context.Context, kind refreshKind, hint configurationHint) (*bulkEvaluation, error) {
 	p.mu.Lock()
 	blockedUntil, evalCtx, session := p.blockedUntil, p.evalCtx, p.session
@@ -495,7 +502,7 @@ func (p *ClientProvider) fetch(ctx context.Context, kind refreshKind, hint confi
 	request := bulkRequest{}
 	switch kind {
 	case refreshDiscover:
-		request.requestEventStream = p.changeDetection == ChangeDetectionSSE
+		request = bulkRequest{flagConfigEtag: hint.ETag, flagConfigLastModified: hint.lastModified(), requestEventStream: p.changeDetection == ChangeDetectionSSE}
 	case refreshHint:
 		request = bulkRequest{ifNoneMatch: etag, flagConfigEtag: hint.ETag, flagConfigLastModified: hint.lastModified()}
 	case refreshRevalidate:
@@ -511,29 +518,33 @@ func (p *ClientProvider) fetch(ctx context.Context, kind refreshKind, hint confi
 	return result, err
 }
 
-// refresh applies one refresh and reports whether it succeeded.
-func (p *ClientProvider) refresh(ctx context.Context, epoch uint64, kind refreshKind, hint configurationHint, notification bool) (*bulkEvaluation, bool) {
+// errRefreshSuperseded reports a refresh abandoned because the provider was
+// shut down, re-identified, or stopped by a fatal error.
+var errRefreshSuperseded = errors.New("refresh superseded")
+
+// refresh applies one refresh. A nil result with a nil error means 304.
+func (p *ClientProvider) refresh(ctx context.Context, epoch uint64, kind refreshKind, hint configurationHint, notification bool) (*bulkEvaluation, error) {
 	p.refreshMu.Lock()
 	defer p.refreshMu.Unlock()
 	if !p.current(epoch) {
-		return nil, false
+		return nil, errRefreshSuperseded
 	}
 	result, err := p.fetch(ctx, kind, hint)
 	if err != nil {
 		if !p.current(epoch) || ctx.Err() != nil {
-			return nil, false
+			return nil, errRefreshSuperseded
 		}
 		if isAuthError(err) {
 			p.fail(err.Error())
 		} else {
 			p.markStale(err.Error())
 		}
-		return nil, false
+		return nil, err
 	}
 	p.mu.Lock()
 	if epoch != p.epoch {
 		p.mu.Unlock()
-		return nil, false
+		return nil, errRefreshSuperseded
 	}
 	evalCtx := p.evalCtx
 	p.mu.Unlock()
@@ -543,7 +554,7 @@ func (p *ClientProvider) refresh(ctx context.Context, epoch uint64, kind refresh
 		snap, err := newBulkSnapshot(evalCtx, result)
 		if err != nil {
 			p.markStale(err.Error())
-			return nil, false
+			return nil, err
 		}
 		p.snapshot.Store(snap)
 		current = snap
@@ -561,7 +572,7 @@ func (p *ClientProvider) refresh(ctx context.Context, epoch uint64, kind refresh
 		}
 		p.mu.Unlock()
 	}
-	return result, true
+	return result, nil
 }
 
 func (p *ClientProvider) current(epoch uint64) bool {
@@ -652,12 +663,16 @@ type streamSession struct {
 	provider    *ClientProvider
 	epoch       uint64
 	descriptors []eventStreamDescriptor
-	connected   atomic.Bool
-	suspended   atomic.Bool
-	delay       atomic.Int64
-	wake        chan struct{}
-	mu          sync.Mutex
-	stopListen  context.CancelFunc
+	// pending is a change event whose refetch has not succeeded yet. Only the
+	// session goroutine touches it. It outlives a dropped connection so the
+	// rediscovery refetch carries the same hint.
+	pending    *configurationHint
+	connected  atomic.Bool
+	suspended  atomic.Bool
+	delay      atomic.Int64
+	wake       chan struct{}
+	mu         sync.Mutex
+	stopListen context.CancelFunc
 }
 
 func (s *streamSession) inactivityDelay() time.Duration { return time.Duration(s.delay.Load()) }
@@ -682,7 +697,7 @@ func (s *streamSession) resume() {
 
 func (s *streamSession) run(ctx context.Context) {
 	p := s.provider
-	delay := 500 * time.Millisecond
+	delay := streamReconnectBaseDelay
 	descriptors := s.descriptors
 	for ctx.Err() == nil && p.current(s.epoch) {
 		if s.suspended.Load() {
@@ -695,8 +710,16 @@ func (s *streamSession) run(ctx context.Context) {
 		}
 		if descriptors == nil {
 			// The rediscovery refetch doubles as the catch-up refetch OFREP requires after reconnecting.
-			if result, ok := p.refresh(ctx, s.epoch, refreshDiscover, configurationHint{}, false); ok && result != nil {
+			hint := configurationHint{}
+			if s.pending != nil {
+				hint = *s.pending
+			}
+			result, err := p.refresh(ctx, s.epoch, refreshDiscover, hint, false)
+			if err == nil && result != nil {
 				descriptors = result.streams
+			}
+			if err == nil || !isTransientRefreshError(err) {
+				s.pending = nil
 			}
 		}
 		urls := streamURLs(descriptors, p.bulkURL())
@@ -705,7 +728,7 @@ func (s *streamSession) run(ctx context.Context) {
 		}
 		descriptors = nil
 		if len(urls) > 0 && s.listen(ctx, urls) {
-			delay = 500 * time.Millisecond
+			delay = streamReconnectBaseDelay
 		}
 		if ctx.Err() != nil || s.suspended.Load() {
 			continue
@@ -761,12 +784,25 @@ func (s *streamSession) listen(parent context.Context, urls []string) bool {
 		s.connected.Store(false)
 	}()
 
+	retry := time.NewTimer(time.Hour)
+	retry.Stop()
+	defer retry.Stop()
+	attempt := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return int(open.Load()) == len(urls)
 		case <-closed:
-			return int(open.Load()) == len(urls)
+			// An event read just before the stream ended is still owed a refetch.
+			for {
+				select {
+				case hint := <-hints:
+					s.pending = &hint
+					continue
+				default:
+				}
+				return int(open.Load()) == len(urls)
+			}
 		case hint := <-hints:
 			// Coalesce bursts, including one change announced on several streams.
 			timer := time.NewTimer(hintCoalesceWindow)
@@ -779,25 +815,45 @@ func (s *streamSession) listen(parent context.Context, urls []string) bool {
 					done = true
 				}
 			}
-			s.refreshFor(ctx, hint)
+			// A later event supersedes one that is still pending.
+			s.pending = &hint
+			attempt = 0
+		case <-retry.C:
 		}
+		if s.pending == nil {
+			continue
+		}
+		// The event stays pending while its refetch fails transiently, such as a
+		// 503 for a version the server cannot confirm yet, so the change is
+		// applied without waiting for another event. A refetch that succeeds
+		// with another version is retried only a limited number of times.
+		transient, done := s.refreshFor(ctx, *s.pending, attempt == 0)
+		if done || (!transient && attempt >= len(hintRetryDelays)) {
+			s.pending = nil
+			retry.Stop()
+			continue
+		}
+		retry.Reset(hintRetryDelays[min(attempt, len(hintRetryDelays)-1)])
+		attempt++
 	}
 }
 
-// refreshFor refreshes until the observed version matches the hinted one.
-func (s *streamSession) refreshFor(ctx context.Context, hint configurationHint) {
+// refreshFor refreshes once for a change event. done reports that the observed
+// version matches the hinted one or that retrying cannot help; transient
+// reports a failure worth retrying for as long as the event is pending.
+func (s *streamSession) refreshFor(ctx context.Context, hint configurationHint, notification bool) (transient, done bool) {
 	p := s.provider
-	for attempt := 0; attempt <= len(hintRetryDelays); attempt++ {
-		if attempt > 0 && sleepWithContext(ctx, hintRetryDelays[attempt-1]) != nil {
-			return
-		}
-		if _, ok := p.refresh(ctx, s.epoch, refreshHint, hint, attempt == 0); !ok {
-			continue
-		}
-		if snap := p.snapshot.Load(); hint.ETag == "" || (snap != nil && snap.version == hint.ETag) {
-			return
-		}
+	if _, err := p.refresh(ctx, s.epoch, refreshHint, hint, notification); err != nil {
+		transient = isTransientRefreshError(err)
+		return transient, !transient && !errors.Is(err, errRefreshSuperseded) && isBadRequestError(err)
 	}
+	snap := p.snapshot.Load()
+	return false, hint.ETag == "" || (snap != nil && snap.version == hint.ETag)
+}
+
+func isBadRequestError(err error) bool {
+	flagshipErr, ok := asFlagshipError(err)
+	return ok && (flagshipErr.StatusCode == http.StatusBadRequest || flagshipErr.Code == ErrorCodeInvalidContext)
 }
 
 func (c *FlagshipClient) fetchBulk(ctx context.Context, flatCtx openfeature.FlattenedContext, request bulkRequest) (*bulkEvaluation, error) {

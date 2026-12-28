@@ -151,7 +151,7 @@ provider, err := flagship.NewProvider(flagship.Options{
 })
 ```
 
-The token needs app read permission for stream discovery. In HTTP mode, `Endpoint` must end in `/evaluate` so the bulk evaluation URL can be derived. Each reconnect obtains a new stream URL and performs an unconditional refresh; one connection is not guaranteed to last forever. Call `Shutdown` to stop the background subscriber. Do not log or share stream URLs: until they expire, their credentials grant access to the app's stream.
+The token needs app read permission for stream discovery. In HTTP mode, `Endpoint` must end in `/evaluate` so the bulk evaluation URL can be derived. Each reconnect obtains a new stream URL and performs an unconditional refresh; one connection is not guaranteed to last forever. If the refresh for an event fails, for example with a `503` while the server cannot confirm the announced version yet, the provider reports `PROVIDER_STALE` and retries that refresh with backoff until it succeeds or a later event replaces it. Call `Shutdown` to stop the background subscriber. Do not log or share stream URLs: until they expire, their credentials grant access to the app's stream.
 
 ## Static-Context Provider
 

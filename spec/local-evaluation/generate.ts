@@ -693,8 +693,10 @@ cases.push(
 	caseOf('case-false-has-boolean-member-not-folded', caseRule([ci('tags', 'has', 'TRUE')]), { tags: [true] }),
 	caseOf('case-false-has-string-member-folded', caseRule([ci('tags', 'has', 'TRUE')]), { tags: [true, 'true'] }),
 	caseOf('case-false-ordering-unaffected', caseRule([ci('v', 'greater_than', 'B')]), { v: 'a' }),
-	// Lowercasing "Infinity" would make it NaN, so this only matches if ordering skips case folding.
+	// In JavaScript and Rust, lowercasing "Infinity" would make it NaN, so this only matches if ordering skips case folding.
 	caseOf('case-false-ordering-infinity', caseRule([ci('v', 'greater_than', '5')]), { v: 'Infinity' }),
+	// Lowercased ISO timestamps no longer parse as dates, which also catches folding in Go and Python.
+	caseOf('case-false-ordering-iso', caseRule([ci('v', 'greater_than', '2024-01-01T00:00:00Z')]), { v: '2025-01-01T00:00:00Z' }),
 	caseOf('case-false-unicode-lower', caseRule([ci('name', 'equals', 'ÄBC')]), { name: 'äbc' }),
 	caseOf('case-false-unicode-no-folding', caseRule([ci('street', 'equals', 'STRASSE')]), { street: 'straße' }),
 	// toLowerCase() maps a word-final capital sigma to final ς, so it does not equal medial σ.

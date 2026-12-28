@@ -4310,6 +4310,45 @@
 			}
 		},
 		{
+			"name": "case-false-ordering-iso",
+			"definitions": {
+				"flags": {
+					"case": {
+						"key": "case",
+						"enabled": true,
+						"default_variation": "none",
+						"variations": {
+							"none": "none",
+							"hit": "hit"
+						},
+						"rules": [
+							{
+								"conditions": [
+									{
+										"attribute": "v",
+										"operator": "greater_than",
+										"value": "2024-01-01T00:00:00Z",
+										"case_sensitive": false
+									}
+								],
+								"serve_variation": "hit"
+							}
+						]
+					}
+				}
+			},
+			"accountId": "aaaabbbbccccdddd1111222233334444",
+			"flagKey": "case",
+			"context": {
+				"v": "2025-01-01T00:00:00Z"
+			},
+			"expected": {
+				"value": "hit",
+				"variant": "hit",
+				"reason": "TARGETING_MATCH"
+			}
+		},
+		{
 			"name": "case-false-unicode-lower",
 			"definitions": {
 				"flags": {

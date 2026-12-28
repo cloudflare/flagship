@@ -701,6 +701,23 @@ describe('FlagshipClient', () => {
 			expect(retryAfterMs(error)).toBe(7000);
 		});
 
+		it('does not retry a 503 that carries Retry-After, and retries one that does not', async () => {
+			(global.fetch as any).mockResolvedValue(new Response(null, { status: 503, headers: { 'Retry-After': '120' } }));
+			const withHeader = await client()
+				.fetchBulk({})
+				.catch((error_: unknown) => error_);
+			expect(global.fetch).toHaveBeenCalledTimes(1);
+			expect(retryAfterMs(withHeader)).toBe(120_000);
+
+			(global.fetch as any).mockClear();
+			(global.fetch as any).mockImplementation(async () => new Response(null, { status: 503 }));
+			const withoutHeader = await client()
+				.fetchBulk({})
+				.catch((error_: unknown) => error_);
+			expect(global.fetch).toHaveBeenCalledTimes(3);
+			expect(retryAfterMs(withoutHeader)).toBeUndefined();
+		});
+
 		it('reads Retry-After as an HTTP date', () => {
 			const now = Date.parse('2026-02-20T21:28:00Z');
 			const response = new Response(null, { status: 429, headers: { 'Retry-After': 'Fri, 20 Feb 2026 21:28:18 GMT' } });

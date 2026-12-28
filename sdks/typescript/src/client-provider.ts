@@ -1,15 +1,44 @@
 import type { Provider, ResolutionDetails, EvaluationContext, JsonValue, ProviderMetadata, Logger } from '@openfeature/web-sdk';
 import { ErrorCode, OpenFeatureEventEmitter, ProviderEvents, ProviderFatalError, ProviderStatus } from '@openfeature/web-sdk';
-import { FlagshipClient, isAuthFailure, retryAfterMs } from './client.js';
+import {
+	DEFAULT_FALLBACK_POLL_INTERVAL_MS,
+	DEFAULT_PUBLIC_POLL_INTERVAL_MS,
+	formatSeconds,
+	hasCustomHeaders,
+	PUBLIC_FLAG_NOT_FOUND_MESSAGE,
+	resolveAccessMode,
+	resolvePollInterval,
+	toPublicOptions,
+	withJitter,
+} from './access.js';
+import { FlagshipClient, httpStatus, isAuthFailure, retryAfterMs } from './client.js';
 import type { BulkFetchOptions } from './client.js';
 import { toFlagMetadata } from './metadata.js';
-import { SseManager } from './sse-manager.js';
+import { hasUsableStream, SseManager } from './sse-manager.js';
 import type { RefetchMetadata } from './sse-manager.js';
-import type { FlagshipBulkEvaluationResponse, FlagshipClientProviderOptions, CachedFlag } from './types.js';
+import { FlagshipError, FlagshipErrorCode } from './types.js';
+import type {
+	FlagshipAccessMode,
+	FlagshipBulkEvaluationResponse,
+	FlagshipChangeDetectionStatus,
+	FlagshipClientProviderOptions,
+	CachedFlag,
+} from './types.js';
 
 const ERROR_CODES = new Set<string>(Object.values(ErrorCode));
 /** The OFREP static-context provider guideline's default request timeout. */
 const DEFAULT_TIMEOUT_MS = 10_000;
+/** Seconds a hidden page keeps polling, matching the default for event streams. */
+const DEFAULT_INACTIVITY_SECONDS = 120;
+/** Upper bound of the backoff between polls that keep failing. */
+const MAX_POLL_BACKOFF_MS = 300_000;
+/** Without public flags the provider polls at this multiple of its interval, and no faster than the minimum. */
+const NO_PUBLIC_FLAGS_INTERVAL_FACTOR = 5;
+const NO_PUBLIC_FLAGS_MIN_INTERVAL_MS = 120_000;
+const NO_PUBLIC_FLAGS_MESSAGE =
+	"This app has no public flags, or doesn't exist. Mark a flag public, check accountId and appId, or pass authToken to evaluate private flags.";
+const NO_PUBLIC_FLAGS_REMAIN_MESSAGE = 'No public flags remain';
+const RATE_LIMIT_BLOCK_MESSAGE = 'Flagship: bulk evaluation is rate limited until the Retry-After time';
 
 type RefreshKind = 'discover' | 'hint' | 'revalidate';
 
@@ -51,11 +80,18 @@ export class FlagshipClientProvider implements Provider {
 	private cache: Map<string, CachedFlag> = new Map();
 	private client: FlagshipClient;
 	private readonly logging: boolean;
-	private readonly pollInterval: number;
-	private readonly changeDetection: 'sse' | 'polling' | 'none';
+	private readonly access: FlagshipAccessMode;
+	private readonly detection: 'sse' | 'polling' | 'none';
+	private readonly streamFallback: 'polling' | 'none';
+	/** Interval for `changeDetection: 'polling'`; `undefined` when unset. */
+	private readonly pollInterval?: number;
+	private readonly fallbackPollInterval: number;
+	/** The option that fixed the request URL in proxied access, for log messages. */
+	private readonly urlSource: string;
 	private readonly EventSourceImpl?: typeof EventSource;
 	private readonly inactivityDelaySec?: number;
 	private timer?: ReturnType<typeof setTimeout>;
+	private hiddenTimer?: ReturnType<typeof setTimeout>;
 	private sse?: SseManager;
 	private visibility?: () => void;
 	private currentStatus: ProviderStatus = ProviderStatus.NOT_READY;
@@ -67,20 +103,70 @@ export class FlagshipClientProvider implements Provider {
 	private blockedUntil = 0;
 	private revalidating?: Promise<string | undefined>;
 	private epoch = 0;
+	private detectionStatus: FlagshipChangeDetectionStatus;
+	/** Why there is no working event stream. Set only in `'sse'` mode with credentials or a proxy. */
+	private streamDownReason?: string;
+	/** Consecutive failed refreshes, for the polling backoff. */
+	private pollFailures = 0;
+	/** Public access only: the app has no public flags, so polls are spaced out until one appears. */
+	private noPublicFlags = false;
+	/** Public access only: the server rejected the context, so nothing is sent until it changes. */
+	private contextRejected = false;
+	/** True once a hidden page has outlasted the inactivity delay; polling waits for the page to return. */
+	private paused = false;
 
 	constructor(options: FlagshipClientProviderOptions) {
 		this.metadata = { name: 'Flagship Client Provider' };
-		const resolved = resolveRelativeEndpoint(resolveOfrepOptions(options));
-		this.client = new FlagshipClient({ ...resolved, timeout: options.timeout ?? DEFAULT_TIMEOUT_MS });
 		this.logging = options.logging ?? false;
-		this.pollInterval = options.pollInterval ?? 0;
-		this.changeDetection = options.changeDetection ?? 'sse';
+		this.access = resolveAccessMode(options);
+		this.urlSource = options.ofrepBaseUrl !== undefined ? 'ofrepBaseUrl' : options.endpoint ? 'endpoint' : 'the custom fetch';
+		const merged = resolveOfrepOptions(options);
+		const resolved = this.access === 'public' ? toPublicOptions(merged) : resolveRelativeEndpoint(merged);
+		this.client = new FlagshipClient({ ...resolved, timeout: options.timeout ?? DEFAULT_TIMEOUT_MS });
+		this.detection = options.changeDetection ?? 'sse';
+		this.streamFallback = options.streamFallback ?? 'polling';
+		this.pollInterval = this.interval('pollInterval', options.pollInterval);
+		this.fallbackPollInterval =
+			this.interval('fallbackPollInterval', options.fallbackPollInterval) ??
+			(this.access === 'public' ? DEFAULT_PUBLIC_POLL_INTERVAL_MS : DEFAULT_FALLBACK_POLL_INTERVAL_MS);
 		this.EventSourceImpl = options.eventSource ?? globalThis.EventSource;
 		this.inactivityDelaySec = options.inactivityDelaySec;
+		this.detectionStatus = this.initialDetectionStatus();
+
+		if (this.pollInterval !== undefined && this.detection !== 'polling') {
+			this.log('debug', `pollInterval is ignored with changeDetection: '${this.detection}'`);
+		}
+		if (this.access === 'public') {
+			const interval = this.pollingInterval();
+			const changes =
+				interval === undefined
+					? 'not checking for changes in the background'
+					: `polling for changes every ${formatSeconds(interval)} instead of streaming`;
+			this.log(
+				'info',
+				`No credentials configured: evaluating public flags only, and ${changes}. Pass authToken to evaluate every flag and stream changes.`,
+			);
+			if (hasCustomHeaders(options)) {
+				this.log('debug', 'Configured request headers are not sent to the public endpoint');
+			}
+		}
 	}
 
 	get status(): ProviderStatus {
 		return this.currentStatus;
+	}
+
+	/**
+	 * How this provider currently learns about configuration changes, and which
+	 * endpoint it evaluates against. `fallback` is true while polling stands in
+	 * for an event stream.
+	 *
+	 * @example
+	 * const { access, mode, fallback } = provider.changeDetection;
+	 * // { access: 'authenticated', mode: 'stream', fallback: false, since: Date }
+	 */
+	get changeDetection(): FlagshipChangeDetectionStatus {
+		return { ...this.detectionStatus, since: new Date(this.detectionStatus.since) };
 	}
 
 	async initialize(context: EvaluationContext = {}): Promise<void> {
@@ -93,6 +179,8 @@ export class FlagshipClientProvider implements Provider {
 	async onClose(): Promise<void> {
 		this.epoch += 1;
 		clearTimeout(this.timer);
+		clearTimeout(this.hiddenTimer);
+		this.hiddenTimer = undefined;
 		this.sse?.disconnect();
 		this.sse = undefined;
 		if (this.visibility && typeof document !== 'undefined') {
@@ -103,7 +191,14 @@ export class FlagshipClientProvider implements Provider {
 		this.currentVersion = undefined;
 		this.etag = undefined;
 		this.revalidating = undefined;
+		this.streamDownReason = undefined;
+		this.pollFailures = 0;
+		this.noPublicFlags = false;
+		this.contextRejected = false;
+		this.paused = false;
 		this.currentStatus = ProviderStatus.NOT_READY;
+		const initial = this.initialDetectionStatus();
+		this.setDetectionStatus(initial.mode, initial.fallback, initial.reason);
 	}
 
 	/**
@@ -146,6 +241,11 @@ export class FlagshipClientProvider implements Provider {
 	 * Evaluates every flag for a new context. The request is unconditional so a
 	 * previous context's `ETag` can never validate another context's results.
 	 * Resolves to false when `onClose()` or a newer load superseded this one.
+	 *
+	 * In public access a failure is never fatal: the provider keeps polling so
+	 * that a flag made public later, or public evaluation being re-enabled, is
+	 * picked up without a reload. Only a rejected context stops it, until the
+	 * context changes.
 	 */
 	private async load(context: EvaluationContext, phase: string): Promise<boolean> {
 		const epoch = ++this.epoch;
@@ -153,6 +253,9 @@ export class FlagshipClientProvider implements Provider {
 		this.context = context;
 		this.etag = undefined;
 		this.revalidating = undefined;
+		this.pollFailures = 0;
+		this.noPublicFlags = false;
+		this.contextRejected = false;
 		try {
 			const response = await this.fetchAll('discover', phase);
 			if (epoch !== this.epoch) {
@@ -167,10 +270,27 @@ export class FlagshipClientProvider implements Provider {
 			this.schedulePoll(epoch);
 			return true;
 		} catch (error) {
-			if (epoch === this.epoch) {
-				this.sse?.disconnect();
-				this.currentStatus = error instanceof ProviderFatalError ? ProviderStatus.FATAL : ProviderStatus.ERROR;
+			if (epoch !== this.epoch) {
+				throw error;
 			}
+			this.sse?.disconnect();
+			if (this.access !== 'public') {
+				this.currentStatus = error instanceof ProviderFatalError ? ProviderStatus.FATAL : ProviderStatus.ERROR;
+				throw error;
+			}
+			this.currentStatus = ProviderStatus.ERROR;
+			const status = httpStatus(error);
+			if (status === 400) {
+				this.contextRejected = true;
+				throw error;
+			}
+			if (status === 401) {
+				this.noPublicFlags = true;
+				this.schedulePoll(epoch);
+				throw noPublicFlagsError(error);
+			}
+			this.countFailure(error);
+			this.schedulePoll(epoch);
 			throw error;
 		}
 	}
@@ -178,16 +298,24 @@ export class FlagshipClientProvider implements Provider {
 	/**
 	 * Connects to advertised event streams. A context change replaces streams whose
 	 * URLs changed and closes them when none are advertised; other refreshes keep a
-	 * healthy stream and connect only when none is open.
+	 * healthy stream and connect only when none is open. A response without a usable
+	 * stream, while none is open or being re-established, starts the stream fallback.
 	 */
 	private reconcileStreams(response: FlagshipBulkEvaluationResponse, contextChanged: boolean): void {
-		if (this.changeDetection !== 'sse' || !this.EventSourceImpl) {
+		if (this.detection !== 'sse' || this.access === 'public') {
+			return;
+		}
+		if (!this.EventSourceImpl) {
+			this.streamDown('no EventSource implementation');
 			return;
 		}
 		const streams = response.eventStreams ?? [];
-		if (streams.length === 0) {
+		if (!hasUsableStream(streams)) {
 			if (contextChanged) {
 				this.sse?.disconnect();
+			}
+			if (!this.sse?.active && !this.sse?.managing) {
+				this.streamDown('no event stream advertised');
 			}
 			return;
 		}
@@ -200,59 +328,173 @@ export class FlagshipClientProvider implements Provider {
 				// Both reasons need a fresh stream URL, which a 304 cannot carry, and
 				// a resume after inactivity must refetch unconditionally.
 				onReconnect: (reason, message) => {
-					if (reason === 'error') {
+					// While fallback polling keeps the cache current, a failed reconnect is not staleness.
+					if (reason === 'error' && !this.fallbackPolling) {
 						this.markStale(message);
 					}
 					return this.refresh('discover');
 				},
+				// A full or rate-limited stream endpoint will not recover by reconnecting at once;
+				// any other failure may be a single drop, so wait for the second in a row.
+				onDown: (failures, status) => {
+					if (status === 429) {
+						this.streamDown('stream capacity reached');
+					} else if (failures >= 2) {
+						this.streamDown('stream unavailable');
+					}
+				},
+				onOpen: () => this.streamUp(),
 			},
 			this.EventSourceImpl,
 			this.inactivityDelaySec,
 		);
-		this.sse.connect(streams);
+		if (this.sse.connect(streams) && this.streamDownReason === undefined) {
+			this.setDetectionStatus('stream', false);
+		}
+	}
+
+	/** True while polling stands in for an event stream that failed or was never advertised. */
+	private get fallbackPolling(): boolean {
+		return this.streamDownReason !== undefined && this.streamFallback === 'polling';
+	}
+
+	/** Records that there is no working stream and starts the fallback. Logs once per outage. */
+	private streamDown(reason: string): void {
+		if (this.streamDownReason !== undefined) {
+			return;
+		}
+		this.streamDownReason = reason;
+		const polling = this.streamFallback === 'polling';
+		this.setDetectionStatus(polling ? 'polling' : 'none', polling, reason);
+		const next = polling
+			? `changes are polled every ${formatSeconds(this.fallbackPollInterval)}`
+			: 'changes are not detected until one is advertised';
+		if (this.access === 'proxied' && reason === 'no event stream advertised') {
+			this.log(
+				'warn',
+				`The response from ${this.urlSource} advertised no event stream, so ${next}. ` +
+					'If this is a proxy, forward the Flagship-Event-Stream and Origin headers and return the body unchanged.',
+			);
+		} else {
+			this.log(
+				'warn',
+				`Real-time updates are unavailable (${reason}). ` +
+					(polling ? `Polling every ${formatSeconds(this.fallbackPollInterval)} until they resume.` : 'Waiting for them to resume.'),
+			);
+		}
+		if (polling) {
+			this.schedulePoll(this.epoch);
+		}
+	}
+
+	/** A stream opened: fallback polling stops. The polls kept every flag current, so nothing is refetched. */
+	private streamUp(): void {
+		if (this.streamDownReason !== undefined) {
+			this.streamDownReason = undefined;
+			clearTimeout(this.timer);
+			this.log('info', 'Real-time updates resumed.');
+		}
+		this.setDetectionStatus('stream', false);
+	}
+
+	/**
+	 * The interval the provider polls at right now, or `undefined` when it does not
+	 * poll: change detection is off, a stream covers it, or the fallback is disabled.
+	 */
+	private pollingInterval(): number | undefined {
+		if (this.detection === 'none') {
+			return undefined;
+		}
+		if (this.detection === 'polling') {
+			return this.pollInterval ?? this.fallbackPollInterval;
+		}
+		if (this.streamFallback === 'none') {
+			return undefined;
+		}
+		// Without credentials no stream is possible, so the fallback is always active.
+		return this.access === 'public' || this.streamDownReason !== undefined ? this.fallbackPollInterval : undefined;
+	}
+
+	/**
+	 * Time until the next poll before jitter and `Retry-After`: the polling interval,
+	 * doubling from it up to five minutes while polls fail, or the slow interval used
+	 * while an app has no public flags. `undefined` when the provider does not poll.
+	 */
+	private pollDelay(): number | undefined {
+		const interval = this.pollingInterval();
+		if (interval === undefined) {
+			return undefined;
+		}
+		if (this.noPublicFlags) {
+			return Math.max(interval * NO_PUBLIC_FLAGS_INTERVAL_FACTOR, NO_PUBLIC_FLAGS_MIN_INTERVAL_MS);
+		}
+		if (this.pollFailures === 0) {
+			return interval;
+		}
+		return Math.max(interval, Math.min(interval * 2 ** Math.min(this.pollFailures - 1, 16), MAX_POLL_BACKOFF_MS));
 	}
 
 	private schedulePoll(epoch: number): void {
-		if (this.changeDetection === 'none' || this.pollInterval <= 0) {
+		clearTimeout(this.timer);
+		const delay = this.pollDelay();
+		if (delay === undefined || epoch !== this.epoch || this.paused || this.contextRejected || this.currentStatus === ProviderStatus.FATAL) {
 			return;
 		}
 		const poll = async () => {
 			if (epoch !== this.epoch) {
 				return;
 			}
-			// In SSE mode, timer polling is a fallback for when no stream is connected.
-			if (!(this.changeDetection === 'sse' && this.sse?.active)) {
-				await this.refresh('revalidate');
-			}
-			if (epoch === this.epoch && this.currentStatus !== ProviderStatus.FATAL) {
-				this.schedulePoll(epoch);
-			}
+			await this.refresh('revalidate');
+			this.schedulePoll(epoch);
 		};
-		this.timer = setTimeout(() => {
-			poll().catch((error: unknown) => {
-				if (this.logging) {
-					console.warn(`[Flagship] Failed to poll for flag updates: ${String(error)}`);
-				}
-			});
-		}, this.pollInterval);
+		this.timer = setTimeout(
+			() => {
+				poll().catch((error: unknown) => this.log('warn', `Failed to poll for flag updates: ${String(error)}`));
+			},
+			// Jitter spreads clients out; a Retry-After is a floor the server asked for.
+			Math.max(withJitter(delay), this.blockedUntil - Date.now()),
+		);
 	}
 
 	/**
-	 * Refreshes when the page becomes visible again. An open or managed event
-	 * stream already covers change detection and handles its own resumption.
+	 * Handles page visibility. A page hidden for longer than the inactivity delay
+	 * stops polling; when it returns, the provider refetches unconditionally and
+	 * resumes. A shorter absence only revalidates on return. An open or managed
+	 * event stream covers change detection and handles its own resumption.
 	 */
 	private installVisibility(): void {
-		if (this.visibility || this.changeDetection === 'none' || typeof document === 'undefined') {
+		if (this.visibility || this.detection === 'none' || typeof document === 'undefined') {
 			return;
 		}
 		this.visibility = () => {
+			if (document.visibilityState === 'hidden') {
+				clearTimeout(this.hiddenTimer);
+				this.hiddenTimer = setTimeout(
+					() => {
+						this.hiddenTimer = undefined;
+						this.paused = true;
+						clearTimeout(this.timer);
+					},
+					(this.inactivityDelaySec ?? DEFAULT_INACTIVITY_SECONDS) * 1000,
+				);
+				return;
+			}
 			if (document.visibilityState !== 'visible') {
 				return;
 			}
-			if (this.currentStatus === ProviderStatus.NOT_READY || this.currentStatus === ProviderStatus.FATAL) {
+			clearTimeout(this.hiddenTimer);
+			this.hiddenTimer = undefined;
+			const resumed = this.paused;
+			this.paused = false;
+			if (this.currentStatus === ProviderStatus.NOT_READY || this.currentStatus === ProviderStatus.FATAL || this.contextRejected) {
 				return;
 			}
-			if (this.changeDetection === 'sse' && this.sse?.managing) {
+			if (resumed && this.pollingInterval() !== undefined) {
+				const epoch = this.epoch;
+				void this.refresh('discover').then(() => this.schedulePoll(epoch));
+				return;
+			}
+			if (this.detection === 'sse' && this.sse?.managing) {
 				return;
 			}
 			void this.refresh('revalidate');
@@ -274,7 +516,7 @@ export class FlagshipClientProvider implements Provider {
 		metadata: RefetchMetadata | undefined,
 		configurationEvent: boolean,
 	): Promise<string | undefined> {
-		if (this.currentStatus === ProviderStatus.FATAL) {
+		if (this.currentStatus === ProviderStatus.FATAL || this.contextRejected) {
 			return undefined;
 		}
 		const epoch = this.epoch;
@@ -283,6 +525,8 @@ export class FlagshipClientProvider implements Provider {
 			if (epoch !== this.epoch) {
 				return undefined;
 			}
+			this.pollFailures = 0;
+			this.noPublicFlags = false;
 			this.recover();
 			if (response === 'not-modified') {
 				return this.currentVersion;
@@ -293,22 +537,79 @@ export class FlagshipClientProvider implements Provider {
 			const flagsChanged = changedKeys(previous, this.cache);
 			const versionChanged = Boolean(response.metadata?.version && response.metadata.version !== previousVersion);
 			this.reconcileStreams(response, false);
-			if (configurationEvent || versionChanged || flagsChanged.length > 0) {
+			// A poll reports only keys whose evaluation changed; a new version alone is not a change for this context.
+			if (flagsChanged.length > 0 || (kind !== 'revalidate' && (configurationEvent || versionChanged))) {
 				this.events.emit(ProviderEvents.ConfigurationChanged, flagsChanged.length > 0 ? { flagsChanged } : undefined);
 			}
 			return this.currentVersion;
 		} catch (error) {
-			if (epoch !== this.epoch) {
-				return undefined;
-			}
-			const message = error instanceof Error ? error.message : String(error);
-			if (error instanceof ProviderFatalError) {
-				this.fail(message);
-			} else {
-				this.markStale(message);
+			if (epoch === this.epoch) {
+				this.refreshFailed(error);
 			}
 			return undefined;
 		}
+	}
+
+	/**
+	 * Applies a failed background refresh. With credentials a `401` or `403` is fatal.
+	 * Without them nothing is: a `401` means the app has no public flags left, so the
+	 * cache is cleared, and a `400` means the context was rejected. Everything else
+	 * keeps the cache and reports `PROVIDER_STALE` until a refresh succeeds.
+	 */
+	private refreshFailed(error: unknown): void {
+		const message = error instanceof Error ? error.message : String(error);
+		if (error instanceof ProviderFatalError) {
+			this.fail(message);
+			return;
+		}
+		const status = this.access === 'public' ? httpStatus(error) : undefined;
+		if (status === 401) {
+			const serving = this.currentStatus === ProviderStatus.READY || this.currentStatus === ProviderStatus.STALE;
+			const announced = this.noPublicFlags;
+			this.cache = new Map();
+			this.etag = undefined;
+			this.currentVersion = undefined;
+			this.noPublicFlags = true;
+			this.pollFailures = 0;
+			this.currentStatus = ProviderStatus.ERROR;
+			if (!announced) {
+				this.events.emit(ProviderEvents.Error, { message: serving ? NO_PUBLIC_FLAGS_REMAIN_MESSAGE : NO_PUBLIC_FLAGS_MESSAGE });
+			}
+			return;
+		}
+		if (status === 400) {
+			this.contextRejected = true;
+			clearTimeout(this.timer);
+			this.currentStatus = ProviderStatus.ERROR;
+			this.events.emit(ProviderEvents.Error, { message, errorCode: ErrorCode.INVALID_CONTEXT });
+			return;
+		}
+		this.countFailure(error);
+		this.markStale(this.staleMessage(error, message));
+	}
+
+	/** Counts a failure towards the polling backoff, unless the server said when to retry. */
+	private countFailure(error: unknown): void {
+		const rateLimitBlock = error instanceof Error && error.message === RATE_LIMIT_BLOCK_MESSAGE;
+		if (!rateLimitBlock && retryAfterMs(error) === undefined) {
+			this.pollFailures += 1;
+		}
+	}
+
+	/** Names rate limiting and a disabled public endpoint, with the time until the next attempt. */
+	private staleMessage(error: unknown, message: string): string {
+		const status = httpStatus(error);
+		const retryAfter = retryAfterMs(error);
+		if (status !== 429 && !(status === 503 && retryAfter !== undefined)) {
+			return message;
+		}
+		// Only a polling provider retries on its own; the next poll waits for the longer of the two.
+		const next = this.pollDelay();
+		const retrying = next === undefined ? '' : `; retrying in ${Math.ceil(Math.max(retryAfter ?? 0, next) / 1000)} s`;
+		if (status === 429) {
+			return `Rate limited${retrying}`;
+		}
+		return `${this.access === 'public' ? 'Public evaluation is disabled for this app' : 'Service unavailable'}${retrying}`;
 	}
 
 	private apply(response: FlagshipBulkEvaluationResponse): void {
@@ -325,8 +626,14 @@ export class FlagshipClientProvider implements Provider {
 		this.events.emit(ProviderEvents.Stale, { message });
 	}
 
+	/**
+	 * Returns to `READY` after a successful refresh. In public access that includes
+	 * leaving `ERROR`, which is never final there.
+	 */
 	private recover(): void {
-		if (this.currentStatus !== ProviderStatus.STALE) {
+		const recoverable =
+			this.currentStatus === ProviderStatus.STALE || (this.access === 'public' && this.currentStatus === ProviderStatus.ERROR);
+		if (!recoverable) {
 			return;
 		}
 		this.currentStatus = ProviderStatus.READY;
@@ -339,6 +646,7 @@ export class FlagshipClientProvider implements Provider {
 		clearTimeout(this.timer);
 		this.sse?.disconnect();
 		this.sse = undefined;
+		this.setDetectionStatus('none', false, 'credentials rejected');
 		this.events.emit(ProviderEvents.Error, { message, errorCode: ErrorCode.PROVIDER_FATAL });
 	}
 
@@ -346,7 +654,7 @@ export class FlagshipClientProvider implements Provider {
 	 * Evaluates every flag for the current context. `discover` is unconditional and
 	 * requests an event stream when none is open; `hint` forwards change-event
 	 * metadata; `revalidate` sends the stored `ETag`. Throws when the request fails,
-	 * with `PROVIDER_FATAL` on a 401 or 403.
+	 * with `PROVIDER_FATAL` on a 401 or 403 unless the provider has no credentials.
 	 */
 	private async fetchAll(
 		kind: RefreshKind,
@@ -354,9 +662,10 @@ export class FlagshipClientProvider implements Provider {
 		metadata?: RefetchMetadata,
 	): Promise<FlagshipBulkEvaluationResponse | 'not-modified'> {
 		if (Date.now() < this.blockedUntil) {
-			throw new Error('Flagship: bulk evaluation is rate limited until the Retry-After time');
+			throw new Error(RATE_LIMIT_BLOCK_MESSAGE);
 		}
-		const wantsStream = this.changeDetection === 'sse' && this.EventSourceImpl !== undefined && !this.sse?.active;
+		// The public endpoint has no streams and accepts no stream-discovery header.
+		const wantsStream = this.detection === 'sse' && this.access !== 'public' && this.EventSourceImpl !== undefined && !this.sse?.active;
 		const request: BulkFetchOptions =
 			kind === 'discover'
 				? { requestEventStream: wantsStream }
@@ -371,10 +680,39 @@ export class FlagshipClientProvider implements Provider {
 				this.blockedUntil = Date.now() + wait;
 			}
 			const message = error instanceof Error ? error.message : String(error);
-			if (this.logging) {
-				console.warn(`[Flagship] Failed to evaluate flags during ${phase}: ${message}`);
-			}
-			throw isAuthFailure(error) ? new ProviderFatalError(message) : error;
+			this.log('warn', `Failed to evaluate flags during ${phase}: ${message}`);
+			throw this.access !== 'public' && isAuthFailure(error) ? new ProviderFatalError(message) : error;
+		}
+	}
+
+	private initialDetectionStatus(): FlagshipChangeDetectionStatus {
+		const since = new Date();
+		if (this.detection !== 'sse') {
+			return { access: this.access, mode: this.detection, fallback: false, since };
+		}
+		if (this.access !== 'public') {
+			return { access: this.access, mode: 'none', fallback: false, reason: 'not initialized', since };
+		}
+		const polling = this.streamFallback === 'polling';
+		return { access: this.access, mode: polling ? 'polling' : 'none', fallback: polling, reason: 'no credentials', since };
+	}
+
+	private setDetectionStatus(mode: FlagshipChangeDetectionStatus['mode'], fallback: boolean, reason?: string): void {
+		const current = this.detectionStatus;
+		if (current.mode === mode && current.fallback === fallback && current.reason === reason) {
+			return;
+		}
+		this.detectionStatus = { access: this.access, mode, fallback, ...(reason === undefined ? null : { reason }), since: new Date() };
+	}
+
+	private interval(name: string, value: number | undefined): number | undefined {
+		return resolvePollInterval(value, () => this.log('warn', `${name} is below the 5 s minimum and was raised to 5000 ms`));
+	}
+
+	/** SDK-level console output, off unless `logging` is enabled. */
+	private log(level: 'debug' | 'info' | 'warn', message: string): void {
+		if (this.logging) {
+			console[level](`[Flagship] ${message}`);
 		}
 	}
 
@@ -382,7 +720,7 @@ export class FlagshipClientProvider implements Provider {
 		const cached = this.cache.get(flagKey);
 
 		if (!cached) {
-			const msg = `Flag "${flagKey}" was not returned by the bulk evaluation`;
+			const msg = this.access === 'public' ? PUBLIC_FLAG_NOT_FOUND_MESSAGE : `Flag "${flagKey}" was not returned by the bulk evaluation`;
 			if (this.logging) {
 				logger.warn(`[Flagship] ${msg}`);
 			}
@@ -493,6 +831,12 @@ function resolveRelativeEndpoint(options: FlagshipClientProviderOptions): Flagsh
 	}
 
 	return { ...options, endpoint: `${window.location.origin}${endpoint}` };
+}
+
+/** The initialization error for an app without public flags: not fatal, and it names the ways out. */
+function noPublicFlagsError(error: unknown): FlagshipError {
+	const cause = error instanceof FlagshipError ? error.cause : error;
+	return new FlagshipError(NO_PUBLIC_FLAGS_MESSAGE, FlagshipErrorCode.NETWORK_ERROR, cause, false);
 }
 
 function toCache(response: FlagshipBulkEvaluationResponse): Map<string, CachedFlag> {

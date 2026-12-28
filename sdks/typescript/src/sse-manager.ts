@@ -23,6 +23,15 @@ type Callbacks = {
 	 * credentials, so the provider must call `connect()` with the new descriptors.
 	 */
 	onReconnect: (reason: ReconnectReason, message: string) => Promise<string | undefined> | void;
+	/**
+	 * A stream failed or could not be re-established. `failures` counts consecutive
+	 * failures since a stream last opened, so 1 is a single drop. `status` is the HTTP
+	 * status of the failed connection when the `EventSource` implementation exposes it;
+	 * browsers do not.
+	 */
+	onDown?: (failures: number, status: number | undefined) => void;
+	/** A stream opened. */
+	onOpen?: () => void;
 };
 
 const DEFAULT_INACTIVITY_SECONDS = 120;
@@ -43,6 +52,8 @@ export class SseManager {
 	private retry?: ReturnType<typeof setTimeout>;
 	private reconnect?: ReturnType<typeof setTimeout>;
 	private reconnectAttempt = 0;
+	/** Consecutive stream failures since a stream last opened. */
+	private failures = 0;
 	private generation = 0;
 	private pending?: RefetchMetadata;
 	private visibility?: () => void;
@@ -101,9 +112,11 @@ export class SseManager {
 			source.addEventListener('open', () => {
 				if (this.sources.includes(source)) {
 					this.reconnectAttempt = 0;
+					this.failures = 0;
+					this.callbacks.onOpen?.();
 				}
 			});
-			source.addEventListener('error', () => {
+			source.addEventListener('error', (event) => {
 				if (!this.sources.includes(source)) {
 					return;
 				}
@@ -111,7 +124,7 @@ export class SseManager {
 					item.close();
 				}
 				this.sources = [];
-				this.recoverConnection('error', 'SSE connection interrupted');
+				this.recoverConnection('error', 'SSE connection interrupted', errorStatus(event));
 			});
 			this.sources.push(source);
 		}
@@ -209,9 +222,12 @@ export class SseManager {
 			});
 	}
 
-	private recoverConnection(reason: ReconnectReason, message: string): void {
+	private recoverConnection(reason: ReconnectReason, message: string, status?: number): void {
 		if (this.reconnect) {
 			return;
+		}
+		if (reason === 'error') {
+			this.callbacks.onDown?.(++this.failures, status);
 		}
 		if (this.retry) {
 			clearTimeout(this.retry);
@@ -300,6 +316,21 @@ export class SseManager {
 /** Exponential backoff from about 0.5 s to 30 s, with jitter. */
 function reconnectDelay(attempt: number): number {
 	return Math.min(30_000, 500 * 2 ** Math.min(attempt, 6)) * (0.75 + Math.random() * 0.5);
+}
+
+/** True when `streams` holds at least one stream this manager can connect to. */
+export function hasUsableStream(streams: Array<FlagshipEventStream> | undefined): streams is Array<FlagshipEventStream> {
+	return usableStreams(streams ?? []).length > 0;
+}
+
+/**
+ * HTTP status of a failed connection. The standard `EventSource` does not report one;
+ * common Node.js implementations set `status` or `code` on the error event.
+ */
+function errorStatus(event: Event): number | undefined {
+	const status: unknown = 'status' in event ? event.status : undefined;
+	const code: unknown = 'code' in event ? event.code : undefined;
+	return typeof status === 'number' ? status : typeof code === 'number' ? code : undefined;
 }
 
 function usableStreams(streams: Array<FlagshipEventStream>): Array<FlagshipEventStream> {

@@ -30,6 +30,8 @@ export type {
 	FlagshipClientProviderOptions,
 	FlagshipEvaluationResponse,
 	CachedFlag,
+	FlagshipAccessMode,
+	FlagshipChangeDetectionStatus,
 } from './index.js';
 
 // Export client provider

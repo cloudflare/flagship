@@ -26,6 +26,8 @@ export type {
 	FlagshipServerProviderOptions,
 	FlagshipCacheOptions,
 	FlagshipLocalEvaluationOptions,
+	FlagshipAccessMode,
+	FlagshipChangeDetectionStatus,
 } from './types.js';
 
 export { FlagshipError, FlagshipErrorCode, FLAGSHIP_DEFAULT_BASE_URL, isBindingOptions } from './types.js';

@@ -520,6 +520,7 @@ describe('FlagshipClientProvider', () => {
 		afterEach(() => {
 			vi.useRealTimers();
 			vi.unstubAllGlobals();
+			vi.restoreAllMocks();
 		});
 
 		it('applies the static-provider default timeout without overriding an explicit one', () => {
@@ -626,12 +627,12 @@ describe('FlagshipClientProvider', () => {
 				.mockResolvedValueOnce(bulk({ flags: [{ key: 'f', value: true, reason: 'DEFAULT', variant: 'on' }] }))
 				.mockResolvedValueOnce('not-modified');
 			withClient(fetchBulk);
-			const provider = new FlagshipClientProvider({ endpoint, pollInterval: 1000, changeDetection: 'polling' });
+			const provider = new FlagshipClientProvider({ endpoint, pollInterval: 5000, changeDetection: 'polling' });
 			const onChanged = vi.fn();
 			provider.events.addHandler(ProviderEvents.ConfigurationChanged, onChanged);
 			await provider.initialize({});
 
-			await vi.advanceTimersByTimeAsync(1000);
+			await vi.advanceTimersByTimeAsync(6000);
 
 			expect(fetchBulk).toHaveBeenLastCalledWith({}, { ifNoneMatch: '"e1"', requestEventStream: false });
 			expect(onChanged).not.toHaveBeenCalled();
@@ -683,12 +684,12 @@ describe('FlagshipClientProvider', () => {
 				.mockResolvedValueOnce(bulk())
 				.mockRejectedValueOnce(new FlagshipError('HTTP 401', FlagshipErrorCode.NETWORK_ERROR, { status: 401 }));
 			withClient(fetchBulk);
-			const provider = new FlagshipClientProvider({ endpoint, pollInterval: 1000 });
+			const provider = new FlagshipClientProvider({ endpoint, pollInterval: 5000, changeDetection: 'polling' });
 			const onError = vi.fn();
 			provider.events.addHandler(ProviderEvents.Error, onError);
 			await provider.initialize({});
 
-			await vi.advanceTimersByTimeAsync(10_000);
+			await vi.advanceTimersByTimeAsync(60_000);
 
 			expect(provider.status).toBe(ProviderStatus.FATAL);
 			expect(onError).toHaveBeenCalledWith(expect.objectContaining({ errorCode: ErrorCode.PROVIDER_FATAL }));
@@ -700,16 +701,17 @@ describe('FlagshipClientProvider', () => {
 			const limited = new FlagshipError(
 				'HTTP 429',
 				FlagshipErrorCode.NETWORK_ERROR,
-				new Response(null, { status: 429, headers: { 'Retry-After': '5' } }),
+				new Response(null, { status: 429, headers: { 'Retry-After': '20' } }),
 			);
 			const fetchBulk = vi.fn().mockResolvedValueOnce(bulk()).mockRejectedValueOnce(limited).mockResolvedValue('not-modified');
 			withClient(fetchBulk);
-			const provider = new FlagshipClientProvider({ endpoint, pollInterval: 1000 });
+			vi.spyOn(Math, 'random').mockReturnValue(0.5);
+			const provider = new FlagshipClientProvider({ endpoint, pollInterval: 5000, changeDetection: 'polling' });
 			await provider.initialize({});
 
-			await vi.advanceTimersByTimeAsync(1000);
+			await vi.advanceTimersByTimeAsync(5000);
 			expect(fetchBulk).toHaveBeenCalledTimes(2);
-			await vi.advanceTimersByTimeAsync(4000);
+			await vi.advanceTimersByTimeAsync(19_000);
 			expect(fetchBulk).toHaveBeenCalledTimes(2);
 			await vi.advanceTimersByTimeAsync(1000);
 			expect(fetchBulk).toHaveBeenCalledTimes(3);
@@ -880,24 +882,32 @@ describe('FlagshipClientProvider', () => {
 	});
 
 	describe('polling', () => {
-		const pollInterval = 1000;
+		const pollInterval = 5000;
+		const changeDetection = 'polling';
 		const flag = (variant: string): FlagshipBulkEvaluationResult => ({ key: 'f', value: variant === 'on', reason: 'DEFAULT', variant });
 
-		beforeEach(() => vi.useFakeTimers());
-		afterEach(() => vi.useRealTimers());
+		beforeEach(() => {
+			vi.useFakeTimers();
+			// Removes the ±10% jitter so polls land exactly on the interval.
+			vi.spyOn(Math, 'random').mockReturnValue(0.5);
+		});
+		afterEach(() => {
+			vi.useRealTimers();
+			vi.restoreAllMocks();
+		});
 
-		it('does not poll unless pollInterval is set', async () => {
+		it("does not poll with changeDetection: 'none'", async () => {
 			const evaluateAll = mockBulk([flag('on')]);
-			await new FlagshipClientProvider({ endpoint }).initialize({});
+			await new FlagshipClientProvider({ endpoint, pollInterval, changeDetection: 'none' }).initialize({});
 
-			await vi.advanceTimersByTimeAsync(10 * pollInterval);
+			await vi.advanceTimersByTimeAsync(100 * pollInterval);
 
 			expect(evaluateAll).toHaveBeenCalledTimes(1);
 		});
 
 		it('emits CONFIGURATION_CHANGED with the changed keys only when results differ', async () => {
 			const evaluateAll = mockBulk([flag('on')], [flag('on')], [flag('off')]);
-			const provider = new FlagshipClientProvider({ endpoint, pollInterval });
+			const provider = new FlagshipClientProvider({ endpoint, pollInterval, changeDetection });
 			const onChanged = vi.fn();
 			provider.events.addHandler(ProviderEvents.ConfigurationChanged, onChanged);
 			await provider.initialize({});
@@ -913,7 +923,7 @@ describe('FlagshipClientProvider', () => {
 
 		it('goes STALE once when refreshes fail, keeps serving the cache, and recovers to READY', async () => {
 			const evaluateAll = mockBulk([flag('on')], new Error('network'), new Error('network'), [flag('off')]);
-			const provider = new FlagshipClientProvider({ endpoint, pollInterval });
+			const provider = new FlagshipClientProvider({ endpoint, pollInterval, changeDetection });
 			const onStale = vi.fn();
 			const onReady = vi.fn();
 			provider.events.addHandler(ProviderEvents.Stale, onStale);
@@ -926,7 +936,8 @@ describe('FlagshipClientProvider', () => {
 			expect(onStale).toHaveBeenCalledWith(expect.objectContaining({ message: 'network' }));
 			expect(provider.resolveBooleanEvaluation('f', false, {}, noopLogger).value).toBe(true);
 
-			await vi.advanceTimersByTimeAsync(pollInterval);
+			// The second failure doubles the wait before the next poll.
+			await vi.advanceTimersByTimeAsync(2 * pollInterval);
 			expect(provider.status).toBe(ProviderStatus.READY);
 			expect(onReady).toHaveBeenCalledTimes(1);
 			expect(provider.resolveBooleanEvaluation('f', true, {}, noopLogger).value).toBe(false);
@@ -935,7 +946,7 @@ describe('FlagshipClientProvider', () => {
 
 		it('stops polling on close', async () => {
 			const evaluateAll = mockBulk([flag('on')]);
-			const provider = new FlagshipClientProvider({ endpoint, pollInterval });
+			const provider = new FlagshipClientProvider({ endpoint, pollInterval, changeDetection });
 			await provider.initialize({});
 
 			await provider.onClose();
@@ -946,7 +957,7 @@ describe('FlagshipClientProvider', () => {
 
 		it('polls with the context of the latest load', async () => {
 			const evaluateAll = mockBulk([flag('on')], [flag('on')], [flag('on')]);
-			const provider = new FlagshipClientProvider({ endpoint, pollInterval });
+			const provider = new FlagshipClientProvider({ endpoint, pollInterval, changeDetection });
 			await provider.initialize({ targetingKey: 'a' });
 			await provider.onContextChange({ targetingKey: 'a' }, { targetingKey: 'b' });
 

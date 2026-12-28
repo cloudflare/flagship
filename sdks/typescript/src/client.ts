@@ -129,8 +129,8 @@ export class FlagshipClient {
 	 * `ifNoneMatch` sends the stored bulk response `ETag` and resolves to
 	 * `'not-modified'` on a `304`. `flagConfigEtag` and `flagConfigLastModified`
 	 * carry metadata from a change event and are sent as query parameters, as
-	 * OFREP specifies. A `429` is not retried here, so callers can honor its
-	 * `Retry-After` header; read it with `retryAfterMs`.
+	 * OFREP specifies. A `429`, and a `503` with a `Retry-After` header, are not
+	 * retried here, so callers can honor the header; read it with `retryAfterMs`.
 	 *
 	 * @internal
 	 */
@@ -342,7 +342,8 @@ async function parseConditionalBulkResponse(response: Response): Promise<Flagshi
 	if (response.status === 304) {
 		return 'not-modified';
 	}
-	if (response.status === 429) {
+	// Not retried here, so the caller can wait for the time the server asked for.
+	if (response.status === 429 || (response.status === 503 && response.headers.get('retry-after'))) {
 		const error = await httpError(response);
 		throw new FlagshipError(error.message, error.code, response, false, error.errorCode);
 	}
@@ -350,16 +351,16 @@ async function parseConditionalBulkResponse(response: Response): Promise<Flagshi
 }
 
 /**
- * Milliseconds until a `429` response allows another request, from its
+ * Milliseconds until a `429` or `503` response allows another request, from its
  * `Retry-After` header (delay in seconds or an HTTP date). `undefined` when
- * `error` is not a rate-limit response or the header is absent or invalid.
+ * `error` is not such a response or the header is absent or invalid.
  *
  * @internal
  */
 export function retryAfterMs(error: unknown, now = Date.now()): number | undefined {
 	const response = error instanceof FlagshipError ? (error.cause as { status?: unknown; headers?: unknown } | undefined) : undefined;
 	if (
-		response?.status !== 429 ||
+		(response?.status !== 429 && response?.status !== 503) ||
 		typeof response.headers !== 'object' ||
 		response.headers === null ||
 		!('get' in response.headers) ||
@@ -404,8 +405,14 @@ async function parseDefinitionsResponse(response: Response): Promise<FlagshipDef
 	return { ...envelope, etag: response.headers.get('etag') ?? '' };
 }
 
-export function isAuthFailure(error: unknown): boolean {
+/** HTTP status of the response behind `error`, when it is an HTTP failure. */
+export function httpStatus(error: unknown): number | undefined {
 	const status = error instanceof FlagshipError ? (error.cause as { status?: unknown } | undefined)?.status : undefined;
+	return typeof status === 'number' ? status : undefined;
+}
+
+export function isAuthFailure(error: unknown): boolean {
+	const status = httpStatus(error);
 	return status === 401 || status === 403;
 }
 

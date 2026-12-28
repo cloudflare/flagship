@@ -1,0 +1,96 @@
+import { FLAGSHIP_DEFAULT_BASE_URL } from './types.js';
+import type { FlagshipAccessMode, FlagshipProviderOptions } from './types.js';
+
+/** Polling intervals below this are raised to it. */
+export const MIN_POLL_INTERVAL_MS = 5000;
+/** Default stream-fallback polling interval with credentials or through a proxy. */
+export const DEFAULT_FALLBACK_POLL_INTERVAL_MS = 60_000;
+/** Default polling interval without credentials. */
+export const DEFAULT_PUBLIC_POLL_INTERVAL_MS = 30_000;
+
+export const PUBLIC_FLAG_NOT_FOUND_MESSAGE =
+	'Flag not found, or not public. This provider has no credentials, so it can only evaluate public flags.';
+
+/**
+ * Derives the access mode from configuration. It is fixed for the lifetime of a provider.
+ *
+ * - `endpoint`, `ofrepBaseUrl` or a custom `fetch`: `'proxied'`. The URL is used as given,
+ *   because a backend proxy or service binding may add credentials the SDK cannot see.
+ * - `appId` + `accountId` with `authToken` or an `Authorization` header: `'authenticated'`.
+ * - `appId` + `accountId` with neither: `'public'`.
+ */
+export function resolveAccessMode(
+	options: FlagshipProviderOptions & { ofrepBaseUrl?: string; headers?: Record<string, string> },
+): FlagshipAccessMode {
+	if (options.endpoint || options.ofrepBaseUrl !== undefined || options.fetch) {
+		return 'proxied';
+	}
+	if (options.authToken || hasAuthorization(options.headers) || hasAuthorization(options.fetchOptions?.headers)) {
+		return 'authenticated';
+	}
+	return 'public';
+}
+
+function hasAuthorization(headers: HeadersInit | undefined): boolean {
+	return headers !== undefined && new Headers(headers).has('Authorization');
+}
+
+/**
+ * Rewrites `appId` + `accountId` options to the public evaluation routes:
+ * `…/apps/{appId}/public/evaluate` and `…/apps/{appId}/public/ofrep/v1/evaluate/flags`.
+ *
+ * Public routes take no credentials and, in browsers, allow only the `Content-Type` and
+ * `If-None-Match` request headers. Configured headers are therefore dropped, request bodies
+ * are sent as `text/plain` so they need no CORS preflight, and cookies are omitted by default.
+ * Options without both `appId` and `accountId` are returned unchanged, so the client reports
+ * the missing field.
+ */
+export function toPublicOptions<T extends FlagshipProviderOptions>(options: T): T {
+	const { appId, accountId, baseUrl } = options;
+	if (!appId || !accountId) {
+		return options;
+	}
+	const base = (baseUrl || FLAGSHIP_DEFAULT_BASE_URL).replace(/\/+$/, '');
+	return {
+		...options,
+		appId: undefined,
+		baseUrl: undefined,
+		authToken: undefined,
+		endpoint: `${base}/client/v4/accounts/${encodeURIComponent(accountId)}/flagship/apps/${encodeURIComponent(appId)}/public/evaluate`,
+		fetchOptions: {
+			...options.fetchOptions,
+			credentials: options.fetchOptions?.credentials ?? 'omit',
+			headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+		},
+	};
+}
+
+/** True when public mode will drop request headers the caller configured. */
+export function hasCustomHeaders(options: FlagshipProviderOptions & { headers?: Record<string, string> }): boolean {
+	return [...new Headers(options.headers).keys(), ...new Headers(options.fetchOptions?.headers).keys()].length > 0;
+}
+
+/**
+ * Normalizes a polling interval option. Unset, non-finite and non-positive values resolve to
+ * `undefined`; values under the minimum are raised to it and reported through `onRaised`.
+ */
+export function resolvePollInterval(value: number | undefined, onRaised: () => void): number | undefined {
+	if (value === undefined || !Number.isFinite(value) || value <= 0) {
+		return undefined;
+	}
+	if (value < MIN_POLL_INTERVAL_MS) {
+		onRaised();
+		return MIN_POLL_INTERVAL_MS;
+	}
+	return value;
+}
+
+/** Spreads a delay by ±10% so clients that started together do not poll together. */
+export function withJitter(delay: number): number {
+	return delay * (0.9 + Math.random() * 0.2);
+}
+
+/** Formats milliseconds as seconds for log and event messages, e.g. `30 s`. */
+export function formatSeconds(ms: number): string {
+	return `${Math.round(ms / 100) / 10} s`;
+}

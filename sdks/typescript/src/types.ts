@@ -66,6 +66,12 @@ export interface FlagshipProviderOptions {
 	 * the explicit header takes precedence and `authToken` is ignored for
 	 * that header slot.
 	 *
+	 * A provider given `appId` and `accountId` with neither `authToken` nor an
+	 * `Authorization` header has no credentials: it evaluates through the public
+	 * endpoint, which serves only flags marked public, and sends no configured
+	 * headers. This does not apply with `endpoint` or a custom `fetch`, which are
+	 * used as given.
+	 *
 	 * @example
 	 * { appId: 'app-abc123', accountId: 'my-account', authToken: 'my-secret-token' }
 	 */
@@ -181,26 +187,46 @@ export interface FlagshipClientProviderOptions extends FlagshipProviderOptions {
 	 */
 	headers?: Record<string, string>;
 	/**
-	 * Milliseconds between timer-based re-evaluations of every flag for the
-	 * current context. Emits `PROVIDER_CONFIGURATION_CHANGED` when results
-	 * change. Defaults to `0`, which disables timer polling.
+	 * Milliseconds between polls with `changeDetection: 'polling'`. Each poll
+	 * re-evaluates every flag for the current context and emits
+	 * `PROVIDER_CONFIGURATION_CHANGED` when results change. Values under 5000 are
+	 * raised to 5000. When unset, `'polling'` uses `fallbackPollInterval`.
 	 *
-	 * In `'sse'` mode, polling runs only while no event stream is connected.
+	 * Ignored with `changeDetection: 'sse'`, where `fallbackPollInterval` applies
+	 * while no stream is available.
 	 */
 	pollInterval?: number;
 	/**
 	 * How the provider detects configuration changes after initialization.
 	 *
 	 * - `'sse'` (default): connect to event streams advertised by the server and
-	 *   refresh when notified. Without a stream, the provider refreshes when the
-	 *   page becomes visible and polls only if `pollInterval` is set.
-	 * - `'polling'`: ignore event streams; refresh when the page becomes visible
-	 *   and every `pollInterval` milliseconds.
+	 *   refresh when notified. While no stream is working, fall back as
+	 *   `streamFallback` says. Without credentials there is never a stream, so
+	 *   the fallback is always active.
+	 * - `'polling'`: never open a stream; poll every `pollInterval` milliseconds.
 	 * - `'none'`: refresh only on `initialize()` and context changes.
+	 *
+	 * With credentials every poll goes to the authenticated endpoint; without,
+	 * to the public endpoint, which returns public flags only.
 	 *
 	 * @default 'sse'
 	 */
 	changeDetection?: 'sse' | 'polling' | 'none';
+	/**
+	 * What a `changeDetection: 'sse'` provider does while it has no working
+	 * event stream: `'polling'` re-evaluates every `fallbackPollInterval`
+	 * milliseconds until a stream opens; `'none'` waits for a stream.
+	 *
+	 * @default 'polling'
+	 */
+	streamFallback?: 'polling' | 'none';
+	/**
+	 * Milliseconds between polls while the stream fallback is active. Values
+	 * under 5000 are raised to 5000.
+	 *
+	 * @default 60_000 with credentials or a custom endpoint, 30_000 without credentials
+	 */
+	fallbackPollInterval?: number;
 	/** `EventSource` implementation. Defaults to `globalThis.EventSource`. */
 	eventSource?: typeof EventSource;
 	/**
@@ -208,6 +234,29 @@ export interface FlagshipClientProviderOptions extends FlagshipProviderOptions {
 	 * Overrides the server's `inactivityDelaySec`; the default is 120.
 	 */
 	inactivityDelaySec?: number;
+}
+
+/**
+ * Which endpoint a provider talks to, derived once from its configuration.
+ *
+ * - `'authenticated'`: `appId` + `accountId` with `authToken` or an `Authorization` header. Every flag.
+ * - `'public'`: `appId` + `accountId` without credentials. Public flags only, no event streams.
+ * - `'proxied'`: `endpoint`, `ofrepBaseUrl` or a custom `fetch`. The URL is used as given and the
+ *   provider behaves as authenticated, because a proxy may add credentials the SDK cannot see.
+ */
+export type FlagshipAccessMode = 'authenticated' | 'public' | 'proxied';
+
+/** How a provider currently learns about configuration changes. See `provider.changeDetection`. */
+export interface FlagshipChangeDetectionStatus {
+	access: FlagshipAccessMode;
+	/** `'stream'`: an event stream; `'polling'`: periodic refreshes; `'none'`: no background refresh. */
+	mode: 'stream' | 'polling' | 'none';
+	/** True while polling stands in for an event stream, including the always-on fallback without credentials. */
+	fallback: boolean;
+	/** Why there is no event stream, e.g. `'no credentials'` or `'no event stream advertised'`. */
+	reason?: string;
+	/** When the provider entered this state. */
+	since: Date;
 }
 
 export interface FlagshipEventStream {

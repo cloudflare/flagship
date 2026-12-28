@@ -192,9 +192,16 @@ func (c *FlagshipClient) openStream(ctx context.Context, address string) (*http.
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			return nil, nil, newError(ErrorCodeBadRequest, "configuration stream authorization failed", resp.StatusCode, nil)
 		}
-		return nil, nil, fmt.Errorf("configuration stream returned HTTP %d", resp.StatusCode)
+		return nil, nil, &streamStatusError{status: resp.StatusCode}
 	}
 	return resp, cancel, nil
+}
+
+// streamStatusError is a stream connection refused with an HTTP status.
+type streamStatusError struct{ status int }
+
+func (e *streamStatusError) Error() string {
+	return fmt.Sprintf("configuration stream returned HTTP %d", e.status)
 }
 
 func readConfigurationEvents(body io.Reader, onHint func(configurationHint) error) error {
@@ -283,7 +290,9 @@ func (p *ServerProvider) configurationEventsLoop(ctx context.Context, epoch uint
 					pending = nil
 					connectedBefore = true
 					delay = streamReconnectBaseDelay
+					p.setStreamStatus(true)
 					err = p.consumeHints(ctx, epoch, response, &pending)
+					p.setStreamStatus(false)
 				} else {
 					if !isTransientRefreshError(refreshErr) {
 						pending = nil

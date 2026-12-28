@@ -1,0 +1,12 @@
+---
+'@cloudflare/flagship-go': minor
+---
+
+Add polling as an alternative and fallback to event streams, and evaluation without credentials.
+
+- **Access mode.** `AppID` plus `AccountID` without `AuthToken`, an `Authorization` header, or a `HeadersFactory` now selects public access: requests go to the public endpoint with no credentials and see only flags marked public. `Endpoint`, `OFREPBaseURL`, or an `HTTPClient` without credentials select proxied access, which uses the URL as given and behaves as authenticated. No option combination is rejected because of the access mode.
+- **Stream fallback.** `ClientProvider` with `ChangeDetectionSSE` polls every `FallbackPollInterval` (60 seconds, or 30 seconds without credentials) while it has no working stream, and stops when a stream opens. `StreamFallback: flagship.StreamFallbackNone` waits for streams instead. Without credentials the fallback is always active.
+- **Polling.** `PollInterval` and `FallbackPollInterval` have a 5-second minimum. Polls have ±10% jitter, honor `Retry-After` on `429` and `503`, and back off exponentially up to 5 minutes after other failures. A `400` stops polling until `Identify`. A poll emits `PROVIDER_CONFIGURATION_CHANGED` only when a flag's evaluation changed.
+- **No public flags.** Without credentials a `401` is never fatal: the provider reports an error, serves `FLAG_NOT_FOUND`, and keeps polling so a flag made public later is picked up without a restart.
+- **`ServerProvider` without credentials** evaluates through the public single-flag endpoint. `LocalEvaluation` and `ConfigurationEvents` are ignored with a warning, because flag definitions and event streams are never public.
+- **Observability.** `ChangeDetection()` on both providers reports the access mode, the current mode (`stream`, `polling`, or `none`), whether polling is a fallback, the reason, and since when. `FlagshipClient.Access()` reports the access mode.

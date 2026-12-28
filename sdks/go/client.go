@@ -18,6 +18,7 @@ import (
 type FlagshipClient struct {
 	endpoint            string
 	definitionsEndpoint string
+	access              AccessMode
 	httpClient          *http.Client
 	timeout             time.Duration
 	retries             int
@@ -77,9 +78,17 @@ func NewClient(options Options) (*FlagshipClient, error) {
 		httpClient = http.DefaultClient
 	}
 
+	access := resolveAccess(options)
+	definitionsEndpoint := tryResolveDefinitionsEndpoint(options)
+	if access == AccessPublic {
+		// Flag definitions are never public.
+		definitionsEndpoint = ""
+	}
+
 	return &FlagshipClient{
 		endpoint:            endpoint,
-		definitionsEndpoint: tryResolveDefinitionsEndpoint(options),
+		definitionsEndpoint: definitionsEndpoint,
+		access:              access,
 		httpClient:          httpClient,
 		timeout:             timeout,
 		retries:             retries,
@@ -88,6 +97,13 @@ func NewClient(options Options) (*FlagshipClient, error) {
 		headers:             cloneHeader(options.Headers),
 		headersFactory:      options.HeadersFactory,
 	}, nil
+}
+
+// Access returns the client's access mode. Without credentials, a client built
+// from AppID and AccountID is public: it calls the public endpoint, which only
+// evaluates flags marked public.
+func (c *FlagshipClient) Access() AccessMode {
+	return c.access
 }
 
 // Endpoint returns the resolved evaluation endpoint.
@@ -287,11 +303,17 @@ func resolveEndpoint(options Options) (string, error) {
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
 
+	// Without credentials only the public routes answer.
+	route := "evaluate"
+	if resolveAccess(options) == AccessPublic {
+		route = "public/evaluate"
+	}
 	resolved := fmt.Sprintf(
-		"%s/client/v4/accounts/%s/flagship/apps/%s/evaluate",
+		"%s/client/v4/accounts/%s/flagship/apps/%s/%s",
 		baseURL,
 		url.PathEscape(options.AccountID),
 		url.PathEscape(options.AppID),
+		route,
 	)
 
 	u, err := url.Parse(resolved)

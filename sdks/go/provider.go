@@ -36,6 +36,9 @@ type ServerProvider struct {
 	refreshInterval     time.Duration
 	logging             bool
 	logger              Logger
+	access              AccessMode
+	statusMu            sync.Mutex
+	status              ChangeDetectionStatus
 
 	// Local-evaluation lifecycle state.
 	//
@@ -94,7 +97,25 @@ func NewProvider(options Options) (*ServerProvider, error) {
 	if err != nil {
 		return nil, err
 	}
-	if options.ConfigurationEvents && !localEvaluation {
+	logger := resolveLogger(options.Logger)
+	configurationEvents := options.ConfigurationEvents
+	if client.access == AccessPublic {
+		// The context arrives with each evaluation, so there is nothing to poll:
+		// every evaluation calls the public single-flag endpoint and is current.
+		logger.InfoContext(context.Background(), "Flagship: No credentials configured: evaluating public flags only. Pass AuthToken to evaluate every flag.")
+		if localEvaluation {
+			// Flag definitions are never public, so there is nothing to evaluate
+			// locally. Rejecting the options would make the access mode a
+			// configuration error, so evaluate public flags over HTTP instead.
+			logger.WarnContext(context.Background(), "Flagship: LocalEvaluation needs credentials to download flag definitions. Without them, each evaluation calls the public endpoint instead.")
+			localEvaluation = false
+		}
+		if configurationEvents {
+			logger.WarnContext(context.Background(), "Flagship: ConfigurationEvents needs credentials, because event streams are not public. It is ignored.")
+			configurationEvents = false
+		}
+	}
+	if configurationEvents && !localEvaluation {
 		if _, err := client.bulkEndpoint(); err != nil {
 			return nil, err
 		}
@@ -111,13 +132,15 @@ func NewProvider(options Options) (*ServerProvider, error) {
 		cache:               cache,
 		accountID:           options.AccountID,
 		localEvaluation:     localEvaluation,
-		configurationEvents: options.ConfigurationEvents,
+		configurationEvents: configurationEvents,
 		refreshInterval:     refreshInterval,
 		logging:             options.Logging,
-		logger:              resolveLogger(options.Logger),
+		logger:              logger,
+		access:              client.access,
 		events:              make(chan openfeature.Event, 16),
 	}
 	provider.etag.Store("")
+	provider.setStreamStatus(false)
 	return provider, nil
 }
 
@@ -138,6 +161,44 @@ func (p *ServerProvider) Hooks() []openfeature.Hook {
 
 func (p *ServerProvider) EventChannel() <-chan openfeature.Event {
 	return p.events
+}
+
+// ChangeDetection reports the access mode and how the provider currently sees
+// changes. HTTP evaluation asks the server on every evaluation, so its mode is
+// "none" unless ConfigurationEvents holds a stream open. Local evaluation polls
+// definitions every RefreshInterval, with or without a stream; while a
+// requested stream is down, that polling is reported as the fallback. Without
+// credentials every evaluation calls the public endpoint and no change
+// detection applies.
+func (p *ServerProvider) ChangeDetection() ChangeDetectionStatus {
+	p.statusMu.Lock()
+	defer p.statusMu.Unlock()
+	return p.status
+}
+
+// setStreamStatus records whether the configuration stream is connected.
+func (p *ServerProvider) setStreamStatus(connected bool) {
+	status := ChangeDetectionStatus{Access: p.access, Mode: ChangeDetectionModeNone}
+	switch {
+	case p.access == AccessPublic:
+		status.Reason = reasonNoCredentials
+	case p.configurationEvents && connected:
+		status.Mode = ChangeDetectionModeStream
+	case p.localEvaluation:
+		status.Mode = ChangeDetectionModePolling
+		if p.configurationEvents {
+			status.Fallback, status.Reason = true, reasonStreamDown
+		}
+	case p.configurationEvents:
+		status.Reason = reasonStreamDown
+	}
+	p.statusMu.Lock()
+	defer p.statusMu.Unlock()
+	if !p.status.Since.IsZero() && p.status.Mode == status.Mode && p.status.Fallback == status.Fallback && p.status.Reason == status.Reason {
+		return
+	}
+	status.Since = time.Now()
+	p.status = status
 }
 
 // Init initializes the provider without a cancellation-aware context.
@@ -452,9 +513,22 @@ func resolveTyped[T any](
 		if p.logging {
 			p.logger.ErrorContext(ctx, "Flagship flag evaluation failed", "flag", flag, "error", err)
 		}
+		resolution := resolutionError(err)
+		if p.access == AccessPublic {
+			// The public endpoint answers 404 for a flag that is missing or not
+			// public, and 401 for an app with no public flags at all.
+			if flagshipErr, ok := asFlagshipError(err); ok {
+				switch flagshipErr.StatusCode {
+				case http.StatusNotFound:
+					resolution = openfeature.NewFlagNotFoundResolutionError(publicFlagNotFoundMessage)
+				case http.StatusUnauthorized, http.StatusForbidden:
+					resolution = openfeature.NewFlagNotFoundResolutionError(publicNoFlagsMessage)
+				}
+			}
+		}
 		return defaultValue, openfeature.ProviderResolutionDetail{
 			Reason:          openfeature.ErrorReason,
-			ResolutionError: resolutionError(err),
+			ResolutionError: resolution,
 			FlagMetadata:    openfeature.FlagMetadata{},
 		}
 	}

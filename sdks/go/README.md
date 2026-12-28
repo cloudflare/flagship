@@ -61,7 +61,7 @@ func main() {
 
 ## Configuration
 
-`flagship.NewProvider` and `flagship.NewClient` accept either `AppID` plus `AccountID` or a full `Endpoint` URL.
+`flagship.NewProvider` and `flagship.NewClient` accept either `AppID` plus `AccountID` or a full `Endpoint` URL. Credentials are optional: without them the SDK evaluates only flags marked public. See [Change detection](#change-detection).
 
 ```go
 provider, err := flagship.NewProvider(flagship.Options{
@@ -187,11 +187,133 @@ The OpenFeature Go SDK doesn't notify providers when the evaluation context chan
 | `ChangeDetectionPolling`       | Ignores event streams and refreshes every `PollInterval`.                         |
 | `ChangeDetectionNone`          | Refreshes only on initialization and `Identify`.                                  |
 
-`PollInterval` defaults to `0`, which disables timer polling, as [OFREP ADR-0010](https://github.com/open-feature/protocol/blob/main/service/adrs/0010-disable-default-polling-for-static-context-providers.md) specifies. In SSE mode, a positive interval polls only while no stream is connected. Change events forward `etag` and `lastModified` to the refresh request; other refreshes revalidate with the stored response `ETag`. A `429` pauses requests until its `Retry-After` time, and a `401` or `403` emits a `PROVIDER_FATAL` error and stops background refreshes.
+With `ChangeDetectionSSE`, the provider polls every `FallbackPollInterval` while it has no working stream, and stops when a stream opens. See [Change detection](#change-detection) for the fallback, polling, and what a provider without credentials sees. `PollInterval` defaults to `0`, which disables timer polling for `ChangeDetectionPolling`, as [OFREP ADR-0010](https://github.com/open-feature/protocol/blob/main/service/adrs/0010-disable-default-polling-for-static-context-providers.md) specifies. Change events forward `etag` and `lastModified` to the refresh request; other refreshes revalidate with the stored response `ETag`. A `429` pauses requests until its `Retry-After` time. With credentials, a `401` or `403` emits a `PROVIDER_FATAL` error and stops background refreshes.
 
 If your application has an inactive state, call `Pause` when it becomes inactive and `Resume` when it becomes active. Streams close after the inactivity delay (`InactivityDelay`, else the server's `inactivityDelaySec`, else 120 seconds); `Resume` then refetches unconditionally and reconnects.
 
 To use any OFREP-compatible server, set `OFREPBaseURL` (the URL up to, but not including, `/ofrep`) and `Headers` instead of `AppID` or `Endpoint`. The default request timeout is 10 seconds.
+
+## Change detection
+
+A provider learns about flag changes over an event stream, by polling, or not at all. Which endpoint it talks to depends only on its **access mode**, which is fixed when the provider is constructed:
+
+| Options                                                                                               | Access mode     | What it means                                                                                                         |
+| ----------------------------------------------------------------------------------------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `AppID` + `AccountID` with `AuthToken`, an `Authorization` header in `Headers`, or a `HeadersFactory` | `authenticated` | Every flag is visible. Event streams are available.                                                                   |
+| `AppID` + `AccountID` with none of those                                                              | `public`        | Requests go to the public endpoint with no credentials. Only flags marked public are visible, and changes are polled. |
+| `Endpoint`, `OFREPBaseURL`, or an `HTTPClient` without credentials                                    | `proxied`       | The URL is used as given, because a proxy or transport may add credentials. The provider behaves as authenticated.    |
+
+No option selects the endpoint, and no combination of options is rejected because of the access mode. A `HeadersFactory` counts as credentials without being called.
+
+`ClientProvider` has these options:
+
+| Option                 | Values                                                                | Default                                          | Meaning                                                                                               |
+| ---------------------- | --------------------------------------------------------------------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| `ChangeDetection`      | `ChangeDetectionSSE`, `ChangeDetectionPolling`, `ChangeDetectionNone` | `ChangeDetectionSSE`                             | Streams with the stream fallback, polling every `PollInterval`, or no background refresh.             |
+| `PollInterval`         | `time.Duration`                                                       | `0`; without credentials, `FallbackPollInterval` | Interval for `ChangeDetectionPolling`. Values below 5 seconds are raised to 5 seconds with a warning. |
+| `StreamFallback`       | `StreamFallbackPolling`, `StreamFallbackNone`                         | `StreamFallbackPolling`                          | What `ChangeDetectionSSE` does while it has no working stream: poll, or wait.                         |
+| `FallbackPollInterval` | `time.Duration`                                                       | 60 seconds; 30 seconds without credentials       | Interval while the stream fallback is active. Same 5-second minimum.                                  |
+
+Every poll sends `If-None-Match`, so an unchanged poll is a `304`, and each interval has ±10% jitter. The cache is updated before `PROVIDER_CONFIGURATION_CHANGED` fires with the keys whose evaluation changed. With `ChangeDetectionSSE`, a `PollInterval` is used as `FallbackPollInterval` when the latter is unset, as it was before `FallbackPollInterval` existed, and ignored otherwise.
+
+### No credentials
+
+```go
+provider, err := flagship.NewClientProvider(flagship.ClientProviderOptions{
+    AppID:     "your-app-id",
+    AccountID: "your-account-id",
+})
+```
+
+Streams need credentials, so the stream fallback is active from the start: the provider polls the public endpoint every `FallbackPollInterval` (30 seconds). It logs this once at construction. `StreamFallback: flagship.StreamFallbackNone` turns the polling off, and `ChangeDetection: flagship.ChangeDetectionPolling` with `PollInterval` sets an explicit interval.
+
+A flag that isn't public resolves to the default value with `FLAG_NOT_FOUND`. A flag becomes public when it is marked public in Flagship, which exposes its evaluated value and metadata, never its rules.
+
+| Response                                            | Event                          | What the provider does                                                                                                                                                                         |
+| --------------------------------------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `429`, or `503` with `Retry-After`                  | `PROVIDER_STALE`               | Keeps serving the cache and waits for `Retry-After`. `PROVIDER_READY` on the next success.                                                                                                     |
+| `503` without `Retry-After`, network error, timeout | `PROVIDER_STALE`               | Backs off exponentially from the polling interval, up to 5 minutes.                                                                                                                            |
+| `401` at initialization                             | Non-fatal initialization error | The app has no public flags, or doesn't exist. Evaluations return `FLAG_NOT_FOUND`. Polls at 5× the interval (at least 2 minutes), so a flag made public later is picked up without a restart. |
+| `401` after a success                               | `PROVIDER_ERROR`               | Clears the cache, because its flags are no longer public, and keeps polling as above.                                                                                                          |
+| `400`                                               | `PROVIDER_ERROR`               | Stops polling until `Identify` supplies another context.                                                                                                                                       |
+
+A provider without credentials never reports `PROVIDER_FATAL`. Clients behind one NAT or CDN share the public endpoint's per-address rate limit, so keep the interval at 30 seconds or more for applications with many users.
+
+### Fallback while streams are unavailable
+
+```go
+// Poll less often while streams are down.
+flagship.ClientProviderOptions{AppID: appID, AccountID: accountID, AuthToken: token, FallbackPollInterval: 2 * time.Minute}
+
+// Wait for streams without polling.
+flagship.ClientProviderOptions{AppID: appID, AccountID: accountID, AuthToken: token, StreamFallback: flagship.StreamFallbackNone}
+```
+
+A provider with credentials and `ChangeDetectionSSE` polls the authenticated endpoint every `FallbackPollInterval` (60 seconds) while it has no working stream. It never polls the public endpoint. The fallback starts at once when the server advertises no stream or a stream connection returns `429`, and after the second consecutive failed connection otherwise, so one dropped connection that reconnects straight away never polls.
+
+During the fallback the stream keeps reconnecting with its usual backoff, and every poll also asks for a stream. When a stream opens, polling stops. The provider logs once when the fallback starts and once when streams resume. Failed polls report `PROVIDER_STALE`, honor `Retry-After`, back off, and recover; a `401` or `403` is fatal.
+
+### Polling instead of streams
+
+```go
+// Every flag, polled.
+flagship.ClientProviderOptions{AppID: appID, AccountID: accountID, AuthToken: token, ChangeDetection: flagship.ChangeDetectionPolling, PollInterval: 30 * time.Second}
+
+// Public flags only, polled.
+flagship.ClientProviderOptions{AppID: appID, AccountID: accountID, ChangeDetection: flagship.ChangeDetectionPolling, PollInterval: 30 * time.Second}
+```
+
+The provider polls every `PollInterval` and never opens a stream. Credentials decide what is polled.
+
+`ServerProvider` receives its context with each evaluation, so there is nothing to poll. Without credentials every evaluation calls the public single-flag endpoint and is current; flags that aren't public return `FLAG_NOT_FOUND`. `LocalEvaluation` and `ConfigurationEvents` need credentials, because flag definitions and event streams are never public. Without credentials they are ignored with a warning, and flags are evaluated through the public endpoint.
+
+### Through a proxy
+
+```go
+provider, err := flagship.NewClientProvider(flagship.ClientProviderOptions{
+    OFREPBaseURL: "https://app.example.com/api/flagship",
+})
+```
+
+A backend that holds the credential can forward `<OFREPBaseURL>/ofrep/v1/...` to `https://api.cloudflare.com/client/v4/accounts/<account-id>/flagship/apps/<app-id>/ofrep/v1/...` and add its token. The SDK can't see whether a proxy adds credentials, so `OFREPBaseURL`, `Endpoint`, and an `HTTPClient` without credentials always select proxied access: streams when a response advertises them, and polling the same URL every `FallbackPollInterval` (60 seconds) otherwise. The provider connects to the advertised stream URL directly, not through the proxy. If the URL is a public route, no stream is ever advertised and the provider polls it every 60 seconds; set `FallbackPollInterval` to change that.
+
+The provider can only stream if the proxy passes stream discovery through. If no response advertises a stream, the provider logs one warning and keeps polling.
+
+| The proxy must                                                                        | Otherwise                                                     |
+| ------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Forward the `Flagship-Event-Stream` request header                                    | No stream is advertised; the provider polls                   |
+| Forward the `Origin` header of browser clients                                        | No stream is advertised for browser requests                  |
+| Forward `If-None-Match`, and return `ETag` and `304` unchanged                        | Every poll returns a full body                                |
+| Forward the query string, including `flagConfigEtag`                                  | A refetch after a change can return a cached previous version |
+| Return the response body unchanged, including `eventStreams` and `metadata.version`   | No stream, or refetch hints that don't match                  |
+| Not cache responses that contain `eventStreams`, which carry a short-lived credential | Clients get expired stream URLs                               |
+| Keep the token on the server, and authorize the caller before forwarding              | Anyone who can reach the proxy can evaluate every flag        |
+
+### What each setup sees
+
+| Setup                                                | Private flags | Public flags | Latency of a change                                |
+| ---------------------------------------------------- | ------------- | ------------ | -------------------------------------------------- |
+| Credentials, streams                                 | Yes           | Yes          | About 1 second                                     |
+| Credentials, streams, fallback active                | Yes           | Yes          | Up to `FallbackPollInterval`                       |
+| Credentials, polling                                 | Yes           | Yes          | Up to `PollInterval`                               |
+| No credentials (default or `ChangeDetectionPolling`) | No            | Yes          | Up to the polling interval (30 seconds by default) |
+| Through a proxy, streams                             | Yes           | Yes          | About 1 second                                     |
+| Through a proxy, fallback active                     | Yes           | Yes          | Up to `FallbackPollInterval`                       |
+
+### Checking the current mode
+
+`ChangeDetection()` on either provider reports the access mode and how changes are seen right now, so an application can show "live" or "refreshing every 60 s" and spot a provider that is in public mode by mistake:
+
+```go
+status := provider.ChangeDetection()
+// status.Access   flagship.AccessAuthenticated, AccessPublic, or AccessProxied
+// status.Mode     flagship.ChangeDetectionModeStream, ChangeDetectionModePolling, or ChangeDetectionModeNone
+// status.Fallback true while polling stands in for a stream, including without credentials
+// status.Reason   for example "no credentials" or "stream capacity reached"
+// status.Since    when the mode last changed
+```
+
+Public mode, lost and resumed real-time updates, and raised intervals are each logged once to `Logger` (`slog.Default()` when unset), whether or not `Logging` is enabled. Polls are logged only when they fail and `Logging` is enabled.
 
 ## Response Caching
 

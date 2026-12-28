@@ -30,7 +30,8 @@ type ChangeDetection string
 
 const (
 	// ChangeDetectionSSE connects to event streams the server advertises and
-	// refreshes when notified. Timer polling runs only while no stream is connected.
+	// refreshes when notified. While there is no working stream, the provider
+	// follows StreamFallback. Without credentials there is never a stream.
 	ChangeDetectionSSE ChangeDetection = "sse"
 	// ChangeDetectionPolling ignores event streams and refreshes every PollInterval.
 	ChangeDetectionPolling ChangeDetection = "polling"
@@ -57,6 +58,13 @@ var streamReconnectBaseDelay = 500 * time.Millisecond
 //
 // Provide one of AppID plus AccountID, Endpoint (ending in /evaluate), or
 // OFREPBaseURL (any OFREP server, up to but not including /ofrep).
+//
+// The options also fix the provider's AccessMode. AppID plus AccountID with
+// AuthToken, an Authorization entry in Headers, or a HeadersFactory is
+// authenticated. AppID plus AccountID without any of those is public: requests
+// go to the public endpoint, only flags marked public are visible, and changes
+// are polled. Endpoint, OFREPBaseURL, or an HTTPClient without credentials is
+// proxied: the URL is used as given and the provider behaves as authenticated.
 type ClientProviderOptions struct {
 	AppID        string
 	AccountID    string
@@ -76,8 +84,19 @@ type ClientProviderOptions struct {
 
 	// ChangeDetection defaults to ChangeDetectionSSE.
 	ChangeDetection ChangeDetection
-	// PollInterval enables timer polling when greater than 0. Defaults to 0.
+	// PollInterval is the interval for ChangeDetectionPolling. Values below 5
+	// seconds are raised to 5 seconds. It defaults to 0, which disables timer
+	// polling, except without credentials, where it defaults to
+	// FallbackPollInterval. With ChangeDetectionSSE it is used as
+	// FallbackPollInterval when that is unset, and ignored otherwise.
 	PollInterval time.Duration
+	// StreamFallback selects what ChangeDetectionSSE does while there is no
+	// working stream. Defaults to StreamFallbackPolling.
+	StreamFallback StreamFallback
+	// FallbackPollInterval is the polling interval while the stream fallback is
+	// active. Defaults to 60 seconds, or 30 seconds without credentials. Values
+	// below 5 seconds are raised to 5 seconds.
+	FallbackPollInterval time.Duration
 	// InactivityDelay overrides the server's inactivityDelaySec for Pause.
 	InactivityDelay time.Duration
 
@@ -96,14 +115,18 @@ type ClientProviderOptions struct {
 // in sync. An evaluation whose non-empty context differs from the provider's
 // context returns INVALID_CONTEXT instead of another context's cached values.
 type ClientProvider struct {
-	client          *FlagshipClient
-	hooks           []openfeature.Hook
-	changeDetection ChangeDetection
-	pollInterval    time.Duration
-	inactivity      time.Duration
-	logging         bool
-	logger          Logger
-	events          chan openfeature.Event
+	client           *FlagshipClient
+	hooks            []openfeature.Hook
+	access           AccessMode
+	changeDetection  ChangeDetection
+	streamFallback   StreamFallback
+	pollInterval     time.Duration
+	fallbackInterval time.Duration
+	pollWake         chan struct{}
+	inactivity       time.Duration
+	logging          bool
+	logger           Logger
+	events           chan openfeature.Event
 
 	snapshot  atomic.Pointer[bulkSnapshot]
 	refreshMu sync.Mutex
@@ -116,8 +139,21 @@ type ClientProvider struct {
 	session      *streamSession
 	pauseTimer   *time.Timer
 	blockedUntil time.Time
-	stale        bool
-	fatal        bool
+	// blockedStatus is the status (429 or 503) that set blockedUntil.
+	blockedStatus int
+	stale         bool
+	fatal         bool
+	// status is what ChangeDetection reports.
+	status ChangeDetectionStatus
+	// fallbackReason is set while an SSE provider has no working stream.
+	fallbackReason string
+	// streamed records that a stream has connected at least once.
+	streamed    bool
+	proxyWarned bool
+	// noPublicFlags is set while a public app answers 401.
+	noPublicFlags bool
+	// badContext is set once the server rejects the context with a 400.
+	badContext bool
 }
 
 type bulkFlag struct {
@@ -158,9 +194,35 @@ type bulkRequest struct {
 	requestEventStream     bool
 }
 
-type rateLimitError struct{ retryAfter time.Duration }
+// rateLimitError is a 429, or a 503 that carries Retry-After. Neither is
+// retried at once; the provider waits for retryAfter when it is set.
+type rateLimitError struct {
+	status     int
+	retryAfter time.Duration
+	// deferred marks a request that was not sent because an earlier
+	// Retry-After has not elapsed.
+	deferred bool
+}
 
-func (e *rateLimitError) Error() string { return "bulk evaluation was rate limited (HTTP 429)" }
+func (e *rateLimitError) Error() string {
+	if e.status == http.StatusServiceUnavailable {
+		return "bulk evaluation is unavailable (HTTP 503)"
+	}
+	return "bulk evaluation was rate limited (HTTP 429)"
+}
+
+// staleMessage is the PROVIDER_STALE message for a response with Retry-After.
+func (e *rateLimitError) staleMessage(access AccessMode) string {
+	seconds := retryAfterSeconds(e.retryAfter)
+	switch {
+	case e.status != http.StatusServiceUnavailable:
+		return fmt.Sprintf("Rate limited; retrying in %d s", seconds)
+	case access == AccessPublic:
+		return fmt.Sprintf("Public evaluation is disabled for this app; retrying in %d s", seconds)
+	default:
+		return fmt.Sprintf("Service unavailable; retrying in %d s", seconds)
+	}
+}
 
 // NewClientProvider constructs an OFREP static-context provider.
 func NewClientProvider(options ClientProviderOptions) (*ClientProvider, error) {
@@ -173,6 +235,16 @@ func NewClientProvider(options ClientProviderOptions) (*ClientProvider, error) {
 	}
 	if options.PollInterval < 0 {
 		return nil, fmt.Errorf("Flagship: PollInterval must not be negative")
+	}
+	if options.FallbackPollInterval < 0 {
+		return nil, fmt.Errorf("Flagship: FallbackPollInterval must not be negative")
+	}
+	streamFallback := options.StreamFallback
+	if streamFallback == "" {
+		streamFallback = StreamFallbackPolling
+	}
+	if streamFallback != StreamFallbackPolling && streamFallback != StreamFallbackNone {
+		return nil, fmt.Errorf(`Flagship: StreamFallback must be "polling" or "none"`)
 	}
 	endpoint := options.Endpoint
 	if options.OFREPBaseURL != "" {
@@ -203,16 +275,65 @@ func NewClientProvider(options ClientProviderOptions) (*ClientProvider, error) {
 	if _, err := client.bulkEndpoint(); err != nil {
 		return nil, fmt.Errorf(`Flagship: the static-context provider requires an endpoint ending in "/evaluate"`)
 	}
-	return &ClientProvider{
-		client:          client,
-		hooks:           append([]openfeature.Hook(nil), options.Hooks...),
-		changeDetection: changeDetection,
-		pollInterval:    options.PollInterval,
-		inactivity:      options.InactivityDelay,
-		logging:         options.Logging,
-		logger:          resolveLogger(options.Logger),
-		events:          make(chan openfeature.Event, 16),
-	}, nil
+	logger := resolveLogger(options.Logger)
+	debug := func(message string) {
+		if options.Logging {
+			logger.DebugContext(context.Background(), "Flagship: "+message)
+		}
+	}
+	access := client.access
+	pollInterval := clampPollInterval(logger, "PollInterval", options.PollInterval)
+	fallbackInterval := clampPollInterval(logger, "FallbackPollInterval", options.FallbackPollInterval)
+	if fallbackInterval == 0 {
+		switch {
+		case changeDetection == ChangeDetectionSSE && pollInterval > 0:
+			// Before FallbackPollInterval existed, PollInterval set this interval.
+			fallbackInterval = pollInterval
+			debug("PollInterval applies to ChangeDetectionPolling; using it as FallbackPollInterval")
+		case access == AccessPublic:
+			fallbackInterval = defaultPublicPollInterval
+		default:
+			fallbackInterval = defaultFallbackPollInterval
+		}
+	} else if changeDetection == ChangeDetectionSSE && pollInterval > 0 {
+		debug("PollInterval is ignored with ChangeDetectionSSE; FallbackPollInterval sets the fallback interval")
+	}
+	if changeDetection == ChangeDetectionPolling && pollInterval == 0 && access == AccessPublic {
+		// Without credentials polling is the only way to see changes.
+		pollInterval = fallbackInterval
+	}
+	if changeDetection != ChangeDetectionSSE && (options.StreamFallback != "" || options.FallbackPollInterval > 0) {
+		debug("StreamFallback and FallbackPollInterval apply only to ChangeDetectionSSE and are ignored")
+	}
+	if changeDetection == ChangeDetectionNone && options.PollInterval > 0 {
+		debug("PollInterval is ignored with ChangeDetectionNone")
+	}
+	if access == AccessPublic {
+		background := "with no background refresh"
+		switch {
+		case changeDetection == ChangeDetectionSSE && streamFallback == StreamFallbackPolling:
+			background = fmt.Sprintf("and polling for changes every %s instead of streaming", formatInterval(fallbackInterval))
+		case changeDetection == ChangeDetectionPolling:
+			background = fmt.Sprintf("and polling for changes every %s", formatInterval(pollInterval))
+		}
+		logger.InfoContext(context.Background(), fmt.Sprintf("Flagship: No credentials configured: evaluating public flags only, %s. Pass AuthToken to evaluate every flag and stream changes.", background))
+	}
+	provider := &ClientProvider{
+		client:           client,
+		hooks:            append([]openfeature.Hook(nil), options.Hooks...),
+		access:           access,
+		changeDetection:  changeDetection,
+		streamFallback:   streamFallback,
+		pollInterval:     pollInterval,
+		fallbackInterval: fallbackInterval,
+		pollWake:         make(chan struct{}, 1),
+		inactivity:       options.InactivityDelay,
+		logging:          options.Logging,
+		logger:           logger,
+		events:           make(chan openfeature.Event, 16),
+	}
+	provider.setStatusLocked(ChangeDetectionModeNone, false, reasonNotInitialized)
+	return provider, nil
 }
 
 // Metadata returns the provider metadata required by OpenFeature.
@@ -234,7 +355,9 @@ func (p *ClientProvider) Init(evalCtx openfeature.EvaluationContext) error {
 }
 
 // InitWithContext evaluates every flag for evalCtx and starts change detection.
-// A 401 or 403 returns a PROVIDER_FATAL initialization error.
+// A 401 or 403 returns a PROVIDER_FATAL initialization error, except without
+// credentials: there it means the app has no public flags, the error is not
+// fatal, and the provider keeps polling for a flag that is made public later.
 func (p *ClientProvider) InitWithContext(ctx context.Context, evalCtx openfeature.EvaluationContext) error {
 	return p.load(ctx, evalCtx, true)
 }
@@ -254,7 +377,9 @@ func (p *ClientProvider) ShutdownWithContext(context.Context) error {
 	p.stopBackground()
 	p.snapshot.Store(nil)
 	p.mu.Lock()
-	p.stale, p.fatal = false, false
+	p.stale, p.fatal, p.noPublicFlags, p.badContext = false, false, false, false
+	p.fallbackReason = ""
+	p.setStatusLocked(ChangeDetectionModeNone, false, reasonNotInitialized)
 	p.mu.Unlock()
 	return nil
 }
@@ -344,6 +469,9 @@ func resolveCached[T any](p *ClientProvider, flag string, defaultValue T, flatCt
 	}
 	entry, ok := snap.flags[flag]
 	if !ok {
+		if p.access == AccessPublic {
+			return failed(openfeature.NewFlagNotFoundResolutionError(publicFlagNotFoundMessage))
+		}
 		return failed(openfeature.NewFlagNotFoundResolutionError(fmt.Sprintf("Flag %q was not returned by the bulk evaluation", flag)))
 	}
 	if entry.ErrorCode != "" {
@@ -391,7 +519,9 @@ func (p *ClientProvider) load(ctx context.Context, evalCtx openfeature.Evaluatio
 	p.epoch++
 	epoch := p.epoch
 	p.evalCtx = evalCtx
-	p.stale, p.fatal = false, false
+	p.stale, p.fatal, p.noPublicFlags, p.badContext = false, false, false, false
+	p.fallbackReason = ""
+	p.setStatusLocked(ChangeDetectionModeNone, false, reasonNotInitialized)
 	p.mu.Unlock()
 
 	result, err := p.fetch(ctx, refreshDiscover, configurationHint{})
@@ -401,6 +531,25 @@ func (p *ClientProvider) load(ctx context.Context, evalCtx openfeature.Evaluatio
 	if err != nil {
 		if p.logging {
 			p.logger.WarnContext(ctx, "Flagship bulk evaluation failed", "initial", initial, "error", err)
+		}
+		if isAuthError(err) && p.access == AccessPublic {
+			// The app has no public flags yet, or does not exist. Nothing a user
+			// does later should need a restart, so serve an empty cache
+			// (FLAG_NOT_FOUND) and keep polling.
+			empty, snapErr := newBulkSnapshot(evalCtx, &bulkEvaluation{flags: map[string]bulkFlag{}, raw: map[string]string{}})
+			if snapErr != nil {
+				return snapErr
+			}
+			p.mu.Lock()
+			if epoch == p.epoch {
+				p.snapshot.Store(empty)
+				p.noPublicFlags = true
+				background, cancel := context.WithCancel(context.Background())
+				p.cancel = cancel
+				p.startBackgroundLocked(background, epoch, nil)
+			}
+			p.mu.Unlock()
+			return errors.New(publicNoFlagsMessage)
 		}
 		if isAuthError(err) {
 			return &openfeature.ProviderInitError{ErrorCode: openfeature.ProviderFatalCode, Message: err.Error()}
@@ -420,22 +569,19 @@ func (p *ClientProvider) load(ctx context.Context, evalCtx openfeature.Evaluatio
 	p.snapshot.Store(snap)
 	background, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
-	if p.changeDetection == ChangeDetectionSSE && len(streamURLs(result.streams, p.bulkURL())) > 0 {
-		p.startSessionLocked(background, epoch, result.streams)
-	}
-	if p.changeDetection != ChangeDetectionNone && p.pollInterval > 0 {
-		p.wg.Add(1)
-		go p.pollLoop(background, epoch)
-	}
+	fallbackReason := p.startBackgroundLocked(background, epoch, result.streams)
 	p.mu.Unlock()
+	if fallbackReason != "" {
+		p.enterFallback(epoch, fallbackReason)
+	}
 	if !initial {
-		p.emitChanged(previous, snap, false)
+		p.emitChanged(previous, snap, false, true)
 	}
 	return nil
 }
 
 func (p *ClientProvider) startSessionLocked(ctx context.Context, epoch uint64, descriptors []eventStreamDescriptor) {
-	session := &streamSession{provider: p, epoch: epoch, descriptors: descriptors, wake: make(chan struct{}, 1)}
+	session := &streamSession{provider: p, epoch: epoch, descriptors: descriptors, wake: make(chan struct{}, 1), kick: make(chan struct{}, 1)}
 	session.delay.Store(int64(streamInactivityDelay(descriptors)))
 	p.session = session
 	p.wg.Add(1)
@@ -443,6 +589,17 @@ func (p *ClientProvider) startSessionLocked(ctx context.Context, epoch uint64, d
 		defer p.wg.Done()
 		session.run(ctx)
 	}()
+}
+
+// endSession detaches a session that is about to exit on its own.
+func (p *ClientProvider) endSession(session *streamSession) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.session != session {
+		return false
+	}
+	p.session = nil
+	return true
 }
 
 func (p *ClientProvider) stopBackground() {
@@ -461,58 +618,39 @@ func (p *ClientProvider) stopBackground() {
 	p.wg.Wait()
 }
 
-func (p *ClientProvider) pollLoop(ctx context.Context, epoch uint64) {
-	defer p.wg.Done()
-	ticker := time.NewTicker(p.pollInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-		p.mu.Lock()
-		session, fatal := p.session, p.fatal
-		p.mu.Unlock()
-		if fatal {
-			return
-		}
-		if p.changeDetection == ChangeDetectionSSE && session != nil && session.connected.Load() {
-			continue
-		}
-		_, _ = p.refresh(ctx, epoch, refreshRevalidate, configurationHint{}, false)
-	}
-}
-
 // fetch issues one bulk request: refreshDiscover is unconditional and requests
 // event streams (forwarding the metadata of a still-pending event, if any),
 // refreshHint forwards event metadata, and refreshRevalidate sends the stored
 // ETag. A nil result means 304 Not Modified.
 func (p *ClientProvider) fetch(ctx context.Context, kind refreshKind, hint configurationHint) (*bulkEvaluation, error) {
 	p.mu.Lock()
-	blockedUntil, evalCtx, session := p.blockedUntil, p.evalCtx, p.session
+	blockedUntil, blockedStatus, evalCtx, session := p.blockedUntil, p.blockedStatus, p.evalCtx, p.session
 	p.mu.Unlock()
 	if wait := time.Until(blockedUntil); wait > 0 {
-		return nil, &rateLimitError{retryAfter: wait}
+		return nil, &rateLimitError{status: blockedStatus, retryAfter: wait, deferred: true}
 	}
 	var etag string
 	if snap := p.snapshot.Load(); snap != nil {
 		etag = snap.etag
 	}
+	// Only a provider that can stream asks for event streams. The public
+	// endpoint has none, so the discovery header is never sent to it.
+	streams := p.changeDetection == ChangeDetectionSSE && p.access != AccessPublic
 	request := bulkRequest{}
 	switch kind {
 	case refreshDiscover:
-		request = bulkRequest{flagConfigEtag: hint.ETag, flagConfigLastModified: hint.lastModified(), requestEventStream: p.changeDetection == ChangeDetectionSSE}
+		request = bulkRequest{flagConfigEtag: hint.ETag, flagConfigLastModified: hint.lastModified(), requestEventStream: streams}
 	case refreshHint:
 		request = bulkRequest{ifNoneMatch: etag, flagConfigEtag: hint.ETag, flagConfigLastModified: hint.lastModified()}
 	case refreshRevalidate:
-		request = bulkRequest{ifNoneMatch: etag, requestEventStream: p.changeDetection == ChangeDetectionSSE && (session == nil || !session.connected.Load())}
+		// A poll without a connected stream doubles as stream discovery.
+		request = bulkRequest{ifNoneMatch: etag, requestEventStream: streams && (session == nil || !session.connected.Load())}
 	}
 	result, err := p.client.fetchBulk(ctx, flattenContext(evalCtx), request)
 	var limited *rateLimitError
-	if errors.As(err, &limited) && limited.retryAfter > 0 {
+	if errors.As(err, &limited) && limited.retryAfter > 0 && !limited.deferred {
 		p.mu.Lock()
-		p.blockedUntil = time.Now().Add(limited.retryAfter)
+		p.blockedUntil, p.blockedStatus = time.Now().Add(limited.retryAfter), limited.status
 		p.mu.Unlock()
 	}
 	return result, err
@@ -534,11 +672,7 @@ func (p *ClientProvider) refresh(ctx context.Context, epoch uint64, kind refresh
 		if !p.current(epoch) || ctx.Err() != nil {
 			return nil, errRefreshSuperseded
 		}
-		if isAuthError(err) {
-			p.fail(err.Error())
-		} else {
-			p.markStale(err.Error())
-		}
+		p.handleRefreshError(err)
 		return nil, err
 	}
 	p.mu.Lock()
@@ -561,14 +695,21 @@ func (p *ClientProvider) refresh(ctx context.Context, epoch uint64, kind refresh
 	}
 	p.recover()
 	if result != nil {
-		p.emitChanged(previous, current, notification)
+		// A poll reports only flags whose evaluation changed. A refetch for an
+		// event or a reconnect also reports a new configuration version.
+		p.emitChanged(previous, current, notification, kind != refreshRevalidate)
 		p.mu.Lock()
-		if p.changeDetection == ChangeDetectionSSE && p.session == nil && p.cancel != nil && epoch == p.epoch &&
+		if p.changeDetection == ChangeDetectionSSE && p.access != AccessPublic && p.cancel != nil && epoch == p.epoch &&
 			len(streamURLs(result.streams, p.bulkURL())) > 0 {
-			background, cancel := context.WithCancel(context.Background())
-			previousCancel := p.cancel
-			p.cancel = func() { previousCancel(); cancel() }
-			p.startSessionLocked(background, epoch, result.streams)
+			if p.session == nil {
+				background, cancel := context.WithCancel(context.Background())
+				previousCancel := p.cancel
+				p.cancel = func() { previousCancel(); cancel() }
+				p.startSessionLocked(background, epoch, result.streams)
+			} else if kind == refreshRevalidate && !p.session.connected.Load() {
+				// A poll found a stream while the session is backing off: connect at once.
+				p.session.offer(result.streams)
+			}
 		}
 		p.mu.Unlock()
 	}
@@ -581,7 +722,7 @@ func (p *ClientProvider) current(epoch uint64) bool {
 	return epoch == p.epoch && !p.fatal
 }
 
-func (p *ClientProvider) emitChanged(previous, current *bulkSnapshot, force bool) {
+func (p *ClientProvider) emitChanged(previous, current *bulkSnapshot, force, versionCounts bool) {
 	if current == nil {
 		return
 	}
@@ -603,7 +744,7 @@ func (p *ClientProvider) emitChanged(previous, current *bulkSnapshot, force bool
 		}
 	}
 	sort.Strings(changed)
-	versionChanged := previous != nil && current.version != "" && current.version != previous.version
+	versionChanged := versionCounts && previous != nil && current.version != "" && current.version != previous.version
 	if force || len(changed) > 0 || versionChanged {
 		p.emit(openfeature.ProviderConfigChange, openfeature.ProviderEventDetails{FlagChanges: changed})
 	}
@@ -622,11 +763,70 @@ func (p *ClientProvider) markStale(message string) {
 	}
 }
 
+// handleRefreshError reports a failed refresh to the application.
+func (p *ClientProvider) handleRefreshError(err error) {
+	var limited *rateLimitError
+	switch {
+	case isAuthError(err) && p.access == AccessPublic:
+		p.publicFlagsGone()
+	case isAuthError(err):
+		p.fail(err.Error())
+	case isBadRequestError(err):
+		p.rejectContext(err.Error())
+	case errors.As(err, &limited) && limited.retryAfter > 0:
+		p.markStale(limited.staleMessage(p.access))
+	default:
+		p.markStale(err.Error())
+	}
+}
+
+// publicFlagsGone handles a 401 from the public endpoint after initialization:
+// the app has no public flags any more. The cache is cleared, because its
+// flags are no longer public, and polling continues at a longer interval.
+func (p *ClientProvider) publicFlagsGone() {
+	p.mu.Lock()
+	first := !p.noPublicFlags
+	p.noPublicFlags = true
+	p.stale = false
+	evalCtx := p.evalCtx
+	p.mu.Unlock()
+	if !first {
+		return
+	}
+	if empty, err := newBulkSnapshot(evalCtx, &bulkEvaluation{flags: map[string]bulkFlag{}, raw: map[string]string{}}); err == nil {
+		p.snapshot.Store(empty)
+	}
+	if p.logging {
+		p.logger.WarnContext(context.Background(), "Flagship: "+publicFlagsGoneMessage)
+	}
+	p.emit(openfeature.ProviderError, openfeature.ProviderEventDetails{Message: publicFlagsGoneMessage})
+}
+
+// rejectContext handles a 400: the server rejected the evaluation context, so
+// refreshing again is pointless until Identify supplies another one.
+func (p *ClientProvider) rejectContext(message string) {
+	p.mu.Lock()
+	first := !p.badContext
+	p.badContext = true
+	p.mu.Unlock()
+	if !first {
+		return
+	}
+	if p.logging {
+		p.logger.WarnContext(context.Background(), "Flagship refresh was rejected; not retrying until the context changes", "error", message)
+	}
+	p.emit(openfeature.ProviderError, openfeature.ProviderEventDetails{Message: message, ErrorCode: openfeature.InvalidContextCode})
+}
+
 func (p *ClientProvider) recover() {
 	p.mu.Lock()
-	notify := p.stale
-	p.stale = false
+	notify := p.stale || p.noPublicFlags || p.badContext
+	p.stale, p.noPublicFlags, p.badContext = false, false, false
 	p.mu.Unlock()
+	if notify {
+		// The polling schedule depends on the flags just cleared.
+		p.wakePoller()
+	}
 	if notify {
 		p.emit(openfeature.ProviderReady, openfeature.ProviderEventDetails{})
 	}
@@ -640,6 +840,8 @@ func (p *ClientProvider) fail(message string) {
 		p.cancel()
 	}
 	p.session = nil
+	p.fallbackReason = ""
+	p.setStatusLocked(ChangeDetectionModeNone, false, reasonFatal)
 	p.mu.Unlock()
 	p.emit(openfeature.ProviderError, openfeature.ProviderEventDetails{Message: message, ErrorCode: openfeature.ProviderFatalCode})
 }
@@ -666,13 +868,35 @@ type streamSession struct {
 	// pending is a change event whose refetch has not succeeded yet. Only the
 	// session goroutine touches it. It outlives a dropped connection so the
 	// rediscovery refetch carries the same hint.
-	pending    *configurationHint
-	connected  atomic.Bool
-	suspended  atomic.Bool
-	delay      atomic.Int64
-	wake       chan struct{}
+	pending   *configurationHint
+	connected atomic.Bool
+	suspended atomic.Bool
+	delay     atomic.Int64
+	wake      chan struct{}
+	// kick ends a reconnect backoff early when a fallback poll found a stream.
+	kick       chan struct{}
 	mu         sync.Mutex
 	stopListen context.CancelFunc
+	offered    []eventStreamDescriptor
+}
+
+// offer hands the session stream descriptors from a fallback poll.
+func (s *streamSession) offer(descriptors []eventStreamDescriptor) {
+	s.mu.Lock()
+	s.offered = descriptors
+	s.mu.Unlock()
+	select {
+	case s.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (s *streamSession) takeOffered() []eventStreamDescriptor {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	offered := s.offered
+	s.offered = nil
+	return offered
 }
 
 func (s *streamSession) inactivityDelay() time.Duration { return time.Duration(s.delay.Load()) }
@@ -699,6 +923,8 @@ func (s *streamSession) run(ctx context.Context) {
 	p := s.provider
 	delay := streamReconnectBaseDelay
 	descriptors := s.descriptors
+	// failures counts consecutive attempts that did not open every stream.
+	failures := 0
 	for ctx.Err() == nil && p.current(s.epoch) {
 		if s.suspended.Load() {
 			select {
@@ -708,7 +934,8 @@ func (s *streamSession) run(ctx context.Context) {
 			}
 			continue
 		}
-		if descriptors == nil {
+		discovered := descriptors != nil
+		if !discovered {
 			// The rediscovery refetch doubles as the catch-up refetch OFREP requires after reconnecting.
 			hint := configurationHint{}
 			if s.pending != nil {
@@ -716,7 +943,7 @@ func (s *streamSession) run(ctx context.Context) {
 			}
 			result, err := p.refresh(ctx, s.epoch, refreshDiscover, hint, false)
 			if err == nil && result != nil {
-				descriptors = result.streams
+				descriptors, discovered = result.streams, true
 			}
 			if err == nil || !isTransientRefreshError(err) {
 				s.pending = nil
@@ -727,23 +954,62 @@ func (s *streamSession) run(ctx context.Context) {
 			s.delay.Store(int64(delay))
 		}
 		descriptors = nil
-		if len(urls) > 0 && s.listen(ctx, urls) {
+		if discovered && len(urls) == 0 && p.streamFallback == StreamFallbackPolling && p.endSession(s) {
+			// The server stopped advertising a stream. Fallback polls double as
+			// discovery and start a new session once one is advertised again.
+			p.enterFallback(s.epoch, reasonNoStream)
+			return
+		}
+		connected, capacity := false, false
+		if len(urls) > 0 {
+			connected, capacity = s.listen(ctx, urls)
+		}
+		if connected {
 			delay = streamReconnectBaseDelay
+			failures = 0
+			// Descriptors offered while this connection was opening are spent.
+			s.takeOffered()
+			select {
+			case <-s.kick:
+			default:
+			}
 		}
 		if ctx.Err() != nil || s.suspended.Load() {
 			continue
 		}
-		p.markStale("configuration stream interrupted")
-		wait := delay/2 + time.Duration(rand.Int63n(int64(delay)+1))
-		if sleepWithContext(ctx, wait) != nil {
+		if !connected {
+			// A full stream (429) starts the fallback at once. Other failures
+			// start it on the second in a row, so one dropped connection that
+			// reconnects straight away never polls.
+			failures++
+			if capacity {
+				p.enterFallback(s.epoch, reasonStreamCapacity)
+			} else if failures >= 2 {
+				p.enterFallback(s.epoch, reasonStreamDown)
+			}
+		}
+		if !p.fallbackPolling() {
+			// While fallback polls keep the cache current, they decide staleness.
+			p.markStale("configuration stream interrupted")
+		}
+		wait := time.NewTimer(delay/2 + time.Duration(rand.Int63n(int64(delay)+1)))
+		select {
+		case <-ctx.Done():
+			wait.Stop()
 			return
+		case <-wait.C:
+		case <-s.kick:
+			wait.Stop()
+			descriptors = s.takeOffered()
 		}
 		delay = min(maxStreamReconnectDelay, delay*2)
 	}
 }
 
-// listen holds every stream until one ends and reports whether all connected.
-func (s *streamSession) listen(parent context.Context, urls []string) bool {
+// listen holds every stream until one ends. connected reports whether all of
+// them opened; capacity reports a 429 from a stream, which means the app's
+// subscriber capacity or the stream rate limit is exhausted.
+func (s *streamSession) listen(parent context.Context, urls []string) (connected, capacity bool) {
 	ctx, cancel := context.WithCancel(parent)
 	s.mu.Lock()
 	s.stopListen = cancel
@@ -753,6 +1019,7 @@ func (s *streamSession) listen(parent context.Context, urls []string) bool {
 	hints := make(chan configurationHint, 16)
 	closed := make(chan struct{}, len(urls))
 	var open atomic.Int32
+	var full atomic.Bool
 	var readers sync.WaitGroup
 	for _, address := range urls {
 		readers.Add(1)
@@ -761,12 +1028,17 @@ func (s *streamSession) listen(parent context.Context, urls []string) bool {
 			defer func() { closed <- struct{}{} }()
 			response, stop, err := s.provider.client.openStream(ctx, address)
 			if err != nil {
+				var status *streamStatusError
+				if errors.As(err, &status) && status.status == http.StatusTooManyRequests {
+					full.Store(true)
+				}
 				return
 			}
 			defer stop()
 			defer response.Body.Close()
 			if int(open.Add(1)) == len(urls) {
 				s.connected.Store(true)
+				s.provider.streamConnected(s.epoch)
 			}
 			_ = readConfigurationEvents(response.Body, func(hint configurationHint) error {
 				select {
@@ -788,10 +1060,15 @@ func (s *streamSession) listen(parent context.Context, urls []string) bool {
 	retry.Stop()
 	defer retry.Stop()
 	attempt := 0
+	if s.pending != nil {
+		// A stream found by a fallback poll opens without a rediscovery
+		// refetch, so an event that was pending is refetched here.
+		retry.Reset(0)
+	}
 	for {
 		select {
 		case <-ctx.Done():
-			return int(open.Load()) == len(urls)
+			return int(open.Load()) == len(urls), full.Load()
 		case <-closed:
 			// An event read just before the stream ended is still owed a refetch.
 			for {
@@ -801,7 +1078,7 @@ func (s *streamSession) listen(parent context.Context, urls []string) bool {
 					continue
 				default:
 				}
-				return int(open.Load()) == len(urls)
+				return int(open.Load()) == len(urls), full.Load()
 			}
 		case hint := <-hints:
 			// Coalesce bursts, including one change announced on several streams.
@@ -881,7 +1158,7 @@ func (c *FlagshipClient) fetchBulk(ctx context.Context, flatCtx openfeature.Flat
 	}
 	u.RawQuery = query.Encode()
 	built := evaluationRequest{method: http.MethodPost, url: u.String(), body: body}
-	if request.requestEventStream {
+	if request.requestEventStream && c.access != AccessPublic {
 		built.extraHeaders = http.Header{"Flagship-Event-Stream": []string{"sse"}}
 	}
 	return fetchWithRetry(ctx, c, built, request.ifNoneMatch, parseBulkEvaluation)
@@ -892,13 +1169,21 @@ func parseBulkEvaluation(resp *http.Response) (*bulkEvaluation, error) {
 	case resp.StatusCode == http.StatusNotModified:
 		return nil, nil
 	case resp.StatusCode == http.StatusTooManyRequests:
-		return nil, &rateLimitError{retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())}
+		return nil, &rateLimitError{status: resp.StatusCode, retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())}
+	case resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("Retry-After") != "":
+		// With Retry-After a 503 is deliberate, such as public evaluation being
+		// switched off: wait as told instead of retrying at once.
+		if wait := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); wait > 0 {
+			return nil, &rateLimitError{status: resp.StatusCode, retryAfter: wait}
+		}
+		return nil, newError(ErrorCodeNetwork, "bulk evaluation returned HTTP 503", resp.StatusCode, nil)
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return nil, newError(ErrorCodeBadRequest, fmt.Sprintf("bulk evaluation returned HTTP %d", resp.StatusCode), resp.StatusCode, nil)
 	case resp.StatusCode == http.StatusNotFound:
 		return nil, newError(ErrorCodeFlagNotFound, "bulk evaluation returned HTTP 404", resp.StatusCode, nil)
 	case resp.StatusCode == http.StatusBadRequest:
-		return nil, newError(ErrorCodeBadRequest, "bulk evaluation returned HTTP 400", resp.StatusCode, nil)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return nil, newError(ErrorCodeBadRequest, errorDetail(body, "bulk evaluation returned HTTP 400"), resp.StatusCode, nil)
 	case resp.StatusCode != http.StatusOK:
 		return nil, newError(ErrorCodeNetwork, fmt.Sprintf("bulk evaluation returned HTTP %d", resp.StatusCode), resp.StatusCode, nil)
 	}

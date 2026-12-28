@@ -5,7 +5,7 @@ import type { Logger } from '@openfeature/server-sdk';
 import { ErrorCode } from '@openfeature/server-sdk';
 import { FlagshipClient, resolveDefinitionsEndpoint } from '../src/client.js';
 import { evaluateFlag, FlagConfigError, murmurhash3 } from '../src/local/evaluate.js';
-import type { EvalFlag } from '../src/local/evaluate.js';
+import type { EvalFlag, EvaluationContext, Operator } from '../src/local/evaluate.js';
 import { FlagshipServerProvider } from '../src/server-provider.js';
 
 const __dirname = import.meta.dirname;
@@ -39,6 +39,157 @@ describe('local evaluation engine — JS edge cases', () => {
 			rules: [{ conditions: [{ attribute: 'v', operator: 'greater_than', value: 1 }], serve_variation: 'hit' }],
 		};
 		expect(evaluateFlag(flagDef, { v: Infinity }, 'acct')).toMatchObject({ reason: 'TARGETING_MATCH', value: 'hit' });
+	});
+});
+
+describe('local evaluation engine — condition case_sensitive', () => {
+	type Cond = Record<string, unknown>;
+	const flagWith = (conditions: Array<Cond>, rule: Record<string, unknown> = {}): EvalFlag =>
+		({
+			key: 'cs',
+			enabled: true,
+			default_variation: 'none',
+			variations: { none: 'none', hit: 'hit' },
+			rules: [{ conditions, serve_variation: 'hit', ...rule }],
+		}) as EvalFlag;
+	const cond = (operator: string, value: unknown, caseSensitive?: unknown, attribute = 'v') =>
+		caseSensitive === undefined ? { attribute, operator, value } : { attribute, operator, value, case_sensitive: caseSensitive };
+	const run = (flagDef: EvalFlag, context: unknown) => evaluateFlag(flagDef, context as EvaluationContext, 'acct').variant;
+
+	it('matches case-insensitively only when the condition sets case_sensitive to false', () => {
+		expect(run(flagWith([cond('equals', 'Pro', false)]), { v: 'PRO' })).toBe('hit');
+		expect(run(flagWith([cond('equals', 'Pro', true)]), { v: 'PRO' })).toBe('none');
+		expect(run(flagWith([cond('equals', 'Pro')]), { v: 'PRO' })).toBe('none');
+	});
+
+	it.each(['false', 0, null, 'no', {}, []])('treats non-boolean case_sensitive %j as case-sensitive without throwing', (bad) => {
+		expect(run(flagWith([cond('equals', 'Pro', bad)]), { v: 'PRO' })).toBe('none');
+		expect(run(flagWith([cond('equals', 'Pro', bad)]), { v: 'Pro' })).toBe('hit');
+	});
+
+	it('ignores a rule-level case_sensitive', () => {
+		for (const ruleLevel of [false, true]) {
+			expect(run(flagWith([cond('equals', 'Pro')], { case_sensitive: ruleLevel }), { v: 'PRO' })).toBe('none');
+		}
+		// The condition-level value still wins over a contradicting rule-level value.
+		expect(run(flagWith([cond('equals', 'Pro', false)], { case_sensitive: true }), { v: 'PRO' })).toBe('hit');
+	});
+
+	it('applies per condition, leaving other conditions in the same rule case-sensitive', () => {
+		const flagDef = flagWith([cond('equals', 'Pro', false, 'plan'), cond('equals', 'US', undefined, 'country')]);
+		expect(run(flagDef, { plan: 'PRO', country: 'US' })).toBe('hit');
+		expect(run(flagDef, { plan: 'PRO', country: 'us' })).toBe('none');
+		expect(run(flagDef, { plan: 'pro', country: 'US' })).toBe('hit');
+	});
+
+	it('applies per clause inside nested AND/OR groups without affecting siblings', () => {
+		const group = (operator: 'AND' | 'OR') =>
+			flagWith([
+				{
+					logical_operator: operator,
+					clauses: [
+						cond('equals', 'Pro', false, 'plan'),
+						{ logical_operator: 'AND', clauses: [cond('contains', 'Beta', false, 'tag'), cond('equals', 'US', undefined, 'country')] },
+					],
+				},
+			]);
+		const orFlag = group('OR');
+		expect(run(orFlag, { plan: 'PRO' })).toBe('hit');
+		expect(run(orFlag, { tag: 'xBETAx', country: 'US' })).toBe('hit');
+		// The sibling clause in the same group stays case-sensitive.
+		expect(run(orFlag, { tag: 'xBETAx', country: 'us' })).toBe('none');
+		const andFlag = group('AND');
+		expect(run(andFlag, { plan: 'PRO', tag: 'xBETAx', country: 'US' })).toBe('hit');
+		expect(run(andFlag, { plan: 'PRO', tag: 'xBETAx', country: 'us' })).toBe('none');
+		// A `case_sensitive` on the logical group itself is not honoured.
+		const groupLevel = flagWith([{ logical_operator: 'OR', case_sensitive: false, clauses: [cond('equals', 'Pro')] }]);
+		expect(run(groupLevel, { v: 'PRO' })).toBe('none');
+	});
+
+	it('does not lowercase the rollout bucketing attribute', () => {
+		// The condition is case-insensitive but the rollout hashes the raw attribute, so buckets match the case-sensitive rule.
+		const rollout = { percentage: 50, attribute: 'user' };
+		const withFalse = flagWith([cond('equals', 'a', false, 'tier')], { rollout });
+		const without = flagWith([cond('equals', 'a', undefined, 'tier')], { rollout });
+		for (let i = 0; i < 50; i++) {
+			const ctx = { tier: 'a', user: `User-${i}-ABC` };
+			expect(run(withFalse, ctx)).toBe(run(without, ctx));
+		}
+	});
+
+	it('compares numbers and booleans exactly even when case_sensitive is false', () => {
+		expect(run(flagWith([cond('equals', 'TRUE', false)]), { v: true })).toBe('none');
+		expect(run(flagWith([cond('equals', true, false)]), { v: 'TRUE' })).toBe('none');
+		expect(run(flagWith([cond('equals', true, false)]), { v: true })).toBe('hit');
+		expect(run(flagWith([cond('equals', '1E+21', false)]), { v: 1e21 })).toBe('none');
+		expect(run(flagWith([cond('equals', '1e+21', false)]), { v: 1e21 })).toBe('hit');
+		expect(run(flagWith([cond('not_equals', 'TRUE', false)]), { v: true })).toBe('hit');
+		expect(run(flagWith([cond('in', ['TRUE'], false)]), { v: true })).toBe('none');
+		expect(run(flagWith([cond('in', [true], false)]), { v: 'TRUE' })).toBe('none');
+		expect(run(flagWith([cond('in', [true, 'x'], false)]), { v: 'TRUE' })).toBe('none');
+		expect(run(flagWith([cond('has', true, false)]), { v: ['TRUE'] })).toBe('none');
+		expect(run(flagWith([cond('has', 'TRUE', false)]), { v: [true] })).toBe('none');
+	});
+
+	it('compares non-string list elements exactly alongside case-insensitive string elements', () => {
+		expect(run(flagWith([cond('in', [1, 'Pro'], false)]), { v: 'PRO' })).toBe('hit');
+		expect(run(flagWith([cond('in', [1, 'Pro'], false)]), { v: 1 })).toBe('hit');
+		expect(run(flagWith([cond('in', [1, 'Pro'], false)]), { v: '1' })).toBe('hit');
+		expect(run(flagWith([cond('has', 'a', false)]), { v: [1, 'A'] })).toBe('hit');
+	});
+
+	it('ordering operators ignore case_sensitive', () => {
+		const ops: Array<[string, unknown, unknown]> = [
+			['greater_than', 5, 10],
+			['less_than', 5, 1],
+			['greater_than_or_equals', 5, 5],
+			['less_than_or_equals', 5, 5],
+			['greater_than', 'b', 'a'],
+			['greater_than', 'A', 'b'],
+		];
+		for (const [operator, target, value] of ops) {
+			expect(run(flagWith([cond(operator, target, false)]), { v: value })).toBe(run(flagWith([cond(operator, target)]), { v: value }));
+		}
+		expect(run(flagWith([cond('greater_than', 'a', false)]), { v: 'B' })).toBe('none');
+		expect(run(flagWith([cond('greater_than', 5, false)]), { v: 10 })).toBe('hit');
+	});
+
+	// [operator, target, context value, variant when case_sensitive is false, variant by default]
+	it.each<[Operator, unknown, unknown, string, string]>([
+		['equals', 'Pro', 'PRO', 'hit', 'none'],
+		['not_equals', 'Pro', 'PRO', 'none', 'hit'],
+		['contains', 'ro', 'PRO', 'hit', 'none'],
+		['starts_with', 'pr', 'PRO', 'hit', 'none'],
+		['ends_with', 'RO', 'pro', 'hit', 'none'],
+		['in', ['Free', 'Pro'], 'PRO', 'hit', 'none'],
+		['not_in', ['Free', 'Pro'], 'PRO', 'none', 'hit'],
+		['has', 'user', ['Admin', 'USER'], 'hit', 'none'],
+		['not_has', 'user', ['Admin', 'USER'], 'none', 'hit'],
+	])('%s compares case-insensitively only when case_sensitive is false', (operator, target, value, insensitive, sensitive) => {
+		expect(run(flagWith([cond(operator, target, false)]), { v: value })).toBe(insensitive);
+		expect(run(flagWith([cond(operator, target)]), { v: value })).toBe(sensitive);
+		expect(run(flagWith([cond(operator, target, true)]), { v: value })).toBe(sensitive);
+	});
+
+	it('still skips null entries in an `in` array when case-insensitive', () => {
+		// "NULL" would match String(null) after lowercasing if the null entry were not skipped.
+		expect(run(flagWith([cond('in', [null, 'x'], false)]), { v: 'NULL' })).toBe('none');
+		expect(run(flagWith([cond('not_in', [null, 'x'], false)]), { v: 'NULL' })).toBe('hit');
+		expect(run(flagWith([cond('in', [null, 'x'], false)]), { v: 'X' })).toBe('hit');
+	});
+
+	it('still skips non-scalar entries in a `has` array when case-insensitive', () => {
+		// String(['A']) is "A" and would match "a" after lowercasing if non-scalar entries were considered.
+		const context = { v: [['A'], { k: 'A' }] };
+		expect(run(flagWith([cond('has', 'a', false)]), context)).toBe('none');
+		expect(run(flagWith([cond('not_has', 'a', false)]), context)).toBe('hit');
+		expect(run(flagWith([cond('has', 'a', false)]), { v: [['A'], 'A'] })).toBe('hit');
+	});
+
+	it('uses simple lowercasing, not full case folding', () => {
+		const flagDef = flagWith([cond('equals', 'straße', false)]);
+		expect(run(flagDef, { v: 'STRASSE' })).toBe('none');
+		expect(run(flagDef, { v: 'STRAßE' })).toBe('hit');
 	});
 });
 

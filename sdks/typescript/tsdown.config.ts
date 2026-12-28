@@ -13,5 +13,6 @@ export default defineConfig({
 	clean: true,
 	deps: {
 		onlyBundle: false,
+		alwaysBundle: [/^temporal-(polyfill|utils)(\/|$)/],
 	},
 });

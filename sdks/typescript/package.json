@@ -93,6 +93,7 @@
 		"@openfeature/web-sdk": "^1.10.0",
 		"@types/node": "^24.19.5",
 		"@vitest/coverage-v8": "^5.1.2",
+		"temporal-polyfill": "^1.0.9",
 		"tsdown": "^0.23.11",
 		"tsx": "^4.23.16",
 		"typescript": "^7.1.2",

@@ -823,3 +823,11 @@ describe('FlagshipServerProvider (binding mode)', () => {
 		});
 	});
 });
+
+describe('FlagshipServerProvider binding + publicEvaluations', () => {
+	it('rejects publicEvaluations together with a binding', () => {
+		expect(() => new FlagshipServerProvider({ binding: createMockBinding(), publicEvaluations: true } as any)).toThrow(
+			/must not be provided: publicEvaluations/,
+		);
+	});
+});

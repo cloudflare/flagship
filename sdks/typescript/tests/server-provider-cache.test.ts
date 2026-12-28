@@ -208,3 +208,23 @@ describe('FlagshipServerProvider caching', () => {
 		expect(second.reason).toBe('CACHED');
 	});
 });
+
+describe('FlagshipServerProvider caching in public mode', () => {
+	beforeEach(() => {
+		(global.fetch as any).mockReset();
+	});
+
+	it('does not cache a public 401, so enabling the flag takes effect on the next call', async () => {
+		(global.fetch as any)
+			.mockResolvedValueOnce(Response.json({ success: false, error: 'Unauthorized' }, { status: 401 }))
+			.mockResolvedValueOnce({ ok: true, json: async () => ({ flagKey: 'flag', value: true, variant: 'on', reason: 'TARGETING_MATCH' }) });
+		const provider = new FlagshipServerProvider({ appId: 'a', accountId: 'b', publicEvaluations: true, cacheTtl: 60_000 });
+
+		const first = await provider.resolveBooleanEvaluation('flag', false, { targetingKey: 'u1' }, noopLogger);
+		const second = await provider.resolveBooleanEvaluation('flag', false, { targetingKey: 'u1' }, noopLogger);
+
+		expect(first.errorCode).toBe('FLAG_NOT_FOUND');
+		expect(second).toMatchObject({ value: true, reason: 'TARGETING_MATCH' });
+		expect(global.fetch).toHaveBeenCalledTimes(2);
+	});
+});

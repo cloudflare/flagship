@@ -1,7 +1,7 @@
 import type { Provider, ResolutionDetails, EvaluationContext, JsonValue, ProviderMetadata, Logger } from '@openfeature/server-sdk';
 import { ErrorCode, OpenFeatureEventEmitter, ProviderEvents, ProviderFatalError } from '@openfeature/server-sdk';
 import { LRUCache } from 'lru-cache';
-import { FlagshipClient, isAuthFailure, resolveDefinitionsEndpoint } from './client.js';
+import { FlagshipClient, getHttpStatus, isAuthFailure, resolveDefinitionsEndpoint } from './client.js';
 import { normalizeEvaluationContext } from './context.js';
 import type { NormalizedContextValue } from './context.js';
 import { evaluateFlag, FlagConfigError } from './local/evaluate.js';
@@ -30,6 +30,7 @@ const HTTP_ONLY_FIELDS = [
 	'retries',
 	'retryDelay',
 	'localEvaluation',
+	'publicEvaluations',
 	'refreshInterval',
 ] as const;
 
@@ -103,6 +104,7 @@ export class FlagshipServerProvider implements Provider {
 	private readonly binding: FlagshipBinding | undefined;
 	private readonly logging: boolean;
 	private readonly localEvaluation: boolean;
+	private readonly publicEvaluations: boolean;
 	private readonly refreshInterval: number;
 	private readonly accountId: string | undefined;
 
@@ -138,6 +140,7 @@ export class FlagshipServerProvider implements Provider {
 		this.metadata = { name: 'Flagship Server Provider' };
 		this.logging = options.logging ?? false;
 		this.localEvaluation = options.localEvaluation === true;
+		this.publicEvaluations = 'publicEvaluations' in options && options.publicEvaluations === true;
 		this.refreshInterval = options.refreshInterval ?? DEFAULT_REFRESH_INTERVAL_MS;
 
 		if (this.localEvaluation && (!Number.isFinite(this.refreshInterval) || this.refreshInterval <= 0)) {
@@ -168,6 +171,9 @@ export class FlagshipServerProvider implements Provider {
 			this.accountId = undefined;
 			this.resolve = this.resolveViaBinding.bind(this);
 		} else {
+			if (this.localEvaluation && options.publicEvaluations) {
+				throw new Error('Flagship: localEvaluation is incompatible with publicEvaluations — there is no public definitions endpoint');
+			}
 			if (this.localEvaluation) {
 				if (!options.accountId) {
 					throw new Error('Flagship: "accountId" is required when localEvaluation is enabled');
@@ -326,15 +332,20 @@ export class FlagshipServerProvider implements Provider {
 
 	private handleHttpError<T>(flagKey: string, defaultValue: T, error: unknown, logger: Logger): ResolutionDetails<T> {
 		if (error instanceof FlagshipError) {
+			const status = getHttpStatus(error);
+			// A public-route 401 is indistinguishable between missing and private flags.
+			const isPublicUnauthorized = error.code === FlagshipErrorCode.NETWORK_ERROR && this.publicEvaluations && status === 401;
 			let errorCode: ErrorCode;
 
 			switch (error.code) {
 				case FlagshipErrorCode.NETWORK_ERROR:
-					errorCode = error.errorCode
-						? mapErrorCode(error.errorCode)
-						: error.cause instanceof Response && error.cause.status === 404
-							? ErrorCode.FLAG_NOT_FOUND
-							: ErrorCode.GENERAL;
+					errorCode = isPublicUnauthorized
+						? ErrorCode.FLAG_NOT_FOUND
+						: error.errorCode
+							? mapErrorCode(error.errorCode)
+							: status === 404
+								? ErrorCode.FLAG_NOT_FOUND
+								: ErrorCode.GENERAL;
 					break;
 				case FlagshipErrorCode.TIMEOUT_ERROR:
 				case FlagshipErrorCode.ABORTED:
@@ -350,8 +361,9 @@ export class FlagshipServerProvider implements Provider {
 					errorCode = ErrorCode.GENERAL;
 			}
 
-			logger.error(`[Flagship] Flag "${flagKey}" evaluation failed (${errorCode}): ${error.message}`);
-			return { value: defaultValue, errorCode, errorMessage: error.message, reason: 'ERROR' };
+			const errorMessage = isPublicUnauthorized ? `Flag "${flagKey}" was not found or is not public (${error.message})` : error.message;
+			logger.error(`[Flagship] Flag "${flagKey}" evaluation failed (${errorCode}): ${errorMessage}`);
+			return { value: defaultValue, errorCode, errorMessage, reason: 'ERROR' };
 		}
 
 		const errorMessage = String(error);

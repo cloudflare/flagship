@@ -151,7 +151,7 @@ Notes:
 
 ## Quick start — browser
 
-Keep your Flagship credential in your application backend, not in browser code. This example assumes your backend proxies the evaluation routes under `/api/flagship` and brokers SSE stream URLs.
+Keep your Flagship credential in your application backend, not in browser code. This example assumes your backend proxies the evaluation routes under `/api/flagship`. To evaluate public flags without a backend, pass only `accountId` and `appId`; see [Change detection](#change-detection).
 
 ```typescript
 import { OpenFeature } from '@openfeature/web-sdk';
@@ -192,21 +192,156 @@ Return the evaluations and advertised `eventStreams` to the browser, preserving 
 
 `browserOrigin` is supported per request by `evaluateAllResponse`, `fetchBulk`, and `fetchDefinitionsResponse`. It sets `Origin` and requests SSE discovery without sending `If-None-Match`, so a `304` cannot suppress a fresh stream URL. It does not change client defaults or the server provider's own connections. Use canonical HTTPS origins; loopback HTTP origins are accepted for local development, subject to server policy. Browsers set their own Origin header and must not use this backend option.
 
-### Change detection
+## Change detection
 
-`FlagshipClientProvider` is an [OFREP static-context provider](https://github.com/open-feature/protocol/blob/main/guideline/static-context-provider.md): it evaluates every flag for the current context in one bulk request and resolves flags from that cache. It detects configuration changes as [OFREP ADR-0008](https://github.com/open-feature/protocol/blob/main/service/adrs/0008-sse-for-bulk-evaluation-changes.md) and [ADR-0010](https://github.com/open-feature/protocol/blob/main/service/adrs/0010-disable-default-polling-for-static-context-providers.md) describe:
+`FlagshipClientProvider` is an [OFREP static-context provider](https://github.com/open-feature/protocol/blob/main/guideline/static-context-provider.md): it evaluates every flag for the current context in one bulk request and resolves flags from that cache. It learns about configuration changes from server-sent event streams ([OFREP ADR-0008](https://github.com/open-feature/protocol/blob/main/service/adrs/0008-sse-for-bulk-evaluation-changes.md)) and polls whenever a stream isn't possible, so a provider that can see changes never silently stops seeing them.
 
-| `changeDetection` | Behavior                                                                                                         |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `'sse'` (default) | Connects to every event stream the server advertises. Without a stream, refreshes when the page becomes visible. |
-| `'polling'`       | Ignores event streams. Refreshes every `pollInterval` milliseconds and when the page becomes visible.            |
-| `'none'`          | Refreshes only on `initialize()` and context changes.                                                            |
+Whenever the provider polls, its credentials decide the endpoint. The access mode is fixed when the provider is constructed:
 
-`pollInterval` defaults to `0`, which disables timer polling. In `'sse'` mode, a positive `pollInterval` polls only while no stream is connected.
+| Configuration                                                                                               | Access mode       | Requests go to                             | Flags        |
+| ----------------------------------------------------------------------------------------------------------- | ----------------- | ------------------------------------------ | ------------ |
+| `accountId` + `appId` with `authToken`, or an `Authorization` header in `headers` or `fetchOptions.headers` | `'authenticated'` | The authenticated endpoint                 | All          |
+| `accountId` + `appId` with none of those                                                                    | `'public'`        | The public endpoint, with no credentials   | Public only  |
+| `ofrepBaseUrl`, `endpoint`, or a custom `fetch`                                                             | `'proxied'`       | The URL as given; behaves as authenticated | As the proxy |
 
-When a change event arrives, the provider refreshes its cache before it emits `PROVIDER_CONFIGURATION_CHANGED`. It forwards the event's `etag` and `lastModified` as the `flagConfigEtag` and `flagConfigLastModified` query parameters, and revalidates other refreshes with the stored response `ETag`. After the page stays hidden for the stream's inactivity delay (`inactivityDelaySec`, default 120 seconds), the provider closes the stream; when the page becomes visible again, it refetches unconditionally and reconnects. A `429` response pauses requests until its `Retry-After` time, and a `401` or `403` moves the provider to `FATAL`.
+No option selects the endpoint, and no combination of options is rejected because of the access mode.
 
-To use any OFREP-compatible server, pass `ofrepBaseUrl` (the URL up to, but not including, `/ofrep`) and `headers` instead of `appId` or `endpoint`. The provider's default request timeout is 10 seconds.
+| Option                 | Values                         | Default                                                     | Meaning                                                                                                                                              |
+| ---------------------- | ------------------------------ | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `changeDetection`      | `'sse'`, `'polling'`, `'none'` | `'sse'`                                                     | `'sse'`: use streams, and the stream fallback while there's no working stream. `'polling'`: poll, never open a stream. `'none'`: no background work. |
+| `pollInterval`         | Milliseconds                   | Unset                                                       | Interval for `'polling'`. When unset, `'polling'` uses `fallbackPollInterval`. Ignored with `'sse'`.                                                 |
+| `streamFallback`       | `'polling'`, `'none'`          | `'polling'`                                                 | What an `'sse'` provider does while it has no working stream: poll, or wait.                                                                         |
+| `fallbackPollInterval` | Milliseconds                   | `60_000` with credentials or a proxy, `30_000` without them | Interval while the stream fallback is active.                                                                                                        |
+
+Intervals under 5 seconds are raised to 5 seconds. Every poll is spread by ±10% and sends `If-None-Match`, so an unchanged configuration costs a `304`. When a poll finds changes, the provider updates its cache and then emits `PROVIDER_CONFIGURATION_CHANGED` with the changed keys in `flagsChanged`.
+
+### No credentials: public flags
+
+```typescript
+import { OpenFeature, ProviderEvents } from '@openfeature/web-sdk';
+import { FlagshipClientProvider } from '@cloudflare/flagship/web';
+
+await OpenFeature.setProviderAndWait(new FlagshipClientProvider({ accountId, appId }));
+OpenFeature.addHandler(ProviderEvents.ConfigurationChanged, ({ flagsChanged }) => render(flagsChanged));
+```
+
+Without credentials the provider evaluates public flags only, straight from the browser, and polls every 30 seconds because streams need credentials. A flag that isn't public resolves to the caller's default with `FLAG_NOT_FOUND`. Use `fallbackPollInterval` to change the interval, `streamFallback: 'none'` to stop polling, or `changeDetection: 'polling'` with `pollInterval` to set an explicit interval.
+
+A public flag exposes its evaluated value and metadata to anyone, never its targeting rules. Mark a flag public only if that is acceptable.
+
+Public requests are rate limited per IP address, so visitors behind one NAT or CDN share a limit. Use an interval of 30 seconds or more on pages with many visitors.
+
+Nothing is fatal in public mode, so nothing needs a page reload:
+
+| Response                                   | Provider status                         | What the provider does                                                                     |
+| ------------------------------------------ | --------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `429`, or `503` with `Retry-After`         | `PROVIDER_STALE`                        | Keeps serving the cache and waits for `Retry-After`. `PROVIDER_READY` on the next success. |
+| `503` without `Retry-After`, network error | `PROVIDER_STALE`                        | Backs off from the polling interval up to 5 minutes.                                       |
+| `401` (the app has no public flags)        | `PROVIDER_ERROR`                        | Clears the cache and polls at 5 times the interval, at least every 2 minutes.              |
+| `400` (invalid context)                    | `PROVIDER_ERROR` with the server's text | Sends nothing more until the context changes.                                              |
+
+After the page stays hidden for `inactivityDelaySec` (default 120 seconds), polling pauses. When the page becomes visible again, the provider refetches unconditionally and resumes.
+
+### Credentials: streams with a polling fallback
+
+```typescript
+new FlagshipClientProvider({ accountId, appId, authToken });
+new FlagshipClientProvider({ accountId, appId, authToken, fallbackPollInterval: 120_000 }); // poll less often
+new FlagshipClientProvider({ accountId, appId, authToken, streamFallback: 'none' }); // wait for streams
+```
+
+The provider connects to every event stream the server advertises. It falls back to polling the authenticated endpoint when:
+
+- the server advertises no stream, or the stream endpoint answers `429`: at once;
+- a stream fails or can't reconnect twice in a row: after the second failure, so a single drop that reconnects never starts polling.
+
+Each fallback poll also asks for a stream, and streams keep reconnecting between polls. When a stream opens, polling stops. An authenticated provider never polls the public endpoint. During the fallback a `429`, a `503` or a network error reports `PROVIDER_STALE` as above, and a `401` or `403` is fatal.
+
+The standard `EventSource` doesn't report the status of a failed connection, so in browsers a `429` from the stream endpoint is treated like any other failure and starts the fallback after the second one.
+
+When a change event arrives, the provider refreshes its cache before it emits `PROVIDER_CONFIGURATION_CHANGED`. It forwards the event's `etag` and `lastModified` as the `flagConfigEtag` and `flagConfigLastModified` query parameters. After the page stays hidden for the stream's inactivity delay, the provider closes the stream; when the page becomes visible again, it refetches unconditionally and reconnects.
+
+### Polling instead of streams
+
+```typescript
+new FlagshipClientProvider({ accountId, appId, authToken, changeDetection: 'polling', pollInterval: 30_000 }); // every flag
+new FlagshipClientProvider({ accountId, appId, changeDetection: 'polling', pollInterval: 30_000 }); // public flags only
+```
+
+For code that can't hold a long-lived connection. The provider never opens a stream, and `streamFallback` doesn't apply.
+
+`FlagshipServerProvider` asks the server on every evaluation, so it has nothing to poll. Without credentials it evaluates public flags through the public endpoint.
+
+### Browser with a backend proxy
+
+```typescript
+new FlagshipClientProvider({ ofrepBaseUrl: '/api/flagship' });
+```
+
+To evaluate private flags in a browser, keep the token on your backend and forward `/api/flagship/ofrep/v1/...` to `https://api.cloudflare.com/client/v4/accounts/{accountId}/flagship/apps/{appId}/ofrep/v1/...` with it. The provider can't see whether the proxy adds credentials, so it behaves as authenticated: it streams when a response advertises a stream, and polls the same URL every `fallbackPollInterval` while there's none. The browser connects to the stream host directly, so the proxy holds no long-lived connections.
+
+A minimal proxy for a `fetch`-style server:
+
+```typescript
+const upstreamBase = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/flagship/apps/${APP_ID}`;
+
+export async function flagshipProxy(request: Request): Promise<Response> {
+  // Authorize the signed-in user before forwarding.
+  const url = new URL(request.url);
+  const headers = new Headers({ Authorization: `Bearer ${FLAGSHIP_TOKEN}` });
+  for (const name of ['Content-Type', 'If-None-Match', 'Flagship-Event-Stream', 'Origin']) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  const upstream = await fetch(upstreamBase + url.pathname.replace(/^\/api\/flagship/, '') + url.search, {
+    method: request.method,
+    headers,
+    body: request.method === 'POST' ? await request.text() : undefined,
+  });
+  const responseHeaders = new Headers({ 'Cache-Control': 'no-store' });
+  for (const name of ['Content-Type', 'ETag', 'Retry-After']) {
+    const value = upstream.headers.get(name);
+    if (value) responseHeaders.set(name, value);
+  }
+  return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
+}
+```
+
+| The proxy must                                                                      | Otherwise                                              |
+| ----------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| Forward the `Flagship-Event-Stream` request header                                  | No stream is advertised; the provider polls            |
+| Forward the browser's `Origin` header                                               | No stream is advertised for browser requests           |
+| Forward `If-None-Match`, and return `ETag` and `304` unchanged                      | Every poll returns a full body                         |
+| Forward the query string, including `flagConfigEtag`                                | A refetch after a change can return a previous version |
+| Return the response body unchanged, including `eventStreams` and `metadata.version` | No stream, or refetch hints that don't match           |
+| Not cache responses that contain `eventStreams`, which carry a short-lived token    | Clients get expired stream URLs                        |
+| Keep the token server-side, and authorize the browser user before forwarding        | Anyone who can reach the proxy can evaluate every flag |
+
+If no response advertises a stream, the provider polls and, with `logging: true`, warns once. Pointing `ofrepBaseUrl` at a public base URL (`.../apps/{appId}/public`) works too: no stream is advertised, so the provider polls every 60 seconds unless you set `fallbackPollInterval`.
+
+To use any other OFREP-compatible server, pass its `ofrepBaseUrl` and `headers`. The client provider's default request timeout is 10 seconds. Instead of forwarding `Origin`, a backend can also broker stream URLs itself, as described in [Broker browser SSE stream URLs](#broker-browser-sse-stream-urls).
+
+### What each setup sees
+
+| Setup                                         | Private flags | Public flags | Latency of a change                       |
+| --------------------------------------------- | ------------- | ------------ | ----------------------------------------- |
+| Credentials, streams                          | Yes           | Yes          | About 1 s                                 |
+| Credentials, streams, fallback active         | Yes           | Yes          | Up to `fallbackPollInterval`              |
+| Credentials, polling                          | Yes           | Yes          | Up to `pollInterval`                      |
+| No credentials (default or `'polling'`)       | No            | Yes          | Up to the polling interval (30 s default) |
+| Browser with a backend proxy, streams         | Yes           | Yes          | About 1 s                                 |
+| Browser with a backend proxy, fallback active | Yes           | Yes          | Up to `fallbackPollInterval`              |
+
+### Checking the current state
+
+```typescript
+const { access, mode, fallback, reason, since } = provider.changeDetection;
+// { access: 'authenticated', mode: 'polling', fallback: true, reason: 'stream unavailable', since: Date }
+```
+
+`access` is `'authenticated'`, `'public'` or `'proxied'`; `mode` is `'stream'`, `'polling'` or `'none'`. `fallback` is true while polling stands in for a stream, including the always-on fallback without credentials (`reason: 'no credentials'`). Use it to show "live" or "refreshing every 60 s", or to spot a provider that is in public mode by mistake. `TelemetryHook` records `access` and `changeDetectionMode` on its events when it is created with `{ provider }`.
+
+With `logging: true`, the provider logs once when it starts in public mode, once when real-time updates are lost and once when they resume. Polls are logged only when they fail.
 
 Event stream URLs can carry credentials such as short-lived tokens. Don't log or store them.
 
@@ -223,6 +358,7 @@ Local-evaluation server providers emit `PROVIDER_CONFIGURATION_CHANGED` after a 
 | Local evaluation      | In-process evaluation from downloaded definitions (`localEvaluation: true`)    |
 | All flag types        | Boolean, string, number, and object (JSON)                                     |
 | Authentication        | `authToken` option adds `Authorization: Bearer` to every request (HTTP only)   |
+| Change detection      | Event streams with a polling fallback; public flags need no credentials        |
 | Logging               | `logging` option surfaces fetch errors and cache misses (off by default)       |
 | Response caching      | Opt-in per-context TTL + LRU cache via `cacheTtl` (off by default)             |
 | Retries + timeouts    | Configurable retry logic with `AbortController`-based timeouts (HTTP only)     |

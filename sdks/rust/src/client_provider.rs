@@ -47,12 +47,16 @@ const COALESCE_WINDOW: Duration = Duration::from_millis(50);
 const MIN_RECONNECT_DELAY: Duration = Duration::from_millis(500);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 const HINT_RETRY_DELAYS: [Duration; 5] = [
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-    Duration::from_secs(8),
-    Duration::from_secs(16),
+    HINT_RETRY_UNIT,
+    HINT_RETRY_UNIT.saturating_mul(2),
+    HINT_RETRY_UNIT.saturating_mul(4),
+    HINT_RETRY_UNIT.saturating_mul(8),
+    HINT_RETRY_UNIT.saturating_mul(16),
 ];
+#[cfg(not(test))]
+const HINT_RETRY_UNIT: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const HINT_RETRY_UNIT: Duration = Duration::from_millis(20);
 const BULK_BODY_LIMIT: usize = 16 * 1024 * 1024;
 const EVENT_LIMIT: usize = 64 * 1024;
 const METADATA_LIMIT: usize = 256;
@@ -760,26 +764,22 @@ impl Inner {
         Some(result.streams)
     }
 
-    /// Refreshes until the observed version matches the hinted one.
-    async fn refresh_for(self: &Arc<Self>, epoch: u64, hint: &Hint) {
-        for attempt in 0..=HINT_RETRY_DELAYS.len() {
-            if let Some(delay) = attempt.checked_sub(1).map(|index| HINT_RETRY_DELAYS[index]) {
-                tokio::time::sleep(delay).await;
-            }
-            if self
-                .refresh(epoch, RefreshKind::Hint, Some(hint), attempt == 0)
-                .await
-                .is_none()
-            {
-                continue;
-            }
-            let version = read(&self.snapshot)
-                .as_ref()
-                .and_then(|snapshot| snapshot.version.clone());
-            if hint.etag.is_none() || version == hint.etag {
-                return;
-            }
+    /// Applies one hinted refresh and returns whether the hint is settled:
+    /// the hinted version was observed, or the server kept answering with a
+    /// different one. A failed refresh, such as a `503` from a server that
+    /// cannot confirm the hinted version yet, never settles the hint.
+    async fn refresh_for(self: &Arc<Self>, epoch: u64, hint: &Hint, attempt: usize) -> bool {
+        if self
+            .refresh(epoch, RefreshKind::Hint, Some(hint), attempt == 0)
+            .await
+            .is_none()
+        {
+            return false;
         }
+        let version = read(&self.snapshot)
+            .as_ref()
+            .and_then(|snapshot| snapshot.version.clone());
+        hint.etag.is_none() || version == hint.etag || attempt >= HINT_RETRY_DELAYS.len()
     }
 
     fn emit_changed(&self, previous: Option<&Snapshot>, current: &Snapshot, force: bool) {
@@ -924,6 +924,9 @@ async fn run_session(
     mut descriptors: Option<Vec<EventStream>>,
 ) {
     let mut delay = MIN_RECONNECT_DELAY;
+    // A hint whose refetch has not succeeded yet. It outlives the stream that
+    // announced it and is forwarded with the reconnect refetch.
+    let mut pending: Option<Hint> = None;
     loop {
         if control.suspended.load(Ordering::Acquire) {
             control.wake.notified().await;
@@ -935,14 +938,18 @@ async fn run_session(
         if !inner.current(epoch) {
             return;
         }
-        let streams = match descriptors.take() {
-            Some(streams) => streams,
+        let streams = if let Some(streams) = descriptors.take() {
+            streams
+        } else {
             // This unconditional refetch doubles as the catch-up refetch OFREP
             // requires after reconnecting.
-            None => inner
-                .refresh(epoch, RefreshKind::Discover, None, false)
-                .await
-                .unwrap_or_default(),
+            let streams = inner
+                .refresh(epoch, RefreshKind::Discover, pending.as_ref(), false)
+                .await;
+            if streams.is_some() {
+                pending = None;
+            }
+            streams.unwrap_or_default()
         };
         let urls = stream_urls(&streams, &inner.bulk_url);
         if let Some(delay) = inactivity_delay(&streams) {
@@ -950,7 +957,7 @@ async fn run_session(
         }
         let client = inner.client.clone();
         drop(inner);
-        if !urls.is_empty() && listen(&weak, epoch, &control, &client, urls).await {
+        if !urls.is_empty() && listen(&weak, epoch, &control, &client, urls, &mut pending).await {
             delay = MIN_RECONNECT_DELAY;
         }
         if control.suspended.load(Ordering::Acquire) {
@@ -970,12 +977,15 @@ async fn run_session(
 }
 
 /// Holds every stream until one ends; returns whether all of them connected.
+/// `pending` keeps the latest hint until its refetch settles, so a failed
+/// refetch is retried with backoff and a newer hint replaces an older one.
 async fn listen(
     weak: &Weak<Inner>,
     epoch: u64,
     control: &SessionControl,
     client: &FlagshipClient,
     urls: Vec<Url>,
+    pending: &mut Option<Hint>,
 ) -> bool {
     let total = urls.len();
     let (sender, mut receiver) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
@@ -995,36 +1005,53 @@ async fn listen(
             all_connected = true;
         }
     };
+    let mut attempt = 0;
     loop {
-        let Some(item) = receiver.recv().await else {
-            break;
+        // While a hint is pending, also wake up to retry its refetch.
+        let item = if pending.is_some() {
+            let delay = HINT_RETRY_DELAYS[attempt.clamp(1, HINT_RETRY_DELAYS.len()) - 1];
+            tokio::time::timeout(delay, receiver.recv()).await.ok()
+        } else {
+            Some(receiver.recv().await)
         };
-        let mut hint = match item {
-            StreamItem::Opened => {
+        let mut closed = false;
+        match item {
+            None => {}
+            Some(Some(StreamItem::Opened)) => {
                 on_open(&mut opened);
                 continue;
             }
-            StreamItem::Closed | StreamItem::Stop => break,
-            StreamItem::Hint(hint) => hint,
-        };
-        // Coalesce bursts, including one change announced on several streams.
-        let deadline = Instant::now() + COALESCE_WINDOW;
-        let mut closed = false;
-        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            match tokio::time::timeout(remaining, receiver.recv()).await {
-                Ok(Some(StreamItem::Hint(next))) => hint = next,
-                Ok(Some(StreamItem::Opened)) => on_open(&mut opened),
-                Ok(Some(StreamItem::Closed | StreamItem::Stop) | None) => {
-                    closed = true;
-                    break;
+            Some(Some(StreamItem::Closed | StreamItem::Stop) | None) => break,
+            Some(Some(StreamItem::Hint(hint))) => {
+                *pending = Some(hint);
+                attempt = 0;
+                // Coalesce bursts, including one change announced on several streams.
+                let deadline = Instant::now() + COALESCE_WINDOW;
+                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                    match tokio::time::timeout(remaining, receiver.recv()).await {
+                        Ok(Some(StreamItem::Hint(next))) => *pending = Some(next),
+                        Ok(Some(StreamItem::Opened)) => on_open(&mut opened),
+                        Ok(Some(StreamItem::Closed | StreamItem::Stop) | None) => {
+                            closed = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
                 }
-                Err(_) => break,
             }
         }
         let Some(inner) = weak.upgrade() else {
             break;
         };
-        inner.refresh_for(epoch, &hint).await;
+        if !inner.current(epoch) {
+            break;
+        }
+        if let Some(hint) = pending.as_ref() {
+            if inner.refresh_for(epoch, hint, attempt).await {
+                *pending = None;
+            }
+            attempt += 1;
+        }
         drop(inner);
         if closed {
             break;
@@ -1968,6 +1995,208 @@ mod tests {
             ),
             "a pause is not STALE"
         );
+        provider.shutdown_provider();
+    }
+
+    fn retrying_provider(server: &Server) -> FlagshipClientProvider {
+        let options = FlagshipClientOptions::builder()
+            .endpoint(server.endpoint())
+            .retries(1)
+            .retry_delay(Duration::from_millis(1))
+            .build()
+            .expect("options");
+        FlagshipClientProvider::builder(options)
+            .build()
+            .expect("provider")
+    }
+
+    async fn flag(provider: &FlagshipClientProvider) -> bool {
+        provider
+            .resolve_bool_value("f", &EvaluationContext::default())
+            .await
+            .expect("value")
+            .value
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unconfirmed_hints_stay_pending_until_the_refetch_succeeds() {
+        let base = Arc::new(Mutex::new(String::new()));
+        let shared = Arc::clone(&base);
+        let unconfirmed = Arc::new(AtomicUsize::new(0));
+        let rejected = Arc::clone(&unconfirmed);
+        let server = Server::start(move |request, _| {
+            if request.path.starts_with("/s") {
+                let event = "data: {\"type\":\"refetchEvaluation\",\"etag\":\"v2\"}\n\n";
+                return Reply::Stream(event.to_owned(), true);
+            }
+            if request.query("flagConfigEtag").as_deref() == Some("v2") {
+                // Outlast the whole backoff schedule, with every attempt
+                // exhausting the HTTP client's own retry.
+                let attempts = HINT_RETRY_DELAYS.len() + 2;
+                if rejected.fetch_add(1, Ordering::SeqCst) < attempts * 2 {
+                    return status(503);
+                }
+                return bulk("\"e2\"", "v2", r#"[{"key":"f","value":true}]"#, None);
+            }
+            let base = lock(&shared).clone();
+            bulk(
+                "\"e1\"",
+                "v1",
+                r#"[{"key":"f","value":false}]"#,
+                Some(format!(r#"[{{"type":"sse","url":"{base}/s?ticket=1"}}]"#)),
+            )
+        });
+        base.lock().expect("base").clone_from(&server.base);
+        let provider = retrying_provider(&server);
+        let mut events = provider.subscribe();
+        provider
+            .initialize_provider(&EvaluationContext::default())
+            .await
+            .expect("initialize");
+
+        next_event(&mut events, |event| {
+            matches!(event, ClientProviderEvent::Stale { .. })
+        })
+        .await;
+        assert_eq!(provider.status(), ProviderStatus::STALE);
+        assert!(!flag(&provider).await);
+
+        next_event(&mut events, |event| *event == ClientProviderEvent::Ready).await;
+        assert_eq!(
+            next_event(&mut events, |_| true).await,
+            ClientProviderEvent::ConfigurationChanged {
+                flags_changed: vec!["f".to_owned()],
+            }
+        );
+        assert_eq!(provider.status(), ProviderStatus::Ready);
+        assert!(flag(&provider).await);
+        let calls = server.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.header("flagship-event-stream").is_some())
+                .count(),
+            1,
+            "the change is applied without a reconnect or another event"
+        );
+        let hinted = calls
+            .iter()
+            .filter(|call| call.query("flagConfigEtag").as_deref() == Some("v2"))
+            .count();
+        assert_eq!(hinted, (HINT_RETRY_DELAYS.len() + 2) * 2 + 1);
+        assert_eq!(calls.len(), hinted + 1);
+        provider.shutdown_provider();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_newer_hint_supersedes_a_pending_one() {
+        let base = Arc::new(Mutex::new(String::new()));
+        let shared = Arc::clone(&base);
+        let unconfirmed = Arc::new(AtomicUsize::new(0));
+        let rejected = Arc::clone(&unconfirmed);
+        let server = Server::start(move |request, _| {
+            if request.path.starts_with("/a") {
+                let event = "data: {\"type\":\"refetchEvaluation\",\"etag\":\"v2\"}\n\n";
+                return Reply::Stream(event.to_owned(), true);
+            }
+            if request.path.starts_with("/b") {
+                // Announce the next change while the first one is still pending.
+                while rejected.load(Ordering::SeqCst) == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let event = "data: {\"type\":\"refetchEvaluation\",\"etag\":\"v3\"}\n\n";
+                return Reply::Stream(event.to_owned(), true);
+            }
+            match request.query("flagConfigEtag").as_deref() {
+                Some("v2") => {
+                    rejected.fetch_add(1, Ordering::SeqCst);
+                    status(503)
+                }
+                Some("v3") => bulk("\"e3\"", "v3", r#"[{"key":"f","value":true}]"#, None),
+                _ => {
+                    let base = lock(&shared).clone();
+                    bulk(
+                        "\"e1\"",
+                        "v1",
+                        r#"[{"key":"f","value":false}]"#,
+                        Some(format!(
+                            r#"[{{"type":"sse","url":"{base}/a"}},{{"type":"sse","url":"{base}/b"}}]"#
+                        )),
+                    )
+                }
+            }
+        });
+        base.lock().expect("base").clone_from(&server.base);
+        let provider = provider(&server, |builder| builder);
+        let mut events = provider.subscribe();
+        provider
+            .initialize_provider(&EvaluationContext::default())
+            .await
+            .expect("initialize");
+
+        next_event(&mut events, |event| {
+            matches!(event, ClientProviderEvent::ConfigurationChanged { .. })
+        })
+        .await;
+        assert!(flag(&provider).await);
+        assert_eq!(provider.status(), ProviderStatus::Ready);
+        let superseded = unconfirmed.load(Ordering::SeqCst);
+        assert!(
+            superseded < HINT_RETRY_DELAYS.len(),
+            "the newer hint did not wait for the older one's retries"
+        );
+        tokio::time::sleep(HINT_RETRY_DELAYS[HINT_RETRY_DELAYS.len() - 1] * 2).await;
+        assert_eq!(
+            unconfirmed.load(Ordering::SeqCst),
+            superseded,
+            "the superseded hint is no longer retried"
+        );
+        provider.shutdown_provider();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pending_hint_is_forwarded_when_reconnecting() {
+        let base = Arc::new(Mutex::new(String::new()));
+        let shared = Arc::clone(&base);
+        let opened = Arc::new(AtomicUsize::new(0));
+        let server = Server::start(move |request, _| {
+            if request.path.starts_with("/s") {
+                // The first stream announces a change and drops; later ones idle.
+                if opened.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let event = "data: {\"type\":\"refetchEvaluation\",\"etag\":\"v2\"}\n\n";
+                    return Reply::Stream(event.to_owned(), false);
+                }
+                return Reply::Stream(String::new(), true);
+            }
+            let base = lock(&shared).clone();
+            let streams = Some(format!(r#"[{{"type":"sse","url":"{base}/s"}}]"#));
+            let hinted = request.query("flagConfigEtag").as_deref() == Some("v2");
+            if hinted && request.header("flagship-event-stream").is_none() {
+                return status(503);
+            }
+            if hinted {
+                return bulk("\"e2\"", "v2", r#"[{"key":"f","value":true}]"#, streams);
+            }
+            bulk("\"e1\"", "v1", r#"[{"key":"f","value":false}]"#, streams)
+        });
+        base.lock().expect("base").clone_from(&server.base);
+        let provider = provider(&server, |builder| builder);
+        let mut events = provider.subscribe();
+        provider
+            .initialize_provider(&EvaluationContext::default())
+            .await
+            .expect("initialize");
+
+        next_event(&mut events, |event| {
+            matches!(event, ClientProviderEvent::ConfigurationChanged { .. })
+        })
+        .await;
+        assert!(flag(&provider).await);
+        let calls = server.calls();
+        let reconnect = calls.last().expect("reconnect refetch");
+        assert_eq!(reconnect.query("flagConfigEtag").as_deref(), Some("v2"));
+        assert_eq!(reconnect.header("flagship-event-stream"), Some("sse"));
+        assert!(reconnect.header("if-none-match").is_none());
         provider.shutdown_provider();
     }
 

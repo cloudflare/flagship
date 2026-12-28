@@ -1,3 +1,3 @@
 # @cloudflare/flagship-python
 
-## 0.7.1
+## 0.8.0

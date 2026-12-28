@@ -1,5 +1,23 @@
 # @cloudflare/flagship
 
+## 0.8.0
+
+### Minor Changes
+
+- [#68](https://github.com/cloudflare/flagship/pull/68) [`9691d78`](https://github.com/cloudflare/flagship/commit/9691d7811c628f7b95d670343d8139164536b684) Thanks [@vaibhavshn](https://github.com/vaibhavshn)! - Support the condition-level `case_sensitive` field in local evaluation. When a non-logical condition (including one inside nested AND/OR `clauses`) sets `case_sensitive: false`, it compares `equals`, `not_equals`, `contains`, `starts_with`, `ends_with`, `in`, `not_in`, `has` and `not_has` case-insensitively using `toLowerCase()`, but only when both the context value and the condition value are strings. Numbers and booleans compare without case folding. Other conditions in the same rule are unaffected, ordering operators and rollout bucketing ignore the field, and a rule-level `case_sensitive` is not honoured. Absent or `true` keeps the existing case-sensitive behavior.
+
+- [#70](https://github.com/cloudflare/flagship/pull/70) [`87a27ee`](https://github.com/cloudflare/flagship/commit/87a27ee69116dff3f726497bb33cb95bfc5ab6a5) Thanks [@vaibhavshn](https://github.com/vaibhavshn)! - Support the condition-level `case_sensitive` field in local evaluation. A non-logical condition with `case_sensitive: false` compares string operands case-insensitively for `equals`, `not_equals`, `contains`, `starts_with`, `ends_with`, `in`, `not_in`, `has` and `not_has`, but only between two strings (element by element for array operators); other pairs are still converted to strings and compared without case folding. Absent, `true` or malformed values keep the existing case-sensitive behavior. Logical AND/OR groups do not carry the field, a rule-level `case_sensitive` is ignored, and ordering operators and rollout bucketing are unaffected.
+
+- [#69](https://github.com/cloudflare/flagship/pull/69) [`06c4e97`](https://github.com/cloudflare/flagship/commit/06c4e974989fe54b6a94fe8900ea42488e40d02e) Thanks [@vaibhavshn](https://github.com/vaibhavshn)! - Support the condition-level `case_sensitive` flag in local evaluation. A non-logical condition (including one inside nested AND/OR clauses) with `case_sensitive: false` compares `equals`, `not_equals`, `contains`, `starts_with`, `ends_with`, `in`, `not_in`, `has` and `not_has` case-insensitively using `str.lower()`, but only between two strings (element by element for array operators). Other pairs are still converted to strings and compared without case folding. Other conditions in the same rule are unaffected, ordering operators and rollout bucketing ignore the field, and a rule-level `case_sensitive` is not honoured. An absent or `true` value keeps the existing case-sensitive behavior.
+
+- [#71](https://github.com/cloudflare/flagship/pull/71) [`75f5fd4`](https://github.com/cloudflare/flagship/commit/75f5fd4ebce9952fdce6036222b3ea36f5c7535a) Thanks [@vaibhavshn](https://github.com/vaibhavshn)! - Support the condition-level `case_sensitive` field in local evaluation. When a non-logical condition (including one inside nested AND/OR `clauses`) sets `case_sensitive: false`, it compares `equals`, `not_equals`, `contains`, `starts_with`, `ends_with`, `in`, `not_in`, `has` and `not_has` case-insensitively using simple lowercasing, but only between two strings (element by element for array operators). Other pairs are still converted to strings and compared without case folding. Other conditions in the same rule are unaffected, ordering operators and rollout bucketing ignore the field, and a rule-level `case_sensitive` is not honoured. A missing or non-`false` value keeps case-sensitive matching.
+
+### Patch Changes
+
+- [`ef09a0c`](https://github.com/cloudflare/flagship/commit/ef09a0c7eed1b8b5aa00fa0d6b1ed40287f487ae) Thanks [@000z5a](https://github.com/000z5a)! - Local evaluation: parse ISO-8601 timestamps with any number of fractional-second digits on Python 3.10, matching `Date.parse`.
+
+- [`cd9f252`](https://github.com/cloudflare/flagship/commit/cd9f2525ee389d029d0ca3d3a8656971a6ba0a83) Thanks [@akshitsinha](https://github.com/akshitsinha)! - Update SDK dependencies. The TypeScript SDK updates `lru-cache`. The Python SDK refreshes its locked dependencies. The Go SDK updates `github.com/open-feature/go-sdk` to 1.20.1. The Rust SDK requires `serde` 1.0.230, `serde_json` 1.0.157, and `tokio` 1.55.0 or later and refreshes its locked dependencies.
+
 ## 0.7.1
 
 ### Patch Changes

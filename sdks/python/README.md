@@ -110,12 +110,12 @@ FlagshipServerProvider(
 | `account_id`        | `str`                          | —                            | Required with `app_id`; always required when `local_evaluation`     |
 | `base_url`          | `str`                          | `https://api.cloudflare.com` | Base URL override (only used with `app_id`)                         |
 | `endpoint`          | `str`                          | —                            | Full evaluation URL (mutually exclusive with `app_id`)              |
-| `auth_token`        | `str`                          | —                            | Bearer token added to every request                                 |
+| `auth_token`        | `str`                          | —                            | Bearer token added to every request. Without credentials the provider evaluates public flags only (see "Change detection") |
 | `headers_factory`   | `Callable[[], dict[str, str]]` | —                            | Called per request; takes precedence over `auth_token`              |
 | `timeout`           | `float`                        | `5.0`                        | Request timeout in seconds                                          |
 | `retries`           | `int`                          | `1`                          | Retry attempts on transient errors; capped at `10`                  |
 | `retry_delay`       | `float`                        | `1.0`                        | Delay between retries in seconds; capped at `30.0`                  |
-| `logging`           | `bool`                         | `False`                      | Enable SDK-level debug output via the `flagship` logger             |
+| `logging`           | `bool`                         | `False`                      | Enable SDK-level debug output via the `flagship` logger. Access-mode and change-detection notices are always logged |
 | `cache_ttl`         | `float`                        | —                            | Cache TTL in seconds; enables caching when set                      |
 | `cache_max_size`    | `int`                          | `1000`                       | Maximum cached entries; least-recently-used is evicted              |
 | `local_evaluation`  | `bool`                         | `False`                      | Evaluate flags in-process from downloaded definitions               |
@@ -212,17 +212,175 @@ api.set_evaluation_context(context)
 
 The OpenFeature Python SDK doesn't notify providers when the evaluation context changes, so call `identify()` yourself. A resolution whose non-empty context differs from the provider's context raises `INVALID_CONTEXT` instead of returning another context's cached values.
 
-| `change_detection` | Behavior                                                                                                   |
-| ------------------ | ---------------------------------------------------------------------------------------------------------- |
-| `"sse"` (default)  | Connects to every event stream the server advertises and refreshes when notified.                          |
-| `"polling"`        | Ignores event streams and refreshes every `poll_interval` seconds.                                         |
-| `"none"`           | Refreshes only on `initialize()` and `identify()`.                                                         |
+By default the provider streams changes and polls while no stream is available. See [Change detection](#change-detection) for the options, for running without credentials, and for running behind a backend proxy.
 
-`poll_interval` defaults to `0`, which disables timer polling, as [OFREP ADR-0010](https://github.com/open-feature/protocol/blob/main/service/adrs/0010-disable-default-polling-for-static-context-providers.md) specifies. In `"sse"` mode, a positive interval polls only while no stream is connected. Change events forward `etag` and `lastModified` to the refresh request; other refreshes revalidate with the stored response `ETag`. A `429` pauses requests until its `Retry-After` time, and a `401` or `403` emits a `PROVIDER_FATAL` error and stops background refreshes. When the refresh for a change event keeps failing with `5xx` or network errors, the provider stays `STALE`, keeps the event, and retries it with backoff until the server confirms that version or a newer event replaces it. `FlagshipServerProvider` with `configuration_events` does the same.
+Change events forward `etag` and `lastModified` to the refresh request; other refreshes revalidate with the stored response `ETag`. When the refresh for a change event keeps failing with `5xx` or network errors, the provider stays `STALE`, keeps the event, and retries it with backoff until the server confirms that version or a newer event replaces it. `FlagshipServerProvider` with `configuration_events` does the same.
 
 If your application has an inactive state, call `pause()` when it becomes inactive and `resume()` when it becomes active. Streams close after the inactivity delay (`inactivity_delay`, else the server's `inactivityDelaySec`, else 120 seconds); `resume()` then refetches unconditionally and reconnects. Without a stream, `resume()` revalidates the cache.
 
 To use any OFREP-compatible server, pass `ofrep_base_url` (the URL up to, but not including, `/ofrep`) and `headers` instead of `app_id` or `endpoint`. The default request timeout is 10 seconds. Call `shutdown()` to stop background threads.
+
+## Change detection
+
+Flagship pushes configuration changes over server-sent event streams, but only to authenticated clients. `FlagshipClientProvider` polls whenever a stream isn't possible, so a provider that can see changes never silently stops seeing them.
+
+### Access mode
+
+The provider picks its access mode once, at construction. It decides which endpoint every request uses, including polls.
+
+| Configuration | Access mode | What it evaluates |
+| --- | --- | --- |
+| `app_id` + `account_id` with credentials: `auth_token`, an `Authorization` entry in `headers`, or a `headers_factory` | `authenticated` | Every flag |
+| `app_id` + `account_id` with none of those | `public` | Only flags marked public, through the app's public routes, with no `Authorization` header |
+| `ofrep_base_url` or `endpoint`, with or without credentials | `proxied` | Whatever the URL serves. The URL is used as given and treated as authenticated, because a proxy behind it may add credentials the SDK can't see |
+
+A `headers_factory` counts as credentials without being called. `base_url` only changes the host: with `app_id` + `account_id` the rules above still apply.
+
+Public mode is never silent. The provider logs once at `INFO` through the `flagship` logger (*"No credentials configured: evaluating public flags only, and polling for changes every 30 s instead of streaming. Pass auth_token to evaluate every flag and stream changes."*) and reports the mode in `provider.change_detection`. A flag that isn't public resolves to the default with `FLAG_NOT_FOUND` and the message *"Flag not found, or not public. This provider has no credentials, so it can only evaluate public flags."*
+
+A flag is public when it is marked `public: true` through the management API, which needs flag write permission. Making a flag public exposes its evaluated value and metadata to anyone, never its rules.
+
+### Options
+
+Every option means the same in every access mode, and no combination is rejected because of the access mode.
+
+| Option | Values | Default | Meaning |
+| --- | --- | --- | --- |
+| `change_detection` | `"sse"`, `"polling"`, `"none"` | `"sse"` | `"sse"`: use streams, and the stream fallback while there is no working stream. `"polling"`: poll every `poll_interval`, never open a stream. `"none"`: refresh only on `initialize()` and `identify()`. |
+| `poll_interval` | Seconds | `fallback_poll_interval` | Interval for `change_detection="polling"`. Ignored otherwise. |
+| `stream_fallback` | `"polling"`, `"none"` | `"polling"` | What an `"sse"` provider does while it has no working stream: poll, or wait. |
+| `fallback_poll_interval` | Seconds | `60.0`, or `30.0` without credentials | Interval while the stream fallback is active. |
+
+Both intervals have a 5 second minimum; lower values are raised to it with a warning. Each poll is sent with `If-None-Match`, at the interval ±10%. A changed response updates the cache first and then emits `PROVIDER_CONFIGURATION_CHANGED` with `flags_changed` listing the keys whose evaluation changed; an unchanged one emits nothing.
+
+### No credentials
+
+```python
+from openfeature import api
+from openfeature.event import ProviderEvent
+from flagship import FlagshipClientProvider
+
+api.set_provider(FlagshipClientProvider(app_id="your-app-id", account_id="your-account-id"))
+api.add_handler(ProviderEvent.PROVIDER_CONFIGURATION_CHANGED, lambda details: print(details.flags_changed))
+```
+
+No token and no polling option to remember. There is no stream to open, so the stream fallback is active from the start and the provider polls the public flags every `fallback_poll_interval` (30 seconds). `stream_fallback="none"` turns that off.
+
+| Response | Provider state | What the provider does |
+| --- | --- | --- |
+| `429` | `STALE`, *"Rate limited; retrying in N s"* | Keeps serving the cache and waits `Retry-After` before the next poll. `READY` on the next success. |
+| `503` with `Retry-After` | `STALE`, *"Public evaluation is disabled for this app; retrying in N s"* | Same as `429`. |
+| `503` without `Retry-After`, network error, timeout | `STALE` | Backs off exponentially from the polling interval up to 5 minutes; resets on success. |
+| `401` at initialization | `ERROR` (not fatal): the app has no public flags, or doesn't exist | `initialize()` raises, evaluations return defaults with `FLAG_NOT_FOUND`, and the provider keeps polling at 5× the interval (at least 2 minutes), so a flag made public later is picked up without a restart. |
+| `401` after a success | `ERROR` (not fatal), *"No public flags remain"* | Clears the cache and polls as above. |
+| `400` | `ERROR` with the server's message | No retry until `identify()` supplies another context. |
+
+Nothing is fatal in public mode. Because `initialize()` raises for an app with no public flags, `api.set_provider_and_wait()` raises too; use `api.set_provider()` if your application should start anyway.
+
+Public requests are rate limited per IP address, so everything behind one NAT or proxy shares a limit. Keep the interval at 30 seconds or more for anything with many instances.
+
+### With credentials: fallback while streams are unavailable
+
+```python
+FlagshipClientProvider(app_id=APP_ID, account_id=ACCOUNT_ID, auth_token=TOKEN)                                 # poll every 60 s
+FlagshipClientProvider(app_id=APP_ID, account_id=ACCOUNT_ID, auth_token=TOKEN, fallback_poll_interval=120.0)   # poll less often
+FlagshipClientProvider(app_id=APP_ID, account_id=ACCOUNT_ID, auth_token=TOKEN, stream_fallback="none")         # wait for streams
+```
+
+Nothing to configure. The provider has no working stream, and polls the authenticated endpoint instead, when:
+
+- a bulk response advertises no event stream, or a stream connection is refused with `429` (the fallback starts at once);
+- a stream connection fails in any other way, or a reconnect fails, twice in a row. A single dropped connection that reconnects at once never starts polling.
+
+The provider logs once at `WARNING` when the fallback starts, naming the reason (*"Real-time updates are unavailable (stream capacity reached). Polling every 60 s until they resume."*), and once at `INFO` when streams resume. Every poll also asks for streams, and the provider connects as soon as a response advertises one; between polls, stream connections keep being retried. When a stream opens, polling stops. Poll failures are handled as in the table above, except that `401` and `403` are fatal. An authenticated provider never polls the public endpoint.
+
+With `stream_fallback="none"` the provider only waits: it is `STALE` while a stream is down and sees nothing until streams return.
+
+### Polling instead of streams
+
+```python
+FlagshipClientProvider(app_id=APP_ID, account_id=ACCOUNT_ID, auth_token=TOKEN, change_detection="polling", poll_interval=30.0)  # every flag
+FlagshipClientProvider(app_id=APP_ID, account_id=ACCOUNT_ID, change_detection="polling", poll_interval=30.0)                    # public flags only
+```
+
+For code that can't or shouldn't hold a long-lived connection. The provider polls every `poll_interval` and never opens a stream; `stream_fallback` doesn't apply. Credentials decide what is polled, and failures are handled as in the matching section above.
+
+`FlagshipServerProvider` takes the evaluation context per request, so without credentials each evaluation calls the public single-flag endpoint and there is nothing to poll: `configuration_events` is ignored. `local_evaluation` needs credentials, because flag definitions have no public route; without them the provider still constructs, and `initialize()` raises.
+
+### Behind a backend proxy
+
+```python
+FlagshipClientProvider(ofrep_base_url="https://app.example.com/api/flagship")
+```
+
+For applications that need private flags but shouldn't hold a Flagship credential. Your backend keeps the token, forwards `/api/flagship/ofrep/v1/...` to `https://api.cloudflare.com/client/v4/accounts/{account_id}/flagship/apps/{app_id}/ofrep/v1/...`, and adds the `Authorization` header. A minimal proxy with Starlette and httpx:
+
+```python
+import httpx
+from starlette.applications import Starlette
+from starlette.responses import Response
+from starlette.routing import Route
+
+UPSTREAM = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/flagship/apps/{APP_ID}"
+FORWARD = ("content-type", "if-none-match", "flagship-event-stream", "origin")
+upstream = httpx.AsyncClient()
+
+async def flagship(request):
+    # Authorize the caller here before forwarding anything.
+    headers = {name: request.headers[name] for name in FORWARD if name in request.headers}
+    headers["authorization"] = f"Bearer {TOKEN}"
+    response = await upstream.post(
+        f"{UPSTREAM}/ofrep/v1/{request.path_params['path']}",
+        params=request.query_params,
+        content=await request.body(),
+        headers=headers,
+    )
+    passed = {name: response.headers[name] for name in ("content-type", "etag", "retry-after") if name in response.headers}
+    passed["cache-control"] = "no-store"
+    return Response(response.content, status_code=response.status_code, headers=passed)
+
+app = Starlette(routes=[Route("/api/flagship/ofrep/v1/{path:path}", flagship, methods=["POST"])])
+```
+
+The provider can't see whether the proxy adds credentials, so an explicit URL always behaves as authenticated: it asks for streams, connects straight to the stream URL (the proxy isn't in that path), refetches through the proxy when notified, and polls the same URL every `fallback_poll_interval` (60 seconds) while there is no working stream.
+
+| The proxy must | Otherwise |
+| --- | --- |
+| Forward the `Flagship-Event-Stream` request header | No stream is advertised; the provider polls forever |
+| Forward the caller's `Origin` header, if it sends one | No stream is advertised for browser requests |
+| Forward `If-None-Match`, and return `ETag` and `304` unchanged | Every poll returns a full body |
+| Forward the query string, including `flagConfigEtag` | A refetch after a change can return a cached previous version |
+| Return the response body unchanged, including `eventStreams` and `metadata.version` | No stream, or refetch hints that don't match |
+| Not cache responses that contain `eventStreams` (they carry a short-lived token) | Clients get expired stream URLs |
+| Keep the token server-side, and authorize the caller before forwarding | Anyone who can reach the proxy can evaluate every flag |
+
+If no response from the URL advertises a stream, the provider logs once at `WARNING` (*"The response from ofrep_base_url advertised no event stream, so changes are polled every 60 s. If this is a proxy, forward the Flagship-Event-Stream and Origin headers and return the body unchanged."*). That is also what happens when the URL is an app's public base URL (`.../apps/{app_id}/public`): correct, but polled every 60 seconds rather than the 30 second public default; set `fallback_poll_interval` to change it. A proxied provider never logs the public-mode message.
+
+### What each setup sees
+
+| Setup | Private flags | Public flags | Latency of a change |
+| --- | --- | --- | --- |
+| Credentials, streams | Yes | Yes | About 1 s |
+| Credentials, streams, fallback active | Yes | Yes | Up to `fallback_poll_interval` |
+| Credentials, polling | Yes | Yes | Up to `poll_interval` |
+| No credentials (default or `"polling"`) | No | Yes | Up to the polling interval (30 s default) |
+| Behind a backend proxy, streams | Yes | Yes | About 1 s |
+| Behind a backend proxy, fallback active | Yes | Yes | Up to `fallback_poll_interval` |
+
+### Checking the current mode
+
+`provider.change_detection` is a read-only `ChangeDetectionStatus`:
+
+```python
+status = provider.change_detection
+status.access    # "authenticated", "public" or "proxied"
+status.mode      # "stream", "polling" or "none"
+status.fallback  # True while polling stands in for a stream
+status.reason    # why there is no stream, e.g. "no credentials", "no event stream advertised"
+status.since     # datetime (UTC) of the last change of mode, fallback or reason
+```
+
+Use it to show "live" or "refreshing every 60 s", or to spot a provider that is in public mode by mistake. `mode` is `"stream"` from the moment a response advertises streams, including a brief reconnect. `FlagshipServerProvider` has the same property: `"stream"` while a configuration event stream is connected, `"polling"` while local definitions are refreshed only by the timer, and `"none"` for HTTP evaluation, which asks the server on every call. `TelemetryHook` records `access` and `change_detection_mode` on every event.
 
 ## Evaluation context
 
@@ -264,7 +422,7 @@ The provider never throws from a resolution method. On error the OpenFeature SDK
 
 | Error code        | Cause                                                          |
 | ----------------- | -------------------------------------------------------------- |
-| `FLAG_NOT_FOUND`  | Flag key does not exist (HTTP 404)                             |
+| `FLAG_NOT_FOUND`  | Flag key does not exist (HTTP 404), or the flag is not public and the provider has no credentials |
 | `TYPE_MISMATCH`   | The flag's resolved type does not match the requested type     |
 | `INVALID_CONTEXT` | The evaluation context contains unsupported or cyclic values  |
 | `PARSE_ERROR`     | The API response was not a valid evaluation response           |
@@ -284,7 +442,7 @@ api.add_hooks([LoggingHook()])
 api.add_hooks([TelemetryHook(lambda event: analytics.track("flag_evaluated", event))])
 ```
 
-`TelemetryEvent` fields: `type`, `flag_key`, `timestamp`, `duration_ms`, `value`, `reason`, `variant`, `error_code`, `error_message`, `context`, `hints`.
+`TelemetryEvent` fields: `type`, `flag_key`, `timestamp`, `duration_ms`, `value`, `reason`, `variant`, `error_code`, `error_message`, `context`, `hints`, `access`, `change_detection_mode`. The last two come from the `change_detection` status of the provider registered for the evaluating client's domain (or of the provider passed as `TelemetryHook(on_event, provider=...)`), so you can graph how often clients run in public mode or in a polling fallback.
 
 ## Provider events
 

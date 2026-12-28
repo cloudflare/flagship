@@ -134,6 +134,8 @@ The Python SDK is published as `cloudflare-flagship` and supports HTTP evaluatio
 - `FlagshipClient` handles endpoint construction, auth headers, retries, timeouts, and response parsing.
 - `FlagshipServerProvider` implements the OpenFeature Python provider interface.
 - With `local_evaluation=True`, the provider downloads flag definitions, evaluates flags in-process, and refreshes definitions in the background.
+- `FlagshipClientProvider` is the OFREP static-context provider: one bulk evaluation per context, refreshed by event streams with a polling fallback, or by polling alone.
+- Without credentials, `app_id` + `account_id` selects the app's public routes (public flags only); `endpoint` and `ofrep_base_url` are used as given.
 - Sync and async evaluation APIs are supported.
 - Native Cloudflare Workers binding mode is not available in Python.
 

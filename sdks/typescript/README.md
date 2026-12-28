@@ -147,7 +147,7 @@ Notes:
 - `accountId` is always required in local mode, including when `endpoint` is used.
 - With `endpoint`, the URL path must end in `/evaluate` so `/definitions` can be derived.
 - Local evaluations do **not** appear in server-side analytics.
-- A condition with `case_sensitive: false` compares `equals`, `not_equals`, `contains`, `starts_with`, `ends_with`, `in`, `not_in`, `has` and `not_has` case-insensitively, but only when both the context value and the condition value are strings (numbers and booleans still compare exactly, so `true` does not match `"TRUE"`). Matching uses `toLowerCase()`, not full Unicode case folding, so `STRASSE` does not match `straße`. Other conditions in the same rule, including siblings in the same AND/OR group, are unaffected. Ordering operators and rollout bucketing ignore it, and a rule-level `case_sensitive` has no effect. Absent or `true` means case-sensitive.
+- A condition with `case_sensitive: false` compares `equals`, `not_equals`, `contains`, `starts_with`, `ends_with`, `in`, `not_in`, `has` and `not_has` case-insensitively, but only between two strings; array operators decide this element by element. Other pairs are still converted to strings and compared without case folding, so `1` matches `"1"`, but `true` does not match `"TRUE"`. Matching uses `toLowerCase()`, not full Unicode case folding, so `STRASSE` does not match `straße`. Other conditions in the same rule, including siblings in the same AND/OR group, are unaffected. Ordering operators and rollout bucketing ignore it, and a rule-level `case_sensitive` has no effect. Absent or `true` means case-sensitive.
 - See [`examples/server-local.ts`](./examples/server-local.ts).
 
 ## Quick start — browser

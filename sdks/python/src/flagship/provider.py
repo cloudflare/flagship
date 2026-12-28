@@ -31,7 +31,7 @@ from openfeature.provider import AbstractProvider, Metadata
 from ._evaluate import FlagConfigError, evaluate_flag
 from ._metadata import to_flag_metadata
 from ._types import FlagshipEvaluationResponse
-from .client import FLAGSHIP_DEFAULT_BASE_URL, FlagshipClient, resolve_definitions_endpoint
+from .client import FLAGSHIP_DEFAULT_BASE_URL, FlagshipClient, _BadRequestError, resolve_definitions_endpoint
 from .context import normalize_context
 from .sse import StreamAuthError, parse_sse_lines, stream_url
 
@@ -41,6 +41,20 @@ _logger = logging.getLogger("flagship")
 
 _DEFAULT_REFRESH_INTERVAL = 30.0
 _REFRESH_JOIN_TIMEOUT = 5.0
+# Waits after each failed attempt to apply a configuration event.
+_EVENT_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 16.0)
+# How often an event the server could not confirm is retried once those attempts run out.
+_PENDING_RETRY_INTERVAL = 30.0
+
+
+class _NotPropagatedError(GeneralError):
+    """The server answered, but with a version other than the one an event announced."""
+
+
+def _answered(error: Exception) -> bool:
+    """Whether a failed refresh got a definite answer, as opposed to 5xx or a network error."""
+    return isinstance(error, (_NotPropagatedError, FlagNotFoundError, StreamAuthError, ParseError, _BadRequestError))
+
 
 _TYPE_MAP: dict[FlagType, type | tuple[type, ...]] = {
     FlagType.BOOLEAN: bool,
@@ -147,6 +161,12 @@ class FlagshipServerProvider(AbstractProvider):
         self._refresh_lock = threading.RLock()
         self._remote_version: str | None = None
         self._local_version: str | None = None
+        # Version announced by an event that has not been applied yet. When every attempt
+        # fails with 5xx or network errors it is kept until a hinted refetch is answered
+        # or a newer event replaces it; unhinted refreshes are skipped meanwhile.
+        self._pending_hint: str | None = None
+        self._pending_thread: threading.Thread | None = None
+        self._refresh_answered = True
         # Generation counter: bumped on every initialize() and shutdown() so
         # in-flight refreshes from a previous session cannot apply their result
         # after close or re-init. A boolean "closed" flag is not enough.
@@ -181,21 +201,23 @@ class FlagshipServerProvider(AbstractProvider):
             self._terminal = False
             self._remote_version = None
             self._local_version = None
+            self._pending_hint = None
             self._stop_event.set()
             old_thread = self._refresh_thread
             old_event_thread = self._event_thread
+            old_pending_thread = self._pending_thread
             old_stream = self._active_stream
             self._refresh_thread = None
             self._event_thread = None
+            self._pending_thread = None
             self._active_stream = None
             self._stop_event = threading.Event()
 
         if old_stream is not None:
             old_stream.close()
-        if old_thread is not None and old_thread.is_alive():
-            old_thread.join(timeout=_REFRESH_JOIN_TIMEOUT)
-        if old_event_thread is not None and old_event_thread.is_alive():
-            old_event_thread.join(timeout=_REFRESH_JOIN_TIMEOUT)
+        for old in (old_thread, old_event_thread, old_pending_thread):
+            if old is not None and old.is_alive():
+                old.join(timeout=_REFRESH_JOIN_TIMEOUT)
 
         if self._local_evaluation:
             self._fetch_and_apply_snapshot(initial=True, epoch=epoch)
@@ -243,19 +265,22 @@ class FlagshipServerProvider(AbstractProvider):
             self._snapshot = None
             self._stale = False
             self._terminal = False
+            self._pending_hint = None
             self._stop_event.set()
             thread = self._refresh_thread
             event_thread = self._event_thread
+            pending_thread = self._pending_thread
             stream = self._active_stream
             self._refresh_thread = None
             self._event_thread = None
+            self._pending_thread = None
             self._active_stream = None
         if stream is not None:
             stream.close()
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=_REFRESH_JOIN_TIMEOUT)
-        if event_thread is not None and event_thread.is_alive():
-            event_thread.join(timeout=_REFRESH_JOIN_TIMEOUT)
+        current = threading.current_thread()
+        for old in (thread, event_thread, pending_thread):
+            if old is not None and old is not current and old.is_alive():
+                old.join(timeout=_REFRESH_JOIN_TIMEOUT)
 
     def resolve_boolean_details(
         self,
@@ -457,7 +482,12 @@ class FlagshipServerProvider(AbstractProvider):
             # landed during the wait is observed immediately.
             if epoch != self._epoch:
                 return
-            self._fetch_and_apply_snapshot(initial=False, epoch=epoch)
+            with self._refresh_lock:
+                if self._pending_hint is not None:
+                    # An unhinted answer could predate the announced change and would end the
+                    # stale state early; the hinted attempts refresh the snapshot instead.
+                    continue
+                self._fetch_and_apply_snapshot(initial=False, epoch=epoch)
 
     def _fetch_and_apply_snapshot(
         self,
@@ -469,6 +499,7 @@ class FlagshipServerProvider(AbstractProvider):
         notification: bool = False,
     ) -> bool:
         with self._refresh_lock:
+            self._refresh_answered = True
             try:
                 current_etag = self._snapshot[0] if self._snapshot is not None else None
                 # Skip empty etag — conditional refresh is unavailable without one.
@@ -480,7 +511,7 @@ class FlagshipServerProvider(AbstractProvider):
 
                 if result is None:
                     if expected_version:
-                        raise GeneralError("Configuration version has not propagated")
+                        raise _NotPropagatedError("Configuration version has not propagated")
                     self._log_debug("[Flagship] Definitions not modified (304)")
                     self._terminal = False
                     if self._stale:
@@ -490,7 +521,7 @@ class FlagshipServerProvider(AbstractProvider):
 
                 flags, new_etag, version, _ = result
                 if expected_version and version != expected_version:
-                    raise GeneralError("Configuration version has not propagated")
+                    raise _NotPropagatedError("Configuration version has not propagated")
                 previous_flags = self._snapshot[1] if self._snapshot is not None else {}
                 previous_version = self._local_version
                 self._snapshot = (new_etag, flags)
@@ -515,6 +546,7 @@ class FlagshipServerProvider(AbstractProvider):
                     return False
                 if initial:
                     raise
+                self._refresh_answered = _answered(error)
                 if isinstance(error, (FlagNotFoundError, StreamAuthError)):
                     self._snapshot = None
                     self._local_version = None
@@ -540,12 +572,13 @@ class FlagshipServerProvider(AbstractProvider):
 
     def _refresh_remote_events(self, epoch: int, expected_version: str | None, notification: bool) -> bool:
         with self._refresh_lock:
+            self._refresh_answered = True
             try:
                 version, _ = self._client.fetch_bulk_version(expected_version)
                 if epoch != self._epoch:
                     return False
                 if expected_version and version != expected_version:
-                    raise GeneralError("Configuration version has not propagated")
+                    raise _NotPropagatedError("Configuration version has not propagated")
                 self._clear_cache()
                 if self._stale:
                     self._stale = False
@@ -556,24 +589,102 @@ class FlagshipServerProvider(AbstractProvider):
                 return True
             except StreamAuthError:
                 raise
-            except Exception:
+            except Exception as error:
+                self._refresh_answered = _answered(error)
                 return False
 
+    def _refresh_once(self, epoch: int, hint: str | None, notification: bool) -> bool:
+        if self._local_evaluation:
+            return self._fetch_and_apply_snapshot(
+                initial=False, epoch=epoch, expected_version=hint, unconditional=True, notification=notification
+            )
+        return self._refresh_remote_events(epoch, hint, notification)
+
     def _refresh_for_event(self, epoch: int, stop: threading.Event, hint: str | None, notification: bool) -> bool:
-        for attempt in range(5):
+        for delay in _EVENT_RETRY_DELAYS:
             if stop.is_set() or epoch != self._epoch:
                 return False
-            if self._local_evaluation:
-                success = self._fetch_and_apply_snapshot(
-                    initial=False, epoch=epoch, expected_version=hint, unconditional=True, notification=notification
-                )
-            else:
-                success = self._refresh_remote_events(epoch, hint, notification)
-            if success:
+            if self._refresh_once(epoch, hint, notification):
                 return True
-            if stop.wait(min(16, 2**attempt)):
+            if stop.wait(delay):
                 return False
         return False
+
+    def _apply_event(self, epoch: int, stop: threading.Event, hint: str | None) -> bool:
+        """Refresh for a change event. Returns ``False`` when the stream should reconnect.
+
+        When every attempt for a hinted version fails without an answer (5xx after the
+        client's retries, or a network error), the hint is kept rather than dropped: the
+        provider stays stale, cached evaluations are discarded, and a background retry
+        keeps asking for that version until the server confirms it or a newer event
+        replaces it. The stream stays open so that newer event can arrive.
+        """
+        with self._refresh_lock:
+            # A newer event supersedes one that is still waiting.
+            self._pending_hint = hint
+        confirmed = self._refresh_for_event(epoch, stop, hint, True)
+        with self._refresh_lock:
+            if self._pending_hint != hint or hint is None:
+                return confirmed
+            if confirmed or self._refresh_answered or stop.is_set() or epoch != self._epoch:
+                self._pending_hint = None
+                return confirmed
+            self._hold_pending(epoch, stop, hint)
+        return True
+
+    def _hold_pending(self, epoch: int, stop: threading.Event, hint: str) -> None:
+        """Start the background retry for ``hint``. Caller holds ``_refresh_lock``."""
+        # Cached evaluations predate the announced change.
+        self._clear_cache()
+        if (self._local_evaluation or self._cache is not None) and not self._stale:
+            self._stale = True
+            self.emit_provider_stale(ProviderEventDetails(message="Configuration change could not be confirmed"))
+        self._log_error("[Flagship] Configuration change not confirmed by the server; retrying in the background")
+        with self._lifecycle_lock:
+            if stop.is_set() or epoch != self._epoch or self._pending_thread is not None:
+                return
+            thread = threading.Thread(
+                target=self._pending_loop, args=(epoch, stop), name="flagship-pending-refetch", daemon=True
+            )
+            self._pending_thread = thread
+            thread.start()
+
+    def _pending_loop(self, epoch: int, stop: threading.Event) -> None:
+        """Retry the pending hint until it is answered, superseded, or the provider stops."""
+        while not stop.wait(_PENDING_RETRY_INTERVAL * (0.75 + random.random() * 0.5)):
+            with self._refresh_lock:
+                if epoch != self._epoch:
+                    return
+                try:
+                    done = self._retry_pending(epoch)
+                except StreamAuthError:
+                    # Credentials were rejected; the event loop reports that on its next request.
+                    self._pending_hint = None
+                    self._clear_cache()
+                    done = True
+                if done:
+                    with self._lifecycle_lock:
+                        if epoch == self._epoch:
+                            self._pending_thread = None
+                    return
+
+    def _retry_pending(self, epoch: int) -> bool:
+        """One hinted attempt for the pending hint. Returns whether nothing is pending any more.
+
+        Caller holds ``_refresh_lock``.
+        """
+        hint = self._pending_hint
+        if hint is None:
+            return True
+        if self._refresh_once(epoch, hint, True):
+            self._pending_hint = None
+            return True
+        if not self._refresh_answered:
+            return False
+        # The server answered with another version: accept what it serves now.
+        self._pending_hint = None
+        self._refresh_once(epoch, None, True)
+        return True
 
     def _event_loop(self, epoch: int, stop: threading.Event) -> None:
         delay = 0.5
@@ -608,16 +719,22 @@ class FlagshipServerProvider(AbstractProvider):
                         if stop.is_set() or epoch != self._epoch:
                             return
                         self._active_stream = response
-                    if not self._refresh_for_event(epoch, stop, None, connected or not self._local_evaluation):
+                    with self._refresh_lock:
+                        # The catch-up is unhinted, so with a hint pending it is replaced
+                        # by a hinted attempt; the background retry continues if that fails.
+                        caught_up = self._pending_hint is not None
+                        if caught_up:
+                            self._retry_pending(epoch)
+                    if not caught_up and not self._refresh_for_event(
+                        epoch, stop, None, connected or not self._local_evaluation
+                    ):
                         raise GeneralError("Configuration catch-up failed")
                     connected = True
                     for hint in parse_sse_lines(response.iter_lines()):
                         if stop.is_set() or epoch != self._epoch:
                             return
                         version = hint.get("etag")
-                        if not self._refresh_for_event(
-                            epoch, stop, version if isinstance(version, str) else None, True
-                        ):
+                        if not self._apply_event(epoch, stop, version if isinstance(version, str) else None):
                             raise GeneralError("Configuration refresh failed")
                     raise GeneralError("Configuration stream closed")
             except StreamAuthError:

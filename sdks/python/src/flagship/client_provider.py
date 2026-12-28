@@ -158,6 +158,10 @@ class FlagshipClientProvider(AbstractProvider):
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._session: _StreamSession | None = None
+        # The newest change event whose version the server has not served yet. It is kept
+        # until a hinted refresh is answered, so an unconfirmed change is never dropped,
+        # and while it is set an unhinted answer does not end the stale state.
+        self._pending_hint: _Hint | None = None
         self._pause_timer: threading.Timer | None = None
         self._blocked_until = 0.0
         self._stale = False
@@ -295,6 +299,7 @@ class FlagshipClientProvider(AbstractProvider):
             previous = self._snapshot
             self._snapshot = None
             self._context = evaluation_context
+            self._pending_hint = None
             self._stale = False
             self._fatal = False
             self._stop = threading.Event()
@@ -405,7 +410,16 @@ class FlagshipClientProvider(AbstractProvider):
                 if result is not None:
                     self._snapshot = _snapshot(self._context, result)
                 current = self._snapshot
-            self._recover()
+                pending = self._pending_hint
+                if pending is not None and (
+                    (hint is pending and pending.etag is None)
+                    or (current is not None and current.version == pending.etag)
+                ):
+                    pending = self._pending_hint = None
+            # An answer to a refresh that did not carry the pending hint may predate the
+            # announced change, so it does not make the provider ready again.
+            if pending is None or hint is pending:
+                self._recover()
             if result is not None:
                 self._emit_changed(previous, current, force=notification)
                 session = self._session
@@ -476,6 +490,8 @@ class _StreamSession:
         self._events: queue.Queue[object] = queue.Queue()
         self._suspended = threading.Event()
         self._wake = threading.Event()
+        self._attempt = 0
+        self._retry_at = 0.0
         self.connected = False
         self.inactivity_delay = inactivity_delay(descriptors)
 
@@ -491,6 +507,8 @@ class _StreamSession:
             if descriptors is None:
                 result = self._provider._refresh("discover", epoch=self._epoch)
                 descriptors = result.event_streams if isinstance(result, BulkEvaluation) else []
+            # Rediscovery is unhinted, so a hint that is still pending is retried here too.
+            self._refresh_pending()
             urls = stream_urls(descriptors, self._provider._client.bulk_endpoint or "")
             if urls:
                 self.inactivity_delay = inactivity_delay(descriptors) or self.inactivity_delay
@@ -531,12 +549,17 @@ class _StreamSession:
         ever_connected = False
         try:
             while self._active():
+                timeout = 0.5
+                if self._provider._pending_hint is not None:
+                    timeout = min(timeout, max(0.0, self._retry_at - time.monotonic()))
                 try:
-                    item = self._events.get(timeout=0.5)
+                    item = self._events.get(timeout=timeout)
                 except queue.Empty:
                     with self._lock:
                         self.connected = len(self._responses) == len(urls)
                     ever_connected = ever_connected or self.connected
+                    if self._provider._pending_hint is not None and time.monotonic() >= self._retry_at:
+                        self._refresh_pending()
                     continue
                 if item is _CLOSED:
                     return ever_connected
@@ -554,7 +577,12 @@ class _StreamSession:
                         break
                     hint = following
                 assert isinstance(hint, _Hint)
-                self._refresh_for(hint)
+                if not self._active():
+                    return ever_connected
+                # A newer event replaces a hint that is still waiting to be confirmed.
+                self._provider._pending_hint = hint
+                self._attempt = 0
+                self._refresh_pending()
                 if closed:
                     return ever_connected
             return ever_connected
@@ -564,17 +592,27 @@ class _StreamSession:
             for reader in readers:
                 reader.join(timeout=_JOIN_TIMEOUT)
 
-    def _refresh_for(self, hint: _Hint) -> None:
-        """Refresh until the observed version matches the hinted one, with bounded retries."""
-        for attempt, delay in enumerate((0.0, *_HINT_RETRY_DELAYS)):
-            if delay and self._stop.wait(delay):
-                return
-            result = self._provider._refresh("hint", hint, notification=attempt == 0, epoch=self._epoch)
-            if result is False:
-                continue
-            snapshot = self._provider._snapshot
-            if hint.etag is None or (snapshot is not None and snapshot.version == hint.etag):
-                return
+    def _refresh_pending(self) -> None:
+        """Make one hinted refresh attempt and schedule the next one if it is still needed.
+
+        A refresh the server did not answer (5xx after the client's retries, a network
+        error, a rate limit) keeps the hint and is retried with capped backoff for as
+        long as the session lives. A refresh that was answered with another version is
+        retried a bounded number of times, then the answer is accepted.
+        """
+        provider = self._provider
+        hint = provider._pending_hint
+        if hint is None:
+            return
+        attempt = self._attempt
+        self._attempt += 1
+        result = provider._refresh("hint", hint, notification=attempt == 0, epoch=self._epoch)
+        if provider._pending_hint is not hint:
+            return
+        if result is not False and attempt >= len(_HINT_RETRY_DELAYS):
+            provider._pending_hint = None
+            return
+        self._retry_at = time.monotonic() + _HINT_RETRY_DELAYS[min(attempt, len(_HINT_RETRY_DELAYS) - 1)]
 
     def _read(self, url: str) -> None:
         client = self._provider._client

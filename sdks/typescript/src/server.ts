@@ -55,6 +55,8 @@ export type {
 	FlagshipServerProviderOptions,
 	FlagshipCacheOptions,
 	FlagshipLocalEvaluationOptions,
+	FlagshipAccessMode,
+	FlagshipChangeDetectionStatus,
 } from './index.js';
 
 // Export server provider
@@ -63,4 +65,4 @@ export { FlagshipServerProvider } from './server-provider.js';
 // Export hooks (server-sdk only)
 export { LoggingHook } from './hooks/logging-hook.js';
 export { TelemetryHook } from './hooks/telemetry-hook.js';
-export type { TelemetryEvent } from './hooks/telemetry-hook.js';
+export type { TelemetryEvent, TelemetryHookOptions } from './hooks/telemetry-hook.js';

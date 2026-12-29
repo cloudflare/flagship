@@ -221,6 +221,8 @@ The provider never throws from a resolution method. On error the OpenFeature SDK
 
 404 and 400 responses are never retried. All other failures are retried up to `retries` times.
 
+A 429 response whose `Retry-After` is longer than `retry_delay` (for example, when an account has reached a usage limit) is not retried either. The evaluation resolves to the default value with `GENERAL` and the server's message, and until the `Retry-After` time passes, further evaluations resolve the same way without sending a request. `Retry-After` is capped at 24 hours.
+
 ## Hooks
 
 ```python

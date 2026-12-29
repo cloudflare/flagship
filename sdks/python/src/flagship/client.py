@@ -2,6 +2,8 @@ import asyncio
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, TypeVar
 from urllib.parse import quote
 
@@ -22,12 +24,25 @@ FLAGSHIP_DEFAULT_BASE_URL = "https://api.cloudflare.com"
 
 _MAX_RETRIES = 10
 _MAX_RETRY_DELAY = 30.0
+# Upper bound applied to a Retry-After value, so a bad header cannot pause evaluations indefinitely.
+_MAX_RETRY_AFTER = 24 * 60 * 60.0
 
 T = TypeVar("T")
 
 
 class _BadRequestError(GeneralError):
     """400 Bad Request — terminal, never retried."""
+
+
+class _RateLimitedError(GeneralError):
+    """429 with a Retry-After longer than the retry delay — final, never retried.
+
+    ``retry_after`` is the number of seconds the server asked the client to wait.
+    """
+
+    def __init__(self, error_message: str, retry_after: float) -> None:
+        super().__init__(error_message)
+        self.retry_after = retry_after
 
 
 @dataclass(frozen=True)
@@ -50,6 +65,10 @@ class FlagshipClient:
         client = FlagshipClient(app_id="app-abc123", account_id="acct-456", auth_token="token")
 
     Retries are attempted on transient errors. 404 and 400 responses are never retried.
+
+    A 429 whose ``Retry-After`` is longer than ``retry_delay`` (for example, an
+    account usage limit) is not retried either. Until that time passes,
+    evaluations raise the same error without sending a request.
     """
 
     def __init__(
@@ -77,6 +96,8 @@ class FlagshipClient:
         self._headers_factory = _compose_headers_factory(auth_token, headers_factory)
         self._sync_client = httpx.Client(timeout=timeout)
         self._async_client = httpx.AsyncClient(timeout=timeout)
+        # (deadline, message) while the server has asked the client to stop sending evaluations.
+        self._rate_limit: tuple[float, str] | None = None
 
     def close(self) -> None:
         self._sync_client.close()
@@ -95,7 +116,12 @@ class FlagshipClient:
         Raises :class:`openfeature.exception.ParseError` on malformed responses.
         """
         request = self._build_request(flag_key, context)
-        return self._fetch_with_retry_sync(request, retries_left=self.retries, parse=_parse_evaluation_response)
+        self._raise_if_rate_limited()
+        try:
+            return self._fetch_with_retry_sync(request, retries_left=self.retries, parse=_parse_evaluation_response)
+        except _RateLimitedError as e:
+            self._rate_limit = (_now() + e.retry_after, e.error_message or "")
+            raise
 
     async def evaluate_async(
         self, flag_key: str, context: EvaluationContext | None = None
@@ -105,7 +131,14 @@ class FlagshipClient:
         Same error contract as :meth:`evaluate`.
         """
         request = self._build_request(flag_key, context)
-        return await self._fetch_with_retry_async(request, retries_left=self.retries, parse=_parse_evaluation_response)
+        self._raise_if_rate_limited()
+        try:
+            return await self._fetch_with_retry_async(
+                request, retries_left=self.retries, parse=_parse_evaluation_response
+            )
+        except _RateLimitedError as e:
+            self._rate_limit = (_now() + e.retry_after, e.error_message or "")
+            raise
 
     def fetch_definitions(self, etag: str | None = None) -> tuple[dict[str, Any], str] | None:
         """Fetch the app's flag definitions for local evaluation.
@@ -141,6 +174,17 @@ class FlagshipClient:
         params.update(context_to_query_params(context))
         return _HttpRequest("GET", self.endpoint, params=params)
 
+    def _raise_if_rate_limited(self) -> None:
+        """Fail an evaluation locally while a 429's ``Retry-After`` has not passed."""
+        rate_limit = self._rate_limit
+        if rate_limit is None:
+            return
+        deadline, message = rate_limit
+        remaining = deadline - _now()
+        if remaining > 0:
+            raise _RateLimitedError(message, remaining)
+        self._rate_limit = None
+
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str] | None:
         base = self._headers_factory() if self._headers_factory else {}
         if extra:
@@ -168,9 +212,10 @@ class FlagshipClient:
                 raise GeneralError(f"Request timeout after {self.timeout}s") from e
             except httpx.HTTPError as e:
                 raise GeneralError(f"Network error: {e}") from e
+            _raise_for_rate_limit(response, self.retry_delay)
             return parse(response)
-        except (FlagNotFoundError, _BadRequestError, ParseError):
-            # 404, 400, parse errors — deterministic, never retry.
+        except (FlagNotFoundError, _BadRequestError, _RateLimitedError, ParseError):
+            # 404, 400, a 429 with a long Retry-After, parse errors — never retry.
             raise
         except Exception:
             if retries_left > 0:
@@ -197,9 +242,10 @@ class FlagshipClient:
                 raise GeneralError(f"Request timeout after {self.timeout}s") from e
             except httpx.HTTPError as e:
                 raise GeneralError(f"Network error: {e}") from e
+            _raise_for_rate_limit(response, self.retry_delay)
             return parse(response)
-        except (FlagNotFoundError, _BadRequestError, ParseError):
-            # 404, 400, parse errors — deterministic, never retry.
+        except (FlagNotFoundError, _BadRequestError, _RateLimitedError, ParseError):
+            # 404, 400, a 429 with a long Retry-After, parse errors — never retry.
             raise
         except Exception:
             if retries_left > 0:
@@ -259,6 +305,63 @@ def _parse_definitions_response(response: httpx.Response) -> tuple[dict[str, Any
 
     etag = response.headers.get("etag") or ""
     return data["flags"], etag
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
+def _raise_for_rate_limit(response: httpx.Response, retry_delay: float) -> None:
+    """Raise when a 429 asks for a longer wait than the SDK retries after.
+
+    Retrying such a response (for example, an account usage limit that resets
+    in hours) cannot help, so it is final and carries the server's own message.
+    """
+    if response.status_code != 429:
+        return
+    retry_after = _parse_retry_after(response.headers.get("retry-after"))
+    if retry_after is None or retry_after <= retry_delay:
+        return
+    message = _rate_limit_message(response) or f"HTTP {response.status_code}: {response.reason_phrase}"
+    raise _RateLimitedError(message, retry_after)
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """Parse Retry-After (delta-seconds or an HTTP date ending in GMT) into seconds from now.
+
+    Capped at 24 hours. Returns ``None`` when the header is missing or malformed.
+    """
+    trimmed = (value or "").strip()
+    if not trimmed:
+        return None
+    if trimmed.isascii() and trimmed.isdigit():
+        return min(float(trimmed), _MAX_RETRY_AFTER)
+    if not trimmed.endswith(" GMT"):
+        return None
+    try:
+        when = parsedate_to_datetime(trimmed)
+    except (TypeError, ValueError):
+        return None
+    return min((when - datetime.now(timezone.utc)).total_seconds(), _MAX_RETRY_AFTER)
+
+
+def _rate_limit_message(response: httpx.Response) -> str | None:
+    """The server's message, prefixed with its numeric ``code`` unless the message already starts with it."""
+    try:
+        body: Any = response.json()
+    except Exception:
+        return None
+    if not isinstance(body, dict):
+        return None
+    errors = body.get("errors")
+    first_error = errors[0] if isinstance(errors, list) and errors and isinstance(errors[0], dict) else {}
+    candidates = (body.get("errorMessage"), body.get("errorDetails"), body.get("error"), first_error.get("message"))
+    message = next((c for c in candidates if isinstance(c, str)), None)
+    code = body.get("code")
+    if message is None or isinstance(code, bool) or not isinstance(code, int):
+        return message
+    prefix = f"{code}: "
+    return message if message.startswith(prefix) else f"{prefix}{message}"
 
 
 def _error_detail(response: httpx.Response) -> str:

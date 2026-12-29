@@ -251,7 +251,7 @@ Every option means the same in every access mode, and no combination is rejected
 | `stream_fallback` | `"polling"`, `"none"` | `"polling"` | What an `"sse"` provider does while it has no working stream: poll, or wait. |
 | `fallback_poll_interval` | Seconds | `60.0`, or `30.0` without credentials | Interval while the stream fallback is active. |
 
-Both intervals have a 5 second minimum; lower values are raised to it with a warning. Each poll is sent with `If-None-Match`, at the interval ±10%. A changed response updates the cache first and then emits `PROVIDER_CONFIGURATION_CHANGED` with `flags_changed` listing the keys whose evaluation changed; an unchanged one emits nothing.
+Both intervals have a 5 second minimum; lower values are raised to it with a warning, and `0` means unset. Each poll is sent with `If-None-Match`, at the interval ±10%. A changed response updates the cache first and then emits `PROVIDER_CONFIGURATION_CHANGED` with `flags_changed` listing the keys whose evaluation changed; an unchanged one emits nothing.
 
 ### No credentials
 
@@ -283,7 +283,7 @@ Public requests are rate limited per IP address, so everything behind one NAT or
 
 ```python
 FlagshipClientProvider(app_id=APP_ID, account_id=ACCOUNT_ID, auth_token=TOKEN)                                 # poll every 60 s
-FlagshipClientProvider(app_id=APP_ID, account_id=ACCOUNT_ID, auth_token=TOKEN, fallback_poll_interval=120.0)   # poll less often
+FlagshipClientProvider(app_id=APP_ID, account_id=ACCOUNT_ID, auth_token=TOKEN, fallback_poll_interval=120.0)   # fallback polls every 120 s
 FlagshipClientProvider(app_id=APP_ID, account_id=ACCOUNT_ID, auth_token=TOKEN, stream_fallback="none")         # wait for streams
 ```
 
@@ -292,7 +292,11 @@ Nothing to configure. The provider has no working stream, and polls the authenti
 - a bulk response advertises no event stream, or a stream connection is refused with `429` (the fallback starts at once);
 - a stream connection fails in any other way, or a reconnect fails, twice in a row. A single dropped connection that reconnects at once never starts polling.
 
-The provider logs once at `WARNING` when the fallback starts, naming the reason (*"Real-time updates are unavailable (stream capacity reached). Polling every 60 s until they resume."*), and once at `INFO` when streams resume. Every poll also asks for streams, and the provider connects as soon as a response advertises one; between polls, stream connections keep being retried. When a stream opens, polling stops. Poll failures are handled as in the table above, except that `401` and `403` are fatal. An authenticated provider never polls the public endpoint.
+The provider logs once at `WARNING` when the fallback starts, naming the reason (*"Real-time updates are unavailable (stream capacity reached). Polling every 60 s until they resume."*), and once at `INFO` when streams resume. Every poll also asks for streams, and the provider connects as soon as a response advertises one. When a stream opens, polling stops.
+
+`fallback_poll_interval` sets the cadence of the fallback polls, not of every request. While streams are advertised but can't be reached, the provider also keeps retrying the connection with its own backoff (0.5 to 30 seconds), and each retry starts with an unconditional bulk request for a fresh stream URL. A poll that asks for streams is answered in full when the account has streams enabled, because the response carries a new stream URL; it is a `304` only when no stream is on offer, as in public mode or behind a proxy that drops the stream header. A change event the server couldn't confirm before streams went away is carried by the next polls until it is answered.
+
+Poll failures are handled as in the table above, except that `401` and `403` are fatal. An authenticated provider never polls the public endpoint.
 
 With `stream_fallback="none"` the provider only waits: it is `STALE` while a stream is down and sees nothing until streams return.
 
@@ -354,7 +358,7 @@ The provider can't see whether the proxy adds credentials, so an explicit URL al
 | Not cache responses that contain `eventStreams` (they carry a short-lived token) | Clients get expired stream URLs |
 | Keep the token server-side, and authorize the caller before forwarding | Anyone who can reach the proxy can evaluate every flag |
 
-If no response from the URL advertises a stream, the provider logs once at `WARNING` (*"The response from ofrep_base_url advertised no event stream, so changes are polled every 60 s. If this is a proxy, forward the Flagship-Event-Stream and Origin headers and return the body unchanged."*). That is also what happens when the URL is an app's public base URL (`.../apps/{app_id}/public`): correct, but polled every 60 seconds rather than the 30 second public default; set `fallback_poll_interval` to change it. A proxied provider never logs the public-mode message.
+If no response from the URL advertises a stream, the provider logs once at `WARNING` (*"The response from ofrep_base_url advertised no event stream, so changes are polled every 60 s. If this is a proxy, forward the Flagship-Event-Stream and Origin headers and return the body unchanged."*). That is also what happens when the URL is an app's public base URL (`.../apps/{app_id}/public`): correct, but polled every 60 seconds rather than the 30 second public default; set `fallback_poll_interval` to change it. There, as in public mode, a `401` means the app has no public flags: it is not fatal and the provider keeps polling. A proxied provider never logs the public-mode message.
 
 ### What each setup sees
 
@@ -380,7 +384,7 @@ status.reason    # why there is no stream, e.g. "no credentials", "no event stre
 status.since     # datetime (UTC) of the last change of mode, fallback or reason
 ```
 
-Use it to show "live" or "refreshing every 60 s", or to spot a provider that is in public mode by mistake. `mode` is `"stream"` from the moment a response advertises streams, including a brief reconnect. `FlagshipServerProvider` has the same property: `"stream"` while a configuration event stream is connected, `"polling"` while local definitions are refreshed only by the timer, and `"none"` for HTTP evaluation, which asks the server on every call. `TelemetryHook` records `access` and `change_detection_mode` on every event.
+Use it to show "live" or "refreshing every 60 s", or to spot a provider that is in public mode by mistake. `mode` is `"stream"` from the moment a response advertises streams, including a brief reconnect. Before `initialize()`, after an `initialize()` that failed and left nothing running, and after `shutdown()`, it is `"none"` with the reason `"not initialized"`; after the server rejects the credentials it is `"none"` with `"authorization failed"`. `FlagshipServerProvider` has the same property: `"stream"` while a configuration event stream is connected, `"polling"` while local definitions are refreshed only by the timer (`"none"` with `"not initialized"` before `initialize()` and after `shutdown()`), and `"none"` for HTTP evaluation, which asks the server on every call. `TelemetryHook` records `access` and `change_detection_mode` on every event; it finds the provider through the evaluating client's domain, or takes it from `TelemetryHook(on_event, provider=...)`.
 
 ## Evaluation context
 
@@ -428,7 +432,7 @@ The provider never throws from a resolution method. On error the OpenFeature SDK
 | `PARSE_ERROR`     | The API response was not a valid evaluation response           |
 | `GENERAL`         | Network error, timeout, or any other transient failure         |
 
-404 and 400 responses are never retried. All other failures are retried up to `retries` times.
+404 and 400 responses are never retried. All other failures are retried up to `retries` times. Without credentials, a `429` or a `503` with `Retry-After` from the public route is not retried either, and evaluations fail without a request until the `Retry-After` time has passed.
 
 ## Hooks
 

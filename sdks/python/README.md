@@ -215,7 +215,7 @@ api.set_evaluation_context(context)
 
 The OpenFeature Python SDK doesn't notify providers when the evaluation context changes, so call `identify()` yourself. A resolution whose non-empty context differs from the provider's context raises `INVALID_CONTEXT` instead of returning another context's cached values.
 
-By default the provider streams changes and polls while no stream is available. See [Change detection](#change-detection) for the options, for running without credentials, and for running behind a backend proxy.
+By default the provider streams changes. Set `stream_fallback="polling"` or a polling interval to poll while no stream is available. See [Change detection](#change-detection) for the options, for running without credentials, and for running behind a backend proxy.
 
 Change events forward `etag` and `lastModified` to the refresh request; other refreshes revalidate with the stored response `ETag`. When the refresh for a change event keeps failing with `5xx` or network errors, the provider stays `STALE`, keeps the event, and retries it with backoff until the server confirms that version or a newer event replaces it. `FlagshipServerProvider` with `configuration_events` does the same.
 
@@ -225,7 +225,7 @@ To use any OFREP-compatible server, pass `ofrep_base_url` (the URL up to, but no
 
 ## Change detection
 
-Flagship pushes configuration changes over server-sent event streams, but only to authenticated clients. `FlagshipClientProvider` polls whenever a stream isn't possible, so a provider that can see changes never silently stops seeing them.
+Flagship pushes configuration changes over server-sent event streams, but only to authenticated clients. `FlagshipClientProvider` can poll while there is no working stream. Polling is opt-in ([OFREP ADR-0010](https://github.com/open-feature/protocol/blob/main/service/adrs/0010-disable-default-polling-for-static-context-providers.md)): set `stream_fallback="polling"` or a polling interval.
 
 ### Access mode
 
@@ -239,7 +239,7 @@ The provider picks its access mode once, at construction. It decides which endpo
 
 A `headers_factory` counts as credentials without being called. `base_url` only changes the host: with `app_id` + `account_id` the rules above still apply.
 
-Public mode is never silent. The provider logs once at `INFO` through the `flagship` logger (*"No credentials configured: evaluating public flags only, and polling for changes every 30 s instead of streaming. Pass auth_token to evaluate every flag and stream changes."*) and reports the mode in `provider.change_detection`. A flag that isn't public resolves to the default with `FLAG_NOT_FOUND` and the message *"Flag not found, or not public. This provider has no credentials, so it can only evaluate public flags."*
+Public mode is never silent. The provider logs once at `INFO` through the `flagship` logger (*"No credentials configured: evaluating public flags only, and not refreshing in the background. Pass auth_token to evaluate every flag and stream changes."*) and reports the mode in `provider.change_detection`. A flag that isn't public resolves to the default with `FLAG_NOT_FOUND` and the message *"Flag not found, or not public. This provider has no credentials, so it can only evaluate public flags."*
 
 A flag is public when it is marked `public: true` through the management API, which needs flag write permission. Making a flag public exposes its evaluated value and metadata to anyone, never its rules.
 
@@ -250,9 +250,9 @@ Every option means the same in every access mode, and no combination is rejected
 | Option | Values | Default | Meaning |
 | --- | --- | --- | --- |
 | `change_detection` | `"sse"`, `"polling"`, `"none"` | `"sse"` | `"sse"`: use streams, and the stream fallback while there is no working stream. `"polling"`: poll every `poll_interval`, never open a stream. `"none"`: refresh only on `initialize()` and `identify()`. |
-| `poll_interval` | Seconds | `fallback_poll_interval` | Interval for `change_detection="polling"`. Ignored otherwise. |
-| `stream_fallback` | `"polling"`, `"none"` | `"polling"` | What an `"sse"` provider does while it has no working stream: poll, or wait. |
-| `fallback_poll_interval` | Seconds | `60.0`, or `30.0` without credentials | Interval while the stream fallback is active. |
+| `poll_interval` | Seconds | `fallback_poll_interval` | Interval for `change_detection="polling"`. With `"sse"` it turns the fallback on, and is its interval when `fallback_poll_interval` is unset. |
+| `stream_fallback` | `"polling"`, `"none"` | `"polling"` when either interval is set, otherwise `"none"` | What an `"sse"` provider does while it has no working stream: poll, or wait. |
+| `fallback_poll_interval` | Seconds | `60.0`, or `30.0` without credentials | Interval while the stream fallback is active. Setting it turns the fallback on. |
 
 Both intervals have a 5 second minimum; lower values are raised to it with a warning, and `0` means unset. Each poll is sent with `If-None-Match`, at the interval ±10%. A changed response updates the cache first and then emits `PROVIDER_CONFIGURATION_CHANGED` with `flags_changed` listing the keys whose evaluation changed; an unchanged one emits nothing.
 
@@ -263,11 +263,11 @@ from openfeature import api
 from openfeature.event import ProviderEvent
 from flagship import FlagshipClientProvider
 
-api.set_provider(FlagshipClientProvider(app_id="your-app-id", account_id="your-account-id"))
+api.set_provider(FlagshipClientProvider(app_id="your-app-id", account_id="your-account-id", stream_fallback="polling"))
 api.add_handler(ProviderEvent.PROVIDER_CONFIGURATION_CHANGED, lambda details: print(details.flags_changed))
 ```
 
-No token and no polling option to remember. There is no stream to open, so the stream fallback is active from the start and the provider polls the public flags every `fallback_poll_interval` (30 seconds). `stream_fallback="none"` turns that off.
+No token. There is no stream to open, so polling is the only way to see changes: with `stream_fallback="polling"` the provider polls the public flags every `fallback_poll_interval` (30 seconds) from the start. Without it, or an interval, the provider evaluates on `initialize()` and `identify()` and makes no background requests. While the provider polls:
 
 | Response | Provider state | What the provider does |
 | --- | --- | --- |
@@ -282,15 +282,15 @@ Nothing is fatal in public mode. Because `initialize()` raises for an app with n
 
 Public requests are rate limited per IP address, so everything behind one NAT or proxy shares a limit. Keep the interval at 30 seconds or more for anything with many instances.
 
-### With credentials: fallback while streams are unavailable
+### With credentials: optional fallback while streams are unavailable
 
 ```python
-FlagshipClientProvider(app_id=APP_ID, account_id=ACCOUNT_ID, auth_token=TOKEN)                                 # poll every 60 s
+FlagshipClientProvider(app_id=APP_ID, account_id=ACCOUNT_ID, auth_token=TOKEN)                                 # streams only
 FlagshipClientProvider(app_id=APP_ID, account_id=ACCOUNT_ID, auth_token=TOKEN, fallback_poll_interval=120.0)   # fallback polls every 120 s
-FlagshipClientProvider(app_id=APP_ID, account_id=ACCOUNT_ID, auth_token=TOKEN, stream_fallback="none")         # wait for streams
+FlagshipClientProvider(app_id=APP_ID, account_id=ACCOUNT_ID, auth_token=TOKEN, stream_fallback="polling")      # fallback polls every 60 s
 ```
 
-Nothing to configure. The provider has no working stream, and polls the authenticated endpoint instead, when:
+By default the provider waits for a stream and never polls. With the fallback on, it has no working stream, and polls the authenticated endpoint instead, when:
 
 - a bulk response advertises no event stream, or a stream connection is refused with `429` (the fallback starts at once);
 - a stream connection fails in any other way, or a reconnect fails, twice in a row. A single dropped connection that reconnects at once never starts polling.
@@ -301,7 +301,7 @@ The provider logs once at `WARNING` when the fallback starts, naming the reason 
 
 Poll failures are handled as in the table above, except that `401` and `403` are fatal. An authenticated provider never polls the public endpoint.
 
-With `stream_fallback="none"` the provider only waits: it is `STALE` while a stream is down and sees nothing until streams return.
+Without the fallback the provider only waits: it is `STALE` while a stream is down and sees nothing until streams return.
 
 ### Polling instead of streams
 
@@ -349,11 +349,11 @@ async def flagship(request):
 app = Starlette(routes=[Route("/api/flagship/ofrep/v1/{path:path}", flagship, methods=["POST"])])
 ```
 
-The provider can't see whether the proxy adds credentials, so an explicit URL always behaves as authenticated: it asks for streams, connects straight to the stream URL (the proxy isn't in that path), refetches through the proxy when notified, and polls the same URL every `fallback_poll_interval` (60 seconds) while there is no working stream.
+The provider can't see whether the proxy adds credentials, so an explicit URL always behaves as authenticated: it asks for streams, connects straight to the stream URL (the proxy isn't in that path), refetches through the proxy when notified, and, with the fallback on, polls the same URL every `fallback_poll_interval` (60 seconds) while there is no working stream.
 
 | The proxy must | Otherwise |
 | --- | --- |
-| Forward the `Flagship-Event-Stream` request header | No stream is advertised; the provider polls forever |
+| Forward the `Flagship-Event-Stream` request header | No stream is advertised; only polling sees changes |
 | Forward the caller's `Origin` header, if it sends one | No stream is advertised for browser requests |
 | Forward `If-None-Match`, and return `ETag` and `304` unchanged | Every poll returns a full body |
 | Forward the query string, including `flagConfigEtag` | A refetch after a change can return a cached previous version |
@@ -361,7 +361,7 @@ The provider can't see whether the proxy adds credentials, so an explicit URL al
 | Not cache responses that contain `eventStreams` (they carry a short-lived token) | Clients get expired stream URLs |
 | Keep the token server-side, and authorize the caller before forwarding | Anyone who can reach the proxy can evaluate every flag |
 
-If no response from the URL advertises a stream, the provider logs once at `WARNING` (*"The response from ofrep_base_url advertised no event stream, so changes are polled every 60 s. If this is a proxy, forward the Flagship-Event-Stream and Origin headers and return the body unchanged."*). That is also what happens when the URL is an app's public base URL (`.../apps/{app_id}/public`): correct, but polled every 60 seconds rather than the 30 second public default; set `fallback_poll_interval` to change it. There, as in public mode, a `401` means the app has no public flags: it is not fatal and the provider keeps polling. A proxied provider never logs the public-mode message.
+If no response from the URL advertises a stream, the provider logs once at `WARNING` (*"The response from ofrep_base_url advertised no event stream, so changes are polled every 60 s. If this is a proxy, forward the Flagship-Event-Stream and Origin headers and return the body unchanged."*, or *"changes are not picked up"* without the fallback). That is also what happens when the URL is an app's public base URL (`.../apps/{app_id}/public`): correct, but polled every 60 seconds rather than the 30 second public default; set `fallback_poll_interval` to change it. There, as in public mode, a `401` means the app has no public flags: it is not fatal and the provider keeps polling. A proxied provider never logs the public-mode message.
 
 ### What each setup sees
 
@@ -370,7 +370,7 @@ If no response from the URL advertises a stream, the provider logs once at `WARN
 | Credentials, streams | Yes | Yes | About 1 s |
 | Credentials, streams, fallback active | Yes | Yes | Up to `fallback_poll_interval` |
 | Credentials, polling | Yes | Yes | Up to `poll_interval` |
-| No credentials (default or `"polling"`) | No | Yes | Up to the polling interval (30 s default) |
+| No credentials, polling | No | Yes | Up to the polling interval (30 s default) |
 | Behind a backend proxy, streams | Yes | Yes | About 1 s |
 | Behind a backend proxy, fallback active | Yes | Yes | Up to `fallback_poll_interval` |
 

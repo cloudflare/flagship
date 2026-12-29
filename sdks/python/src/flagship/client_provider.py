@@ -142,9 +142,10 @@ class FlagshipClientProvider(AbstractProvider):
 
     - ``"sse"`` (default): connect to every event stream the server advertises and
       refresh when notified. While there is no working stream, ``stream_fallback``
-      decides what happens: ``"polling"`` (default) polls every
-      ``fallback_poll_interval`` seconds until a stream opens, ``"none"`` waits.
-      Without credentials there is never a stream, so the fallback is always active.
+      decides what happens: ``"polling"`` polls every ``fallback_poll_interval`` seconds
+      until a stream opens, ``"none"`` waits. It defaults to ``"polling"`` when either
+      interval is set and to ``"none"`` otherwise. Without credentials there is never a
+      stream, so ``"none"`` makes no background requests.
     - ``"polling"``: never open a stream; refresh every ``poll_interval`` seconds
       (``fallback_poll_interval`` when unset).
     - ``"none"``: refresh only on ``initialize`` and ``identify``.
@@ -177,14 +178,14 @@ class FlagshipClientProvider(AbstractProvider):
         retry_delay: float = 1.0,
         change_detection: ChangeDetection = "sse",
         poll_interval: float | None = None,
-        stream_fallback: StreamFallback = "polling",
+        stream_fallback: StreamFallback | None = None,
         fallback_poll_interval: float | None = None,
         inactivity_delay: float | None = None,
         logging: bool = False,
     ) -> None:
         if change_detection not in ("sse", "polling", "none"):
             raise ValueError('Flagship: "change_detection" must be "sse", "polling", or "none"')
-        if stream_fallback not in ("polling", "none"):
+        if stream_fallback not in (None, "polling", "none"):
             raise ValueError('Flagship: "stream_fallback" must be "polling" or "none"')
         for name, value in (("poll_interval", poll_interval), ("fallback_poll_interval", fallback_poll_interval)):
             if value is not None and (not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0):
@@ -215,23 +216,24 @@ class FlagshipClientProvider(AbstractProvider):
         self._public_route = self._public or urlsplit(self._client.endpoint).path.endswith("/public/evaluate")
         self._initial_context = context
         self._change_detection: ChangeDetection = change_detection
-        self._stream_fallback: StreamFallback = stream_fallback
         self._logging = logging
-        # 0 means "unset" for both intervals; poll_interval only applies to chosen polling.
-        self._poll_interval = (
-            self._interval_option("poll_interval", poll_interval)
-            if poll_interval and change_detection == "polling"
-            else None
+        # 0 means "unset" for both intervals.
+        self._poll_interval = self._interval_option("poll_interval", poll_interval) if poll_interval else None
+        # Polling is opt-in: setting an interval asks for it, unless stream_fallback says otherwise.
+        self._stream_fallback: StreamFallback = stream_fallback or (
+            "polling" if poll_interval or fallback_poll_interval else "none"
         )
         self._fallback_poll_interval = (
             self._interval_option("fallback_poll_interval", fallback_poll_interval)
             if fallback_poll_interval
+            else self._poll_interval
+            if self._poll_interval
             else _PUBLIC_POLL_INTERVAL
             if self._public
             else _FALLBACK_POLL_INTERVAL
         )
-        if poll_interval and change_detection != "polling":
-            _logger.debug('[Flagship] "poll_interval" only applies to change_detection="polling"; ignoring it')
+        if poll_interval and change_detection == "none":
+            _logger.debug('[Flagship] "poll_interval" is ignored with change_detection="none"')
         self._inactivity_override = inactivity_delay
 
         self._context: EvaluationContext = EvaluationContext()

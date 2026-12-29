@@ -133,10 +133,14 @@ def messages(caplog: pytest.LogCaptureFixture, level: int, containing: str) -> l
 
 
 def public_provider(**options: Any) -> FlagshipClientProvider:
+    """A provider without credentials, with the opt-in stream fallback on."""
+    options.setdefault("stream_fallback", "polling")
     return FlagshipClientProvider(app_id="app", account_id="acct", base_url=BASE, retries=0, **options)
 
 
 def auth_provider(**options: Any) -> FlagshipClientProvider:
+    """A provider with credentials, with the opt-in stream fallback on."""
+    options.setdefault("stream_fallback", "polling")
     return FlagshipClientProvider(
         app_id="app", account_id="acct", base_url=BASE, auth_token="token", retries=0, **options
     )
@@ -294,11 +298,63 @@ def test_interval_defaults_and_the_five_second_minimum(caplog: pytest.LogCapture
     ]
 
 
-def test_poll_interval_without_chosen_polling_is_ignored_with_a_debug_log(caplog: pytest.LogCaptureFixture) -> None:
-    provider = auth_provider(poll_interval=1.0)
-    assert provider._interval() == 60.0
-    assert len(messages(caplog, logging.DEBUG, '"poll_interval" only applies')) == 1
-    assert not messages(caplog, logging.WARNING, "minimum")
+def test_poll_interval_is_ignored_without_change_detection_with_a_debug_log(caplog: pytest.LogCaptureFixture) -> None:
+    provider = auth_provider(change_detection="none", poll_interval=30.0)
+    assert not provider._polls_by_default()
+    assert len(messages(caplog, logging.DEBUG, '"poll_interval" is ignored')) == 1
+
+
+@pytest.mark.parametrize("token", [None, "token"])
+@respx.mock
+def test_the_stream_fallback_is_off_by_default(token: str | None) -> None:
+    route = respx.post(AUTH_BULK if token else PUBLIC_BULK).mock(return_value=bulk([flag("f", True)]))
+    provider = FlagshipClientProvider(app_id="app", account_id="acct", base_url=BASE, auth_token=token, retries=0)
+    clock = Clock(provider)
+    try:
+        provider.initialize(EvaluationContext())
+        quiet()
+        assert route.call_count == 1 and clock.waits == []
+        status = provider.change_detection
+        reason = "no event stream advertised" if token else "no credentials"
+        assert (status.mode, status.fallback, status.reason) == ("none", False, reason)
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("token", [None, "token"])
+@pytest.mark.parametrize(
+    ("options", "interval"),
+    [
+        ({"stream_fallback": "polling"}, None),
+        ({"fallback_poll_interval": 20.0}, 20.0),
+        ({"poll_interval": 20.0}, 20.0),
+        ({"poll_interval": 20.0, "fallback_poll_interval": 40.0}, 40.0),
+    ],
+)
+@respx.mock
+def test_the_stream_fallback_or_an_interval_turns_polling_on(
+    token: str | None, options: dict[str, Any], interval: float | None
+) -> None:
+    route = respx.post(AUTH_BULK if token else PUBLIC_BULK).mock(return_value=bulk([flag("f", True)]))
+    provider = FlagshipClientProvider(
+        app_id="app", account_id="acct", base_url=BASE, auth_token=token, retries=0, **options
+    )
+    expected = interval or (60.0 if token else 30.0)
+    clock = Clock(provider)
+    try:
+        provider.initialize(EvaluationContext())
+        wait_for(lambda: bool(clock.timed))
+        assert expected * 0.9 <= clock.timed[-1] <= expected * 1.1
+        assert (provider.change_detection.mode, provider.change_detection.fallback) == ("polling", True)
+        clock.tick()
+        wait_for(lambda: route.call_count == 2)
+    finally:
+        provider.shutdown()
+
+
+def test_an_explicit_stream_fallback_none_wins_over_an_interval() -> None:
+    provider = auth_provider(stream_fallback="none", poll_interval=20.0, fallback_poll_interval=20.0)
+    assert not provider._polls_by_default()
 
 
 # ── Case 1: no credentials ───────────────────────────────────────────────────
@@ -420,7 +476,9 @@ def test_public_retry_after_is_stale_waits_and_recovers(failure: httpx.Response,
     responses = iter([bulk([flag("f", True)]), failure, httpx.Response(304), httpx.Response(304)])
     route = respx.post(PUBLIC_BULK).mock(side_effect=lambda _request: next(responses))
     # Retries are on, to show that a server-paced failure is never retried at once.
-    provider = FlagshipClientProvider(app_id="app", account_id="acct", base_url=BASE, retries=3, retry_delay=0.0)
+    provider = FlagshipClientProvider(
+        app_id="app", account_id="acct", base_url=BASE, retries=3, retry_delay=0.0, stream_fallback="polling"
+    )
     clock = Clock(provider)
     seen = record(provider)
     try:
@@ -1205,7 +1263,7 @@ def test_proxied_provider_streams_and_refetches_through_the_proxy(caplog: pytest
     stream = respx.get(f"{STREAM}?ticket=t").mock(
         side_effect=lambda _request: open_stream([{"type": "refetchEvaluation", "etag": "v2"}])
     )
-    provider = FlagshipClientProvider(ofrep_base_url=PROXY, retries=0)
+    provider = FlagshipClientProvider(ofrep_base_url=PROXY, retries=0, stream_fallback="polling")
     clock = Clock(provider)
     seen = record(provider)
     try:
@@ -1236,7 +1294,7 @@ def test_proxy_that_drops_the_stream_header_is_polled_and_warned_about_once(capl
 
     route = respx.post(PROXY_BULK).mock(side_effect=proxy)
     public = respx.post(PUBLIC_BULK).mock(return_value=bulk([]))
-    provider = FlagshipClientProvider(ofrep_base_url=PROXY, retries=0)
+    provider = FlagshipClientProvider(ofrep_base_url=PROXY, retries=0, stream_fallback="polling")
     clock = Clock(provider)
     seen = record(provider)
     try:
@@ -1278,7 +1336,7 @@ def test_proxied_provider_with_streams_blocked_polls_through_the_proxy() -> None
         side_effect=handler
     )
     stream = respx.get(f"{STREAM}?ticket=t").mock(return_value=httpx.Response(429))
-    provider = FlagshipClientProvider(endpoint=f"{PROXY}/evaluate", retries=0)
+    provider = FlagshipClientProvider(endpoint=f"{PROXY}/evaluate", retries=0, stream_fallback="polling")
     clock = Clock(provider)
     lost = lost_at(provider, stream)
     seen = record(provider)
@@ -1590,7 +1648,7 @@ def test_public_base_url_treats_401_as_no_public_flags_and_keeps_polling() -> No
         return bulk([flag("f", True)]) if public["flags"] else httpx.Response(401)
 
     route = respx.post(PUBLIC_BULK).mock(side_effect=handler)
-    provider = FlagshipClientProvider(ofrep_base_url=f"{APP}/public", retries=0)
+    provider = FlagshipClientProvider(ofrep_base_url=f"{APP}/public", retries=0, stream_fallback="polling")
     clock = Clock(provider)
     seen = record(provider)
     try:
@@ -1621,7 +1679,7 @@ def test_public_base_url_treats_401_as_no_public_flags_and_keeps_polling() -> No
 def test_public_base_url_without_public_flags_at_initialize_is_not_fatal() -> None:
     responses = iter([httpx.Response(401), bulk([flag("f", True)])])
     route = respx.post(PUBLIC_BULK).mock(side_effect=lambda _request: next(responses))
-    provider = FlagshipClientProvider(ofrep_base_url=f"{APP}/public", retries=0)
+    provider = FlagshipClientProvider(ofrep_base_url=f"{APP}/public", retries=0, stream_fallback="polling")
     clock = Clock(provider)
     seen = record(provider)
     try:
@@ -1642,7 +1700,7 @@ def test_public_base_url_without_public_flags_at_initialize_is_not_fatal() -> No
 def test_a_proxy_that_answers_401_is_still_fatal() -> None:
     responses = iter([bulk([flag("f", True)]), httpx.Response(401)])
     respx.post(PROXY_BULK).mock(side_effect=lambda _request: next(responses))
-    provider = FlagshipClientProvider(ofrep_base_url=PROXY, retries=0)
+    provider = FlagshipClientProvider(ofrep_base_url=PROXY, retries=0, stream_fallback="polling")
     clock = Clock(provider)
     seen = record(provider)
     try:

@@ -22,6 +22,9 @@ const (
 	defaultRefreshInterval = 30 * time.Second
 	maxRetries             = 10
 	maxRetryDelay          = 30 * time.Second
+	// maxRetryAfter bounds a Retry-After value, so a bad header cannot pause
+	// evaluations indefinitely.
+	maxRetryAfter = 24 * time.Hour
 )
 
 // HeaderFactory returns request headers for a single Flagship API request.
@@ -113,6 +116,11 @@ type Error struct {
 	Message    string
 	StatusCode int
 	Err        error
+	// RetryAfter is set on a 429 response whose Retry-After is longer than the
+	// client's retry delay (capped at 24 hours). Such a response is not
+	// retried, and Message is the server's own message. It is the wait the
+	// server asked for when the response was received.
+	RetryAfter time.Duration
 }
 
 func (e *Error) Error() string {

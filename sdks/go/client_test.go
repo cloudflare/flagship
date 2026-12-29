@@ -458,6 +458,261 @@ func TestRetryDelayCappedAtMax(t *testing.T) {
 	}
 }
 
+const limitBody = `{"success":false,"error":"Account usage limit reached","errorCode":"GENERAL","code":10057}`
+
+// limitServer answers 429 with the given Retry-After (omitted when empty) for
+// the first `limited` requests, then succeeds. A negative `limited` never
+// succeeds.
+func limitServer(retryAfter string, body string, limited int32) (*httptest.Server, *atomic.Int32) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if n := calls.Add(1); limited >= 0 && n > limited {
+			writeEvaluationResponse(w, true, "on", "TARGETING_MATCH")
+			return
+		}
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(body))
+	}))
+	return server, &calls
+}
+
+// fakeClock replaces the client's clock so tests can move time forward.
+type fakeClock struct{ now time.Time }
+
+func newLimitClient(t *testing.T, endpoint string, options Options) (*FlagshipClient, *fakeClock) {
+	t.Helper()
+	options.Endpoint = endpoint
+	client, err := NewClient(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := &fakeClock{now: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}
+	client.now = func() time.Time { return clock.now }
+	return client, clock
+}
+
+func requireRateLimited(t *testing.T, err error, message string) *Error {
+	t.Helper()
+	requireFlagshipErrorCode(t, err, ErrorCodeGeneral)
+	flagshipErr, _ := asFlagshipError(err)
+	if flagshipErr.Error() != message {
+		t.Fatalf("message = %q, want %q", flagshipErr.Error(), message)
+	}
+	if flagshipErr.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", flagshipErr.StatusCode)
+	}
+	return flagshipErr
+}
+
+func Test429WithLongRetryAfterIsNotRetried(t *testing.T) {
+	server, calls := limitServer("3600", limitBody, -1)
+	defer server.Close()
+	client, _ := newLimitClient(t, server.URL, Options{Retries: 3, RetryDelay: time.Millisecond})
+
+	_, err := client.Evaluate(context.Background(), "k", openfeature.EvaluationContext{})
+
+	flagshipErr := requireRateLimited(t, err, "10057: Account usage limit reached")
+	if flagshipErr.RetryAfter != time.Hour {
+		t.Fatalf("RetryAfter = %s, want 1h", flagshipErr.RetryAfter)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls = %d, want 1", calls.Load())
+	}
+}
+
+func Test429WithShortRetryAfterIsStillRetried(t *testing.T) {
+	// Retry-After of one second equals the default retry delay.
+	server, calls := limitServer("1", limitBody, -1)
+	defer server.Close()
+	client, _ := newLimitClient(t, server.URL, Options{Retries: 1})
+
+	_, err := client.Evaluate(context.Background(), "k", openfeature.EvaluationContext{})
+
+	flagshipErr := requireRateLimited(t, err, "HTTP 429: 429 Too Many Requests")
+	if flagshipErr.RetryAfter != 0 {
+		t.Fatalf("RetryAfter = %s, want 0", flagshipErr.RetryAfter)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2", calls.Load())
+	}
+}
+
+func Test429WithoutUsableRetryAfterIsUnchanged(t *testing.T) {
+	for name, retryAfter := range map[string]string{
+		"missing":          "",
+		"unparsable":       "soon",
+		"negative":         "-5",
+		"fractional":       "3600.5",
+		"date without GMT": "2030-01-01T02:00:00Z",
+		"date in the past": "Mon, 31 Dec 2029 23:00:00 GMT",
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, calls := limitServer(retryAfter, limitBody, -1)
+			defer server.Close()
+			client, _ := newLimitClient(t, server.URL, Options{Retries: 1, RetryDelay: time.Millisecond})
+
+			_, err := client.Evaluate(context.Background(), "k", openfeature.EvaluationContext{})
+			requireRateLimited(t, err, "HTTP 429: 429 Too Many Requests")
+			_, _ = client.Evaluate(context.Background(), "k", openfeature.EvaluationContext{})
+
+			// Two attempts per call, and the second call was not skipped.
+			if calls.Load() != 4 {
+				t.Fatalf("calls = %d, want 4", calls.Load())
+			}
+		})
+	}
+}
+
+func TestRequestsAreSkippedUntilRetryAfterPasses(t *testing.T) {
+	server, calls := limitServer("3600", limitBody, 1)
+	defer server.Close()
+	client, clock := newLimitClient(t, server.URL, Options{})
+
+	_, first := client.Evaluate(context.Background(), "k", openfeature.EvaluationContext{})
+	requireRateLimited(t, first, "10057: Account usage limit reached")
+
+	clock.now = clock.now.Add(time.Hour - time.Second)
+	_, skipped := client.Evaluate(context.Background(), "other", openfeature.NewEvaluationContext("user-1", nil))
+	if skipped != first {
+		t.Fatalf("skipped = %v, want the first error", skipped)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls = %d, want 1", calls.Load())
+	}
+
+	clock.now = clock.now.Add(time.Second)
+	result, err := client.Evaluate(context.Background(), "k", openfeature.EvaluationContext{})
+	if err != nil || result.Value != true {
+		t.Fatalf("result = %#v, err = %v", result, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2", calls.Load())
+	}
+}
+
+func Test429PassesServerMessageThrough(t *testing.T) {
+	for name, tc := range map[string]struct{ body, want string }{
+		"prefixes the numeric code":        {limitBody, "10057: Account usage limit reached"},
+		"code already in the message":      {`{"error":"10057: Account usage limit reached","code":10057}`, "10057: Account usage limit reached"},
+		"message without a code":           {`{"error":"Account usage limit reached","errorCode":"GENERAL"}`, "Account usage limit reached"},
+		"errorDetails":                     {`{"errorDetails":"Account usage limit reached","errorCode":"GENERAL"}`, "Account usage limit reached"},
+		"non-numeric code":                 {`{"error":"Account usage limit reached","code":"10057"}`, "Account usage limit reached"},
+		"status when there is no message":  {`{"code":10057}`, "HTTP 429: 429 Too Many Requests"},
+		"status when the body is not JSON": {`limit`, "HTTP 429: 429 Too Many Requests"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _ := limitServer("3600", tc.body, -1)
+			defer server.Close()
+			client, _ := newLimitClient(t, server.URL, Options{})
+
+			_, err := client.Evaluate(context.Background(), "k", openfeature.EvaluationContext{})
+			requireRateLimited(t, err, tc.want)
+		})
+	}
+}
+
+func Test429AcceptsHTTPDateRetryAfter(t *testing.T) {
+	server, calls := limitServer("Tue, 01 Jan 2030 02:00:00 GMT", limitBody, 1)
+	defer server.Close()
+	client, clock := newLimitClient(t, server.URL, Options{})
+
+	_, err := client.Evaluate(context.Background(), "k", openfeature.EvaluationContext{})
+	if flagshipErr := requireRateLimited(t, err, "10057: Account usage limit reached"); flagshipErr.RetryAfter != 2*time.Hour {
+		t.Fatalf("RetryAfter = %s, want 2h", flagshipErr.RetryAfter)
+	}
+
+	clock.now = clock.now.Add(2*time.Hour - time.Second)
+	if _, err := client.Evaluate(context.Background(), "k", openfeature.EvaluationContext{}); err == nil {
+		t.Fatal("expected the evaluation to be skipped")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls = %d, want 1", calls.Load())
+	}
+
+	clock.now = clock.now.Add(time.Second)
+	if _, err := client.Evaluate(context.Background(), "k", openfeature.EvaluationContext{}); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2", calls.Load())
+	}
+}
+
+func Test429RetryAfterIsCappedAt24Hours(t *testing.T) {
+	for _, retryAfter := range []string{"99999999999", "99999999999999999999999999"} {
+		t.Run(retryAfter, func(t *testing.T) {
+			server, _ := limitServer(retryAfter, limitBody, 1)
+			defer server.Close()
+			client, clock := newLimitClient(t, server.URL, Options{})
+
+			_, err := client.Evaluate(context.Background(), "k", openfeature.EvaluationContext{})
+			if flagshipErr := requireRateLimited(t, err, "10057: Account usage limit reached"); flagshipErr.RetryAfter != 24*time.Hour {
+				t.Fatalf("RetryAfter = %s, want 24h", flagshipErr.RetryAfter)
+			}
+
+			clock.now = clock.now.Add(24 * time.Hour)
+			if _, err := client.Evaluate(context.Background(), "k", openfeature.EvaluationContext{}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestOtherStatusWithRetryAfterIsUnchanged(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "3600")
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	client, _ := newLimitClient(t, server.URL, Options{Retries: 1, RetryDelay: time.Millisecond})
+
+	_, err := client.Evaluate(context.Background(), "k", openfeature.EvaluationContext{})
+	requireFlagshipErrorCode(t, err, ErrorCodeGeneral)
+	if flagshipErr, _ := asFlagshipError(err); flagshipErr.RetryAfter != 0 || flagshipErr.Error() != "HTTP 503: 503 Service Unavailable" {
+		t.Fatalf("err = %#v", flagshipErr)
+	}
+	_, _ = client.Evaluate(context.Background(), "k", openfeature.EvaluationContext{})
+	if calls.Load() != 4 {
+		t.Fatalf("calls = %d, want 4", calls.Load())
+	}
+}
+
+func TestLimitedDefinitionsRequestDoesNotPauseEvaluations(t *testing.T) {
+	var definitionsCalls, evaluateCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/definitions") {
+			definitionsCalls.Add(1)
+			w.Header().Set("Retry-After", "3600")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(limitBody))
+			return
+		}
+		evaluateCalls.Add(1)
+		writeEvaluationResponse(w, true, "on", "TARGETING_MATCH")
+	}))
+	defer server.Close()
+	client, _ := newLimitClient(t, server.URL+"/evaluate", Options{Retries: 3, RetryDelay: time.Millisecond})
+
+	_, err := client.fetchDefinitions(context.Background(), "")
+	requireRateLimited(t, err, "10057: Account usage limit reached")
+	if definitionsCalls.Load() != 1 {
+		t.Fatalf("definitions calls = %d, want 1", definitionsCalls.Load())
+	}
+
+	if _, err := client.Evaluate(context.Background(), "k", openfeature.EvaluationContext{}); err != nil {
+		t.Fatal(err)
+	}
+	if evaluateCalls.Load() != 1 {
+		t.Fatalf("evaluate calls = %d, want 1", evaluateCalls.Load())
+	}
+}
+
 func newTestClient(t *testing.T, endpoint string) *FlagshipClient {
 	t.Helper()
 	c, err := NewClient(Options{Endpoint: endpoint, DisableRetries: true})

@@ -255,5 +255,8 @@ func fetchOnce[T any](
 	}
 	defer resp.Body.Close()
 
+	if err := c.rateLimitError(resp); err != nil {
+		return zero, err
+	}
 	return parse(resp)
 }

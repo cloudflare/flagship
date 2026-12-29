@@ -21,15 +21,22 @@ interface EvaluationRequest {
 	init: RequestInit;
 }
 
+/** `retryDelay` lets a parser decide whether a 429's `Retry-After` is worth waiting for. */
+type ResponseParser<T> = (response: Response, retryDelay: number) => Promise<T>;
+
 /**
  * Non-2xx statuses that represent a transient condition. Everything else in
  * the 4xx range is treated as a definitive answer and never retried.
  */
 const RETRYABLE_STATUSES = new Set([408, 425, 429]);
+/** Upper bound applied to a `Retry-After` value, so a bad header cannot pause evaluations indefinitely. */
+const MAX_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
 const noop = (): void => {};
 
 export class FlagshipClient {
 	private readonly options: ResolvedOptions;
+	/** Set while the server has asked, with a 429 and a long `Retry-After`, to stop sending evaluations. */
+	private rateLimit: { until: number; error: FlagshipError } | undefined;
 
 	constructor(options: FlagshipProviderOptions) {
 		const fetchOptions = buildFetchOptions(options);
@@ -56,6 +63,10 @@ export class FlagshipClient {
 	 * `options.fetch` overrides the transport for this call, and
 	 * `options.signal` cancels the in-flight HTTP request — aborting rejects
 	 * with `FlagshipErrorCode.ABORTED` and is never retried.
+	 *
+	 * A `429` whose `Retry-After` is longer than `retryDelay` is final: it is not
+	 * retried, and until that time passes `evaluate` and `evaluateAll` reject
+	 * with the same error without sending a request.
 	 */
 	async evaluate(flagKey: string, context: EvaluationContext, options?: FlagshipRequestOptions): Promise<FlagshipEvaluationResponse> {
 		const normalized = normalizeEvaluationContext(context);
@@ -68,7 +79,7 @@ export class FlagshipClient {
 		const signals = [options?.signal, this.options.signal].filter((signal): signal is AbortSignal => Boolean(signal));
 		const transport = options?.fetch ?? this.options.fetch ?? globalThis.fetch.bind(globalThis);
 
-		return this.fetchWithRetry(request, this.options.retries, transport, signals, parseEvaluationResponse);
+		return this.fetchEvaluation(request, transport, signals, parseEvaluationResponse);
 	}
 
 	/**
@@ -89,7 +100,7 @@ export class FlagshipClient {
 		const signals = [options?.signal, this.options.signal].filter((signal): signal is AbortSignal => Boolean(signal));
 		const transport = options?.fetch ?? this.options.fetch ?? globalThis.fetch.bind(globalThis);
 
-		return this.fetchWithRetry(request, this.options.retries, transport, signals, parseBulkResponse);
+		return this.fetchEvaluation(request, transport, signals, parseBulkResponse);
 	}
 
 	/**
@@ -130,6 +141,34 @@ export class FlagshipClient {
 	}
 
 	/**
+	 * Sends an evaluation request unless the server has asked the client to
+	 * wait: a 429 with a `Retry-After` longer than `retryDelay` is remembered,
+	 * and until it elapses evaluations fail locally with that same error.
+	 */
+	private async fetchEvaluation<T>(
+		request: EvaluationRequest,
+		transport: typeof globalThis.fetch,
+		signals: Array<AbortSignal>,
+		parse: ResponseParser<T>,
+	): Promise<T> {
+		if (this.rateLimit) {
+			if (Date.now() < this.rateLimit.until) {
+				throw this.rateLimit.error;
+			}
+			this.rateLimit = undefined;
+		}
+
+		try {
+			return await this.fetchWithRetry(request, this.options.retries, transport, signals, parse);
+		} catch (error) {
+			if (error instanceof FlagshipError && !error.retryable && error.retryAfter !== undefined) {
+				this.rateLimit = { until: Date.now() + error.retryAfter, error };
+			}
+			throw error;
+		}
+	}
+
+	/**
 	 * Fetch with retry logic. Only retries failures marked as retryable —
 	 * terminal responses (400, 401, 403, 404, …) and caller aborts are
 	 * propagated immediately.
@@ -139,7 +178,7 @@ export class FlagshipClient {
 		retriesLeft: number,
 		transport: typeof globalThis.fetch,
 		signals: Array<AbortSignal>,
-		parse: (response: Response) => Promise<T>,
+		parse: ResponseParser<T>,
 	): Promise<T> {
 		try {
 			return await this.fetchWithTimeout(request, this.options.timeout, transport, signals, parse);
@@ -167,7 +206,7 @@ export class FlagshipClient {
 		timeout: number,
 		transport: typeof globalThis.fetch,
 		signals: Array<AbortSignal>,
-		parse: (response: Response) => Promise<T>,
+		parse: ResponseParser<T>,
 	): Promise<T> {
 		const alreadyAborted = signals.find((signal) => signal.aborted);
 		if (alreadyAborted) {
@@ -188,7 +227,7 @@ export class FlagshipClient {
 				signal: merged.signal,
 			});
 
-			return await parse(response);
+			return await parse(response, this.options.retryDelay);
 		} catch (error) {
 			if (error instanceof FlagshipError) {
 				throw error;
@@ -211,9 +250,9 @@ export class FlagshipClient {
 	}
 }
 
-async function parseEvaluationResponse(response: Response): Promise<FlagshipEvaluationResponse> {
+async function parseEvaluationResponse(response: Response, retryDelay: number): Promise<FlagshipEvaluationResponse> {
 	if (!response.ok) {
-		throw await httpError(response);
+		throw await httpError(response, retryDelay);
 	}
 
 	const data = await response.json();
@@ -225,9 +264,9 @@ async function parseEvaluationResponse(response: Response): Promise<FlagshipEval
 	return data as FlagshipEvaluationResponse;
 }
 
-async function parseBulkResponse(response: Response): Promise<Array<FlagshipBulkEvaluationResult>> {
+async function parseBulkResponse(response: Response, retryDelay: number): Promise<Array<FlagshipBulkEvaluationResult>> {
 	if (!response.ok) {
-		throw await httpError(response);
+		throw await httpError(response, retryDelay);
 	}
 
 	const data: unknown = await response.json();
@@ -238,13 +277,16 @@ async function parseBulkResponse(response: Response): Promise<Array<FlagshipBulk
 	return data.flags as Array<FlagshipBulkEvaluationResult>;
 }
 
-async function parseDefinitionsResponse(response: Response): Promise<{ etag: string; flags: Record<string, unknown> } | 'not-modified'> {
+async function parseDefinitionsResponse(
+	response: Response,
+	retryDelay: number,
+): Promise<{ etag: string; flags: Record<string, unknown> } | 'not-modified'> {
 	if (response.status === 304) {
 		return 'not-modified';
 	}
 
 	if (!response.ok) {
-		throw await httpError(response);
+		throw await httpError(response, retryDelay);
 	}
 
 	const data: unknown = await response.json();
@@ -268,8 +310,22 @@ export function isAuthFailure(error: unknown): boolean {
 	return status === 401 || status === 403;
 }
 
-async function httpError(response: Response): Promise<FlagshipError> {
-	const { message, errorCode } = await readErrorBody(response);
+async function httpError(response: Response, retryDelay: number): Promise<FlagshipError> {
+	const { message, errorCode, code } = await readErrorBody(response);
+	const retryAfter = response.status === 429 ? parseRetryAfter(response.headers?.get('Retry-After')) : undefined;
+	if (retryAfter !== undefined && retryAfter > retryDelay) {
+		// The server asked for a longer wait than the SDK retries after (for
+		// example, an account usage limit that resets in hours). Retrying cannot
+		// help, so the failure is final and carries the server's own message.
+		return new FlagshipError(
+			rateLimitMessage(message, code) ?? `HTTP ${response.status}: ${response.statusText}`,
+			FlagshipErrorCode.NETWORK_ERROR,
+			response,
+			false,
+			errorCode,
+			retryAfter,
+		);
+	}
 	return new FlagshipError(
 		`HTTP ${response.status}: ${message ?? response.statusText}`,
 		FlagshipErrorCode.NETWORK_ERROR,
@@ -283,7 +339,34 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-async function readErrorBody(response: Response): Promise<{ message?: string; errorCode?: string }> {
+/** The server's message, prefixed with its numeric `code` unless the message already starts with it. */
+function rateLimitMessage(message: string | undefined, code: number | undefined): string | undefined {
+	if (message === undefined || code === undefined) {
+		return message;
+	}
+	const prefix = `${code}: `;
+	return message.startsWith(prefix) ? message : `${prefix}${message}`;
+}
+
+/**
+ * Parses a `Retry-After` header (delta-seconds or an HTTP date ending in
+ * `GMT`) into milliseconds from now, capped at 24 hours. Returns `undefined`
+ * when the header is missing or malformed.
+ */
+function parseRetryAfter(value: string | null | undefined): number | undefined {
+	const trimmed = value?.trim();
+	if (!trimmed) {
+		return undefined;
+	}
+	if (/^\d+$/.test(trimmed)) {
+		return Math.min(Number(trimmed) * 1000, MAX_RETRY_AFTER_MS);
+	}
+	// `Date.parse` accepts far more than an HTTP date, so require the `GMT` suffix first.
+	const delay = /\sGMT$/.test(trimmed) ? Date.parse(trimmed) - Date.now() : Number.NaN;
+	return Number.isNaN(delay) ? undefined : Math.min(delay, MAX_RETRY_AFTER_MS);
+}
+
+async function readErrorBody(response: Response): Promise<{ message?: string; errorCode?: string; code?: number }> {
 	try {
 		const body: unknown = await response.json();
 		if (!isRecord(body)) {
@@ -294,6 +377,7 @@ async function readErrorBody(response: Response): Promise<{ message?: string; er
 		return {
 			message,
 			errorCode: typeof body.errorCode === 'string' ? body.errorCode : undefined,
+			code: typeof body.code === 'number' && Number.isFinite(body.code) ? body.code : undefined,
 		};
 	} catch {
 		return {};
@@ -379,7 +463,10 @@ function waitForRetry(delay: number, signals: Array<AbortSignal>): Promise<void>
 	});
 }
 
-/** 408, 425, 429 and any 5xx are transient; every other non-2xx is definitive. */
+/**
+ * 408, 425, 429 and any 5xx are transient; every other non-2xx is definitive.
+ * A 429 with a `Retry-After` longer than `retryDelay` is handled in `httpError`.
+ */
 function isRetryableStatus(status: number): boolean {
 	return status >= 500 || RETRYABLE_STATUSES.has(status);
 }

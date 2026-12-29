@@ -203,7 +203,7 @@ A provider learns about flag changes over an event stream, by polling, or not at
 | `AppID` + `AccountID` with none of those                                                              | `public`        | Requests go to the public endpoint with no credentials. Only flags marked public are visible, and changes are polled. |
 | `Endpoint`, `OFREPBaseURL`, or an `HTTPClient` without credentials                                    | `proxied`       | The URL is used as given, because a proxy or transport may add credentials. The provider behaves as authenticated.    |
 
-No option selects the endpoint, and no combination of options is rejected because of the access mode. A `HeadersFactory` counts as credentials without being called.
+No option selects the endpoint, and no combination of options is rejected because of the access mode. A `HeadersFactory` counts as credentials without being called. An `Authorization` header with an empty value, such as one built from an unset environment variable, does not count and is not sent.
 
 `ClientProvider` has these options:
 
@@ -214,7 +214,7 @@ No option selects the endpoint, and no combination of options is rejected becaus
 | `StreamFallback`       | `StreamFallbackPolling`, `StreamFallbackNone`                         | `StreamFallbackPolling`                          | What `ChangeDetectionSSE` does while it has no working stream: poll, or wait.                         |
 | `FallbackPollInterval` | `time.Duration`                                                       | 60 seconds; 30 seconds without credentials       | Interval while the stream fallback is active. Same 5-second minimum.                                  |
 
-Every poll sends `If-None-Match`, so an unchanged poll is a `304`, and each interval has ±10% jitter. The cache is updated before `PROVIDER_CONFIGURATION_CHANGED` fires with the keys whose evaluation changed. With `ChangeDetectionSSE`, a `PollInterval` is used as `FallbackPollInterval` when the latter is unset, as it was before `FallbackPollInterval` existed, and ignored otherwise.
+Every poll sends `If-None-Match`, and each interval has ±10% jitter. An unchanged poll is a `304`, except while a poll doubles as stream discovery (see [Fallback while streams are unavailable](#fallback-while-streams-are-unavailable)). The cache is updated before `PROVIDER_CONFIGURATION_CHANGED` fires with the keys whose evaluation changed. With `ChangeDetectionSSE`, a `PollInterval` is used as `FallbackPollInterval` when the latter is unset, as it was before `FallbackPollInterval` existed, and ignored otherwise.
 
 ### No credentials
 
@@ -237,12 +237,14 @@ A flag that isn't public resolves to the default value with `FLAG_NOT_FOUND`. A 
 | `401` after a success                               | `PROVIDER_ERROR`               | Clears the cache, because its flags are no longer public, and keeps polling as above.                                                                                                          |
 | `400`                                               | `PROVIDER_ERROR`               | Stops polling until `Identify` supplies another context.                                                                                                                                       |
 
+If `Init` or `Identify` itself fails with a `429`, a `503`, another `5xx`, a network error, or a timeout, the call returns the error and evaluations return `PROVIDER_NOT_READY`, but the provider keeps polling as in the table and reports `PROVIDER_READY` once an evaluation succeeds. The same holds with credentials whenever polling or streams are in use, so a provider never needs a restart to recover from a passing failure.
+
 A provider without credentials never reports `PROVIDER_FATAL`. Clients behind one NAT or CDN share the public endpoint's per-address rate limit, so keep the interval at 30 seconds or more for applications with many users.
 
 ### Fallback while streams are unavailable
 
 ```go
-// Poll less often while streams are down.
+// Poll less often while there is no stream.
 flagship.ClientProviderOptions{AppID: appID, AccountID: accountID, AuthToken: token, FallbackPollInterval: 2 * time.Minute}
 
 // Wait for streams without polling.
@@ -251,7 +253,14 @@ flagship.ClientProviderOptions{AppID: appID, AccountID: accountID, AuthToken: to
 
 A provider with credentials and `ChangeDetectionSSE` polls the authenticated endpoint every `FallbackPollInterval` (60 seconds) while it has no working stream. It never polls the public endpoint. The fallback starts at once when the server advertises no stream or a stream connection returns `429`, and after the second consecutive failed connection otherwise, so one dropped connection that reconnects straight away never polls.
 
-During the fallback the stream keeps reconnecting with its usual backoff, and every poll also asks for a stream. When a stream opens, polling stops. The provider logs once when the fallback starts and once when streams resume. Failed polls report `PROVIDER_STALE`, honor `Retry-After`, back off, and recover; a `401` or `403` is fatal.
+During the fallback every poll also asks for a stream, and when a stream opens, polling stops. The provider logs once when the fallback starts and once when streams resume, however often `Identify` is called in between. Failed polls report `PROVIDER_STALE`, honor `Retry-After`, back off, and recover; a `401` or `403` is fatal.
+
+`FallbackPollInterval` is not the only source of requests while a stream is advertised but can't be held open (a full stream, or a stream host that is down):
+
+- A poll that asks for a stream gets a full response with a fresh stream URL instead of a `304`, and the provider tries that URL at once. So each poll costs a full evaluation and one stream connection attempt.
+- The stream also reconnects on its own backoff (0.5 to 30 seconds), and each attempt starts with an unconditional evaluation to get a fresh stream URL.
+
+`StreamFallbackNone` turns off the polls, not the stream's own reconnects, so a provider waiting for a stream that was advertised still sends an evaluation request before each attempt. When no stream is advertised at all, polls are the only requests and an unchanged poll is a `304`; with `StreamFallbackNone` there are then no background requests.
 
 ### Polling instead of streams
 
@@ -265,7 +274,7 @@ flagship.ClientProviderOptions{AppID: appID, AccountID: accountID, ChangeDetecti
 
 The provider polls every `PollInterval` and never opens a stream. Credentials decide what is polled.
 
-`ServerProvider` receives its context with each evaluation, so there is nothing to poll. Without credentials every evaluation calls the public single-flag endpoint and is current; flags that aren't public return `FLAG_NOT_FOUND`. `LocalEvaluation` and `ConfigurationEvents` need credentials, because flag definitions and event streams are never public. Without credentials they are ignored with a warning, and flags are evaluated through the public endpoint.
+`ServerProvider` receives its context with each evaluation, so there is nothing to poll. Without credentials every evaluation calls the public single-flag endpoint and is current. That endpoint gives the same answer for a flag that isn't public, a flag that doesn't exist, and an app with no public flags, and all three resolve to the default value with `FLAG_NOT_FOUND`. A `429` or `503` from it is not retried within the evaluation, and while its `Retry-After` lasts (up to 5 minutes) evaluations return the default value without sending a request. `LocalEvaluation` and `ConfigurationEvents` need credentials, because flag definitions and event streams are never public. Without credentials they are ignored with a warning, and flags are evaluated through the public endpoint.
 
 ### Through a proxy
 
@@ -309,9 +318,11 @@ status := provider.ChangeDetection()
 // status.Access   flagship.AccessAuthenticated, AccessPublic, or AccessProxied
 // status.Mode     flagship.ChangeDetectionModeStream, ChangeDetectionModePolling, or ChangeDetectionModeNone
 // status.Fallback true while polling stands in for a stream, including without credentials
-// status.Reason   for example "no credentials" or "stream capacity reached"
+// status.Reason   for example "no credentials", "stream capacity reached", or "evaluation context rejected"
 // status.Since    when the mode last changed
 ```
+
+`Mode` is `stream` from the moment a response advertises a stream, before the connection opens. If the connection fails, the status changes when the fallback starts: at once for a `429`, and after the second failed attempt otherwise.
 
 Public mode, lost and resumed real-time updates, and raised intervals are each logged once to `Logger` (`slog.Default()` when unset), whether or not `Logging` is enabled. Polls are logged only when they fail and `Logging` is enabled.
 

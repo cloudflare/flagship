@@ -226,6 +226,10 @@ func fetchWithRetry[T any](
 			return result, nil
 		}
 		lastErr = err
+		var terminal terminalError
+		if errors.As(err, &terminal) {
+			return zero, terminal.error
+		}
 		if !isRetryable(err) || attempt == c.retries {
 			return zero, err
 		}

@@ -147,6 +147,9 @@ type ClientProvider struct {
 	status ChangeDetectionStatus
 	// fallbackReason is set while an SSE provider has no working stream.
 	fallbackReason string
+	// fallbackLogged records that the current outage has been logged. It
+	// survives Identify, so one outage is logged once per provider.
+	fallbackLogged bool
 	// streamed records that a stream has connected at least once.
 	streamed    bool
 	proxyWarned bool
@@ -358,13 +361,18 @@ func (p *ClientProvider) Init(evalCtx openfeature.EvaluationContext) error {
 // A 401 or 403 returns a PROVIDER_FATAL initialization error, except without
 // credentials: there it means the app has no public flags, the error is not
 // fatal, and the provider keeps polling for a flag that is made public later.
+// A 429, a 5xx, a network error, or a timeout also returns an error, but
+// change detection keeps running and the provider reports PROVIDER_READY once
+// an evaluation succeeds.
 func (p *ClientProvider) InitWithContext(ctx context.Context, evalCtx openfeature.EvaluationContext) error {
 	return p.load(ctx, evalCtx, true)
 }
 
 // Identify re-evaluates every flag for a new context and reconnects change
 // detection. The request is unconditional, so the previous context's ETag never
-// validates the new context's results. On failure the cache is cleared.
+// validates the new context's results. On failure the cache is cleared; after
+// a transient failure the provider keeps trying in the background, as in
+// InitWithContext.
 func (p *ClientProvider) Identify(ctx context.Context, evalCtx openfeature.EvaluationContext) error {
 	return p.load(ctx, evalCtx, false)
 }
@@ -378,7 +386,7 @@ func (p *ClientProvider) ShutdownWithContext(context.Context) error {
 	p.snapshot.Store(nil)
 	p.mu.Lock()
 	p.stale, p.fatal, p.noPublicFlags, p.badContext = false, false, false, false
-	p.fallbackReason = ""
+	p.fallbackReason, p.fallbackLogged = "", false
 	p.setStatusLocked(ChangeDetectionModeNone, false, reasonNotInitialized)
 	p.mu.Unlock()
 	return nil
@@ -546,13 +554,27 @@ func (p *ClientProvider) load(ctx context.Context, evalCtx openfeature.Evaluatio
 				p.noPublicFlags = true
 				background, cancel := context.WithCancel(context.Background())
 				p.cancel = cancel
-				p.startBackgroundLocked(background, epoch, nil)
+				p.startBackgroundLocked(background, epoch, nil, false)
 			}
 			p.mu.Unlock()
 			return errors.New(publicNoFlagsMessage)
 		}
 		if isAuthError(err) {
 			return &openfeature.ProviderInitError{ErrorCode: openfeature.ProviderFatalCode, Message: err.Error()}
+		}
+		if isTransientRefreshError(err) {
+			// A rate limit, an outage, or a timeout passes. The call still
+			// fails and nothing is cached, but background work keeps trying, so
+			// the provider becomes ready without another Init or Identify. A
+			// Retry-After the server sent is honoured before the next request.
+			p.mu.Lock()
+			if epoch == p.epoch {
+				p.stale = true
+				background, cancel := context.WithCancel(context.Background())
+				p.cancel = cancel
+				p.startBackgroundLocked(background, epoch, nil, true)
+			}
+			p.mu.Unlock()
 		}
 		return err
 	}
@@ -569,7 +591,7 @@ func (p *ClientProvider) load(ctx context.Context, evalCtx openfeature.Evaluatio
 	p.snapshot.Store(snap)
 	background, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
-	fallbackReason := p.startBackgroundLocked(background, epoch, result.streams)
+	fallbackReason := p.startBackgroundLocked(background, epoch, result.streams, false)
 	p.mu.Unlock()
 	if fallbackReason != "" {
 		p.enterFallback(epoch, fallbackReason)
@@ -580,8 +602,11 @@ func (p *ClientProvider) load(ctx context.Context, evalCtx openfeature.Evaluatio
 	return nil
 }
 
-func (p *ClientProvider) startSessionLocked(ctx context.Context, epoch uint64, descriptors []eventStreamDescriptor) {
-	session := &streamSession{provider: p, epoch: epoch, descriptors: descriptors, wake: make(chan struct{}, 1), kick: make(chan struct{}, 1)}
+// startSessionLocked starts a stream session. waitFirst delays its first
+// rediscovery by one reconnect backoff, for a session started without
+// descriptors right after a failed evaluation.
+func (p *ClientProvider) startSessionLocked(ctx context.Context, epoch uint64, descriptors []eventStreamDescriptor, waitFirst bool) {
+	session := &streamSession{provider: p, epoch: epoch, descriptors: descriptors, waitFirst: waitFirst, wake: make(chan struct{}, 1), kick: make(chan struct{}, 1)}
 	session.delay.Store(int64(streamInactivityDelay(descriptors)))
 	p.session = session
 	p.wg.Add(1)
@@ -705,13 +730,19 @@ func (p *ClientProvider) refresh(ctx context.Context, epoch uint64, kind refresh
 				background, cancel := context.WithCancel(context.Background())
 				previousCancel := p.cancel
 				p.cancel = func() { previousCancel(); cancel() }
-				p.startSessionLocked(background, epoch, result.streams)
+				p.startSessionLocked(background, epoch, result.streams, false)
 			} else if kind == refreshRevalidate && !p.session.connected.Load() {
 				// A poll found a stream while the session is backing off: connect at once.
 				p.session.offer(result.streams)
 			}
 		}
+		// The evaluation that failed at Init or Identify has now succeeded
+		// without advertising a stream: this is the ordinary fallback.
+		unadvertised := p.fallbackReason == reasonLoadFailed && p.session == nil && epoch == p.epoch
 		p.mu.Unlock()
+		if unadvertised {
+			p.enterFallback(epoch, reasonNoStream)
+		}
 	}
 	return result, nil
 }
@@ -793,13 +824,18 @@ func (p *ClientProvider) publicFlagsGone() {
 	if !first {
 		return
 	}
+	// Nothing was cached if the first evaluation for this context failed.
+	message := publicFlagsGoneMessage
+	if p.snapshot.Load() == nil {
+		message = publicNoFlagsMessage
+	}
 	if empty, err := newBulkSnapshot(evalCtx, &bulkEvaluation{flags: map[string]bulkFlag{}, raw: map[string]string{}}); err == nil {
 		p.snapshot.Store(empty)
 	}
 	if p.logging {
-		p.logger.WarnContext(context.Background(), "Flagship: "+publicFlagsGoneMessage)
+		p.logger.WarnContext(context.Background(), "Flagship: "+message)
 	}
-	p.emit(openfeature.ProviderError, openfeature.ProviderEventDetails{Message: publicFlagsGoneMessage})
+	p.emit(openfeature.ProviderError, openfeature.ProviderEventDetails{Message: message})
 }
 
 // rejectContext handles a 400: the server rejected the evaluation context, so
@@ -808,6 +844,7 @@ func (p *ClientProvider) rejectContext(message string) {
 	p.mu.Lock()
 	first := !p.badContext
 	p.badContext = true
+	p.syncStatusLocked()
 	p.mu.Unlock()
 	if !first {
 		return
@@ -821,7 +858,11 @@ func (p *ClientProvider) rejectContext(message string) {
 func (p *ClientProvider) recover() {
 	p.mu.Lock()
 	notify := p.stale || p.noPublicFlags || p.badContext
+	rejected := p.badContext
 	p.stale, p.noPublicFlags, p.badContext = false, false, false
+	if rejected {
+		p.syncStatusLocked()
+	}
 	p.mu.Unlock()
 	if notify {
 		// The polling schedule depends on the flags just cleared.
@@ -874,7 +915,10 @@ type streamSession struct {
 	delay     atomic.Int64
 	wake      chan struct{}
 	// kick ends a reconnect backoff early when a fallback poll found a stream.
-	kick       chan struct{}
+	kick chan struct{}
+	// waitFirst makes run wait one reconnect backoff before its first
+	// rediscovery. Only the session goroutine touches it.
+	waitFirst  bool
 	mu         sync.Mutex
 	stopListen context.CancelFunc
 	offered    []eventStreamDescriptor
@@ -934,6 +978,19 @@ func (s *streamSession) run(ctx context.Context) {
 			}
 			continue
 		}
+		if s.waitFirst {
+			// The evaluation just failed: back off before asking again.
+			s.waitFirst = false
+			wait := time.NewTimer(delay/2 + time.Duration(rand.Int63n(int64(delay)+1)))
+			select {
+			case <-ctx.Done():
+				wait.Stop()
+				return
+			case <-wait.C:
+			}
+			delay = min(maxStreamReconnectDelay, delay*2)
+			continue
+		}
 		discovered := descriptors != nil
 		if !discovered {
 			// The rediscovery refetch doubles as the catch-up refetch OFREP requires after reconnecting.
@@ -954,7 +1011,8 @@ func (s *streamSession) run(ctx context.Context) {
 			s.delay.Store(int64(delay))
 		}
 		descriptors = nil
-		if discovered && len(urls) == 0 && p.streamFallback == StreamFallbackPolling && p.endSession(s) {
+		unadvertised := discovered && len(urls) == 0
+		if unadvertised && p.streamFallback == StreamFallbackPolling && p.endSession(s) {
 			// The server stopped advertising a stream. Fallback polls double as
 			// discovery and start a new session once one is advertised again.
 			p.enterFallback(s.epoch, reasonNoStream)
@@ -984,6 +1042,9 @@ func (s *streamSession) run(ctx context.Context) {
 			failures++
 			if capacity {
 				p.enterFallback(s.epoch, reasonStreamCapacity)
+			} else if unadvertised {
+				// Without the polling fallback the session stays to rediscover.
+				p.enterFallback(s.epoch, reasonNoStream)
 			} else if failures >= 2 {
 				p.enterFallback(s.epoch, reasonStreamDown)
 			}

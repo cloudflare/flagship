@@ -194,6 +194,8 @@ func TestAccessModeIsDerivedFromOptions(t *testing.T) {
 		{"unrelated headers", Options{AppID: "app", AccountID: "acct", Headers: http.Header{"X-Trace": []string{"1"}}}, AccessPublic, DefaultBaseURL + publicEvalPath},
 		{"auth token", Options{AppID: "app", AccountID: "acct", AuthToken: "token"}, AccessAuthenticated, DefaultBaseURL + appPath + "/evaluate"},
 		{"authorization header", Options{AppID: "app", AccountID: "acct", Headers: http.Header{"Authorization": []string{"Bearer x"}}}, AccessAuthenticated, DefaultBaseURL + appPath + "/evaluate"},
+		{"empty authorization header", Options{AppID: "app", AccountID: "acct", Headers: http.Header{"Authorization": []string{""}}}, AccessPublic, DefaultBaseURL + publicEvalPath},
+		{"blank authorization header", Options{AppID: "app", AccountID: "acct", Headers: http.Header{"authorization": []string{"  "}}}, AccessPublic, DefaultBaseURL + publicEvalPath},
 		{"lower-case authorization header", Options{AppID: "app", AccountID: "acct", Headers: http.Header{"authorization": []string{"Bearer x"}}}, AccessAuthenticated, DefaultBaseURL + appPath + "/evaluate"},
 		{"headers factory", Options{AppID: "app", AccountID: "acct", HeadersFactory: factory}, AccessAuthenticated, DefaultBaseURL + appPath + "/evaluate"},
 		{"endpoint", Options{Endpoint: "https://proxy.example.com/flags/evaluate"}, AccessProxied, "https://proxy.example.com/flags/evaluate"},
@@ -531,7 +533,7 @@ func TestPublicProviderHonorsRetryAfter(t *testing.T) {
 }
 
 func TestPublicProviderBacksOffAfterFailedPolls(t *testing.T) {
-	setPollTimings(t, func() { pollJitter, maxPollBackoff = noJitter, 160*time.Millisecond })
+	setPollTimings(t, func() { pollJitter, maxPollBackoff = noJitter, 400*time.Millisecond })
 	var failing atomic.Bool
 	server := newAPIServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if failing.Load() {
@@ -541,14 +543,14 @@ func TestPublicProviderBacksOffAfterFailedPolls(t *testing.T) {
 		serveBulk(w, r, `"p1"`, "pv1", []map[string]any{boolFlag("public-flag", true)}, nil)
 	})
 	failing.Store(true)
-	provider := newTestClientProvider(t, ClientProviderOptions{AppID: "app", AccountID: "acct", BaseURL: server.URL, FallbackPollInterval: 20 * time.Millisecond, DisableRetries: true})
+	provider := newTestClientProvider(t, ClientProviderOptions{AppID: "app", AccountID: "acct", BaseURL: server.URL, FallbackPollInterval: 50 * time.Millisecond, DisableRetries: true})
 	failing.Store(false)
 	if err := provider.Init(openfeature.EvaluationContext{}); err != nil {
 		t.Fatal(err)
 	}
 	failing.Store(true)
 	nextEvent(t, provider, openfeature.ProviderStale)
-	// Init, then failed polls after 20, 40, 80, 160, and 160 ms.
+	// Init, then failed polls after 50, 100, 200, 400, and 400 ms.
 	waitFor(t, func() bool { return len(server.bulk()) >= 6 })
 	failing.Store(false)
 	nextEvent(t, provider, openfeature.ProviderReady)
@@ -557,15 +559,17 @@ func TestPublicProviderBacksOffAfterFailedPolls(t *testing.T) {
 
 	requests := server.bulk()
 	waits := gaps(requests)
-	for i, minimum := range []time.Duration{20, 40, 80, 160, 160} {
+	for i, minimum := range []time.Duration{50, 100, 200, 400, 400} {
 		if waits[i] < minimum*time.Millisecond*9/10 {
 			t.Fatalf("wait %d = %s, want at least %d ms (all: %v)", i, waits[i], minimum, waits)
 		}
 	}
-	if waits[3] > 300*time.Millisecond || waits[4] > 300*time.Millisecond {
+	// Uncapped, the fifth wait would be 800 ms.
+	if waits[4] > 700*time.Millisecond {
 		t.Fatalf("backoff exceeded its cap: %v", waits)
 	}
-	if last := waits[len(waits)-1]; last > 120*time.Millisecond {
+	// After a success the wait is the 50 ms interval again, not the 400 ms backoff.
+	if last := waits[len(waits)-1]; last > 250*time.Millisecond {
 		t.Fatalf("backoff did not reset after a success: %v", waits)
 	}
 	if seen := drainEvents(provider.EventChannel()); hasEvent(seen, openfeature.ProviderStale) || hasEvent(seen, openfeature.ProviderError) {
@@ -605,7 +609,7 @@ func TestPublicProviderBacksOffAfterNetworkErrors(t *testing.T) {
 }
 
 func TestPublicProviderWithoutPublicFlagsKeepsPolling(t *testing.T) {
-	setPollTimings(t, func() { pollJitter, noPublicFlagsMinInterval = noJitter, 80*time.Millisecond })
+	setPollTimings(t, func() { pollJitter, noPublicFlagsMinInterval = noJitter, 200*time.Millisecond })
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			var public atomic.Bool
@@ -630,10 +634,10 @@ func TestPublicProviderWithoutPublicFlagsKeepsPolling(t *testing.T) {
 				t.Fatalf("evaluation = %#v", detail)
 			}
 
-			// 5× the 10 ms interval is below the floor, so polls are 80 ms apart.
+			// 5× the 10 ms interval is below the floor, so polls are 200 ms apart.
 			waitFor(t, func() bool { return len(server.bulk()) >= 4 })
 			for i, wait := range gaps(server.bulk()[:4]) {
-				if wait < 70*time.Millisecond {
+				if wait < 180*time.Millisecond {
 					t.Fatalf("wait %d = %s; polls must slow down while the app answers %d", i, wait, status)
 				}
 			}
@@ -656,7 +660,7 @@ func TestPublicProviderWithoutPublicFlagsKeepsPolling(t *testing.T) {
 			count := len(server.bulk())
 			waitFor(t, func() bool { return len(server.bulk()) >= count+3 })
 			waits := gaps(server.bulk())
-			if last := waits[len(waits)-1]; last > 60*time.Millisecond {
+			if last := waits[len(waits)-1]; last > 150*time.Millisecond {
 				t.Fatalf("polling stayed slow after recovery: %v", waits)
 			}
 		})
@@ -726,12 +730,47 @@ func TestProviderStopsPollingAfterBadRequestUntilContextChanges(t *testing.T) {
 	if got := len(server.bulk()); got != count {
 		t.Fatalf("%d polls after a 400", got-count)
 	}
+	// Polling has stopped, and the status says so.
+	if got := statusOf(provider); got != (ChangeDetectionStatus{Access: AccessPublic, Mode: ChangeDetectionModeNone, Reason: "evaluation context rejected"}) {
+		t.Fatalf("status after a 400 = %#v", got)
+	}
 
 	bad.Store(false)
 	if err := provider.Identify(context.Background(), openfeature.NewEvaluationContext("user-2", nil)); err != nil {
 		t.Fatal(err)
 	}
+	if got := statusOf(provider); got != (ChangeDetectionStatus{Access: AccessPublic, Mode: ChangeDetectionModePolling, Fallback: true, Reason: "no credentials"}) {
+		t.Fatalf("status after Identify = %#v", got)
+	}
 	count = len(server.bulk())
+	waitFor(t, func() bool { return len(server.bulk()) >= count+2 })
+}
+
+func TestStatusReturnsToPollingWhenARefreshSucceedsAfterBadRequest(t *testing.T) {
+	var bad atomic.Bool
+	server := newAPIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if bad.Load() {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		serveBulk(w, r, `"p1"`, "pv1", []map[string]any{boolFlag("public-flag", true)}, nil)
+	})
+	provider := newTestClientProvider(t, ClientProviderOptions{AppID: "app", AccountID: "acct", BaseURL: server.URL, FallbackPollInterval: 10 * time.Millisecond})
+	if err := provider.Init(openfeature.EvaluationContext{}); err != nil {
+		t.Fatal(err)
+	}
+	bad.Store(true)
+	nextEvent(t, provider, openfeature.ProviderError)
+	waitFor(t, func() bool { return provider.ChangeDetection().Mode == ChangeDetectionModeNone })
+
+	// Resume revalidates even though polling is off; its success turns polling back on.
+	bad.Store(false)
+	provider.Resume(context.Background())
+	nextEvent(t, provider, openfeature.ProviderReady)
+	if got := statusOf(provider); got != (ChangeDetectionStatus{Access: AccessPublic, Mode: ChangeDetectionModePolling, Fallback: true, Reason: "no credentials"}) {
+		t.Fatalf("status = %#v", got)
+	}
+	count := len(server.bulk())
 	waitFor(t, func() bool { return len(server.bulk()) >= count+2 })
 }
 
@@ -1242,8 +1281,10 @@ func TestServerProviderWithoutCredentialsUsesPublicEvaluate(t *testing.T) {
 		case r.URL.Query().Get("flagKey") == "public-flag":
 			writeEvaluationResponse(w, true, "on", "TARGETING_MATCH")
 		default:
-			w.WriteHeader(http.StatusNotFound)
-			fmt.Fprint(w, `{"errorCode":"FLAG_NOT_FOUND","errorDetails":"flag not found"}`)
+			// The public route gives a private flag, a missing flag, and an
+			// app with no public flags the same answer.
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, `{"success":false,"error":"Unauthorized"}`)
 		}
 	})
 	// Local evaluation and configuration events need credentials. Without
@@ -1297,8 +1338,92 @@ func TestServerProviderWithoutCredentialsUsesPublicEvaluate(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := provider.BooleanEvaluation(context.Background(), "public-flag", false, nil)
-	if detail := got.ResolutionDetail(); got.Value || detail.ErrorCode != openfeature.FlagNotFoundCode || detail.ErrorMessage != publicNoFlagsMessage {
+	if detail := got.ResolutionDetail(); got.Value || detail.ErrorCode != openfeature.FlagNotFoundCode || detail.ErrorMessage != publicFlagNotFoundMessage {
 		t.Fatalf("app without public flags = %#v", detail)
+	}
+}
+
+func TestServerProviderWithoutCredentialsDoesNotRetryRefusals(t *testing.T) {
+	var status atomic.Int32
+	var retryAfter atomic.Value
+	retryAfter.Store("")
+	server := newAPIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if code := int(status.Load()); code != 0 {
+			if value := retryAfter.Load().(string); value != "" {
+				w.Header().Set("Retry-After", value)
+			}
+			w.WriteHeader(code)
+			return
+		}
+		writeEvaluationResponse(w, true, "on", "TARGETING_MATCH")
+	})
+	// Retries are on: a refusal from the public endpoint must not use them.
+	provider, err := NewProvider(Options{AppID: "app", AccountID: "acct", BaseURL: server.URL, Logger: &recordingLogger{}, Retries: 3, RetryDelay: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evaluate := func() openfeature.ResolutionDetail {
+		return provider.BooleanEvaluation(context.Background(), "flag", false, nil).ResolutionDetail()
+	}
+	requests := func() int { return len(server.bulk()) }
+
+	// A private or missing flag: FLAG_NOT_FOUND, one request.
+	status.Store(http.StatusUnauthorized)
+	if detail := evaluate(); detail.ErrorCode != openfeature.FlagNotFoundCode || detail.ErrorMessage != publicFlagNotFoundMessage {
+		t.Fatalf("401 = %#v", detail)
+	}
+	if got := requests(); got != 1 {
+		t.Fatalf("a 401 took %d requests", got)
+	}
+
+	// A 503 without Retry-After is not retried within the evaluation, and
+	// the next evaluation asks again.
+	status.Store(http.StatusServiceUnavailable)
+	if detail := evaluate(); detail.ErrorCode != openfeature.GeneralCode {
+		t.Fatalf("503 = %#v", detail)
+	}
+	if got := requests(); got != 2 {
+		t.Fatalf("a 503 took %d requests", got-1)
+	}
+
+	// A 429 with Retry-After is not retried, and evaluations wait it out
+	// without sending anything.
+	for _, code := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		before := requests()
+		status.Store(int32(code))
+		retryAfter.Store("1")
+		if detail := evaluate(); detail.ErrorCode != openfeature.GeneralCode {
+			t.Fatalf("%d = %#v", code, detail)
+		}
+		status.Store(0)
+		for range 3 {
+			if detail := evaluate(); detail.ErrorCode != openfeature.GeneralCode || !strings.Contains(detail.ErrorMessage, "retrying in 1 s") {
+				t.Fatalf("evaluation during Retry-After = %#v", detail)
+			}
+		}
+		if got := requests(); got != before+1 {
+			t.Fatalf("%d requests for a %d with Retry-After", got-before, code)
+		}
+		time.Sleep(1050 * time.Millisecond)
+		if got := provider.BooleanEvaluation(context.Background(), "flag", false, nil); !got.Value {
+			t.Fatalf("evaluation after Retry-After = %#v", got.ResolutionDetail())
+		}
+		if got := requests(); got != before+2 {
+			t.Fatalf("%d requests after Retry-After elapsed", got-before)
+		}
+	}
+
+	// With credentials the single-flag endpoint is unaffected: failures are retried.
+	status.Store(http.StatusServiceUnavailable)
+	retryAfter.Store("")
+	authenticated, err := NewProvider(Options{AppID: "app", AccountID: "acct", BaseURL: server.URL, AuthToken: "token", Retries: 2, RetryDelay: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := requests()
+	authenticated.BooleanEvaluation(context.Background(), "flag", false, nil)
+	if got := requests(); got != before+3 {
+		t.Fatalf("authenticated 503 took %d requests", got-before)
 	}
 }
 

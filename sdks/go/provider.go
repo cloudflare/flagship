@@ -515,14 +515,13 @@ func resolveTyped[T any](
 		}
 		resolution := resolutionError(err)
 		if p.access == AccessPublic {
-			// The public endpoint answers 404 for a flag that is missing or not
-			// public, and 401 for an app with no public flags at all.
+			// The public endpoint gives the same answer for a flag that is
+			// private, a flag that does not exist, and an app with no public
+			// flags, so one message covers all three.
 			if flagshipErr, ok := asFlagshipError(err); ok {
 				switch flagshipErr.StatusCode {
-				case http.StatusNotFound:
+				case http.StatusNotFound, http.StatusUnauthorized, http.StatusForbidden:
 					resolution = openfeature.NewFlagNotFoundResolutionError(publicFlagNotFoundMessage)
-				case http.StatusUnauthorized, http.StatusForbidden:
-					resolution = openfeature.NewFlagNotFoundResolutionError(publicNoFlagsMessage)
 				}
 			}
 		}

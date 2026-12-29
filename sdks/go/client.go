@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/open-feature/go-sdk/openfeature"
@@ -26,7 +27,17 @@ type FlagshipClient struct {
 	authToken           string
 	headers             http.Header
 	headersFactory      HeaderFactory
+	// publicBlockedUntil (Unix nanoseconds) and publicBlockedStatus record a
+	// Retry-After from the public single-flag endpoint.
+	publicBlockedUntil  atomic.Int64
+	publicBlockedStatus atomic.Int32
 }
+
+// terminalError marks a response that must not be retried within the same
+// evaluation. fetchWithRetry returns the wrapped error.
+type terminalError struct{ error }
+
+func (e terminalError) Unwrap() error { return e.error }
 
 type evaluationRequest struct {
 	method       string
@@ -140,7 +151,35 @@ func (c *FlagshipClient) EvaluateFlat(ctx context.Context, flagKey string, flatC
 	if err != nil {
 		return EvaluationResponse{}, err
 	}
-	return c.fetchWithRetry(ctx, request)
+	if c.access != AccessPublic {
+		return c.fetchWithRetry(ctx, request)
+	}
+	if wait := time.Until(time.Unix(0, c.publicBlockedUntil.Load())); wait > 0 {
+		status := int(c.publicBlockedStatus.Load())
+		return EvaluationResponse{}, newError(ErrorCodeGeneral, fmt.Sprintf("HTTP %d: public evaluation is unavailable; retrying in %d s", status, retryAfterSeconds(wait)), status, nil)
+	}
+	return fetchWithRetry(ctx, c, request, "", c.parsePublicResponse)
+}
+
+// parsePublicResponse reads a response from the public single-flag endpoint.
+// It answers 401 for a flag that is private or missing as well as for an app
+// with no public flags, so that callers cannot probe for flags: all of those
+// are FLAG_NOT_FOUND. The endpoint is rate limited per address and can be
+// switched off, so a 429 or 503 is not retried within the evaluation, and
+// while a Retry-After lasts (capped at five minutes) evaluations fail without
+// sending a request.
+func (c *FlagshipClient) parsePublicResponse(resp *http.Response) (EvaluationResponse, error) {
+	switch resp.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return EvaluationResponse{}, newError(ErrorCodeFlagNotFound, publicFlagNotFoundMessage, resp.StatusCode, nil)
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		if wait := min(parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), maxPollBackoff); wait > 0 {
+			c.publicBlockedStatus.Store(int32(resp.StatusCode))
+			c.publicBlockedUntil.Store(time.Now().Add(wait).UnixNano())
+		}
+		return EvaluationResponse{}, terminalError{newError(ErrorCodeGeneral, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, resp.Status), resp.StatusCode, nil)}
+	}
+	return parseResponse(resp)
 }
 
 func (c *FlagshipClient) buildRequest(flagKey string, flatCtx openfeature.FlattenedContext) (evaluationRequest, error) {
@@ -178,6 +217,11 @@ func (c *FlagshipClient) fetchWithRetry(ctx context.Context, request evaluationR
 
 func (c *FlagshipClient) requestHeaders(ctx context.Context) (http.Header, error) {
 	headers := cloneHeader(c.headers)
+	if c.access == AccessPublic {
+		// Only an empty Authorization value can be configured in public
+		// access; the public endpoint is called without the header.
+		headers.Del("Authorization")
+	}
 	if c.authToken != "" && headers.Get("Authorization") == "" {
 		headers.Set("Authorization", "Bearer "+c.authToken)
 	}

@@ -55,7 +55,8 @@ const (
 type ChangeDetectionStatus struct {
 	// Access is the provider's access mode.
 	Access AccessMode
-	// Mode is the mechanism in use right now.
+	// Mode is the mechanism in use right now. It is stream from the moment a
+	// response advertises a stream, before the connection opens.
 	Mode ChangeDetectionMode
 	// Fallback is true while polling stands in for an event stream, including
 	// the permanent fallback of a provider without credentials.
@@ -74,6 +75,8 @@ const (
 	reasonNotInitialized = "not initialized"
 	reasonNoPollInterval = "PollInterval is not set"
 	reasonFatal          = "authorization failed"
+	reasonLoadFailed     = "evaluation failed"
+	reasonBadContext     = "evaluation context rejected"
 
 	publicFlagNotFoundMessage = "Flag not found, or not public. This provider has no credentials, so it can only evaluate public flags."
 	publicNoFlagsMessage      = "This app has no public flags, or doesn't exist. Mark a flag public, check AccountID and AppID, or pass AuthToken to evaluate private flags."
@@ -120,8 +123,15 @@ func resolveAccess(options Options) AccessMode {
 
 func hasAuthorization(headers http.Header) bool {
 	for key, values := range headers {
-		if strings.EqualFold(key, "Authorization") && len(values) > 0 {
-			return true
+		if !strings.EqualFold(key, "Authorization") {
+			continue
+		}
+		// An empty value, such as one built from an unset environment
+		// variable, is not a credential.
+		for _, value := range values {
+			if strings.TrimSpace(value) != "" {
+				return true
+			}
 		}
 	}
 	return false
@@ -169,16 +179,48 @@ func (p *ClientProvider) ChangeDetection() ChangeDetectionStatus {
 }
 
 func (p *ClientProvider) setStatusLocked(mode ChangeDetectionMode, fallback bool, reason string) {
+	if p.badContext && mode == ChangeDetectionModePolling {
+		// Polling is off until Identify supplies a context the server accepts.
+		mode, fallback, reason = ChangeDetectionModeNone, false, reasonBadContext
+	}
 	if !p.status.Since.IsZero() && p.status.Mode == mode && p.status.Fallback == fallback && p.status.Reason == reason {
 		return
 	}
 	p.status = ChangeDetectionStatus{Access: p.access, Mode: mode, Fallback: fallback, Reason: reason, Since: time.Now()}
 }
 
+// syncStatusLocked recomputes the status from the provider's state, after a
+// change that setStatusLocked's callers did not make themselves.
+func (p *ClientProvider) syncStatusLocked() {
+	switch {
+	case p.fatal:
+		p.setStatusLocked(ChangeDetectionModeNone, false, reasonFatal)
+	case p.cancel == nil:
+		p.setStatusLocked(ChangeDetectionModeNone, false, reasonNotInitialized)
+	case p.changeDetection == ChangeDetectionNone:
+		p.setStatusLocked(ChangeDetectionModeNone, false, "")
+	case p.changeDetection == ChangeDetectionPolling && p.pollInterval > 0:
+		p.setStatusLocked(ChangeDetectionModePolling, false, "")
+	case p.changeDetection == ChangeDetectionPolling:
+		p.setStatusLocked(ChangeDetectionModeNone, false, reasonNoPollInterval)
+	case p.fallbackReason == "":
+		p.setStatusLocked(ChangeDetectionModeStream, false, "")
+	case p.streamFallback == StreamFallbackPolling:
+		p.setStatusLocked(ChangeDetectionModePolling, true, p.fallbackReason)
+	default:
+		p.setStatusLocked(ChangeDetectionModeNone, false, p.fallbackReason)
+	}
+}
+
 // startBackgroundLocked starts change detection for a freshly loaded context.
 // It returns the reason for an immediate stream fallback, if any, which the
 // caller passes to enterFallback after releasing p.mu.
-func (p *ClientProvider) startBackgroundLocked(ctx context.Context, epoch uint64, streams []eventStreamDescriptor) (fallbackReason string) {
+//
+// failed means the evaluation for this context failed transiently, so nothing
+// is cached and no stream is known yet. Background work then retries until an
+// evaluation succeeds: the poller where polling applies, and otherwise the
+// stream session's rediscovery.
+func (p *ClientProvider) startBackgroundLocked(ctx context.Context, epoch uint64, streams []eventStreamDescriptor, failed bool) (fallbackReason string) {
 	p.fallbackReason = ""
 	poll := false
 	switch {
@@ -198,11 +240,19 @@ func (p *ClientProvider) startBackgroundLocked(ctx context.Context, epoch uint64
 		} else {
 			p.setStatusLocked(ChangeDetectionModeNone, false, reasonNoCredentials)
 		}
+	case failed:
+		p.fallbackReason = reasonLoadFailed
+		if poll = p.streamFallback == StreamFallbackPolling; poll {
+			p.setStatusLocked(ChangeDetectionModePolling, true, reasonLoadFailed)
+		} else {
+			p.setStatusLocked(ChangeDetectionModeNone, false, reasonLoadFailed)
+			p.startSessionLocked(ctx, epoch, nil, true)
+		}
 	default:
 		poll = p.streamFallback == StreamFallbackPolling
 		if len(streamURLs(streams, p.bulkURL())) > 0 {
 			p.setStatusLocked(ChangeDetectionModeStream, false, "")
-			p.startSessionLocked(ctx, epoch, streams)
+			p.startSessionLocked(ctx, epoch, streams, false)
 		} else {
 			fallbackReason = reasonNoStream
 		}
@@ -215,14 +265,17 @@ func (p *ClientProvider) startBackgroundLocked(ctx context.Context, epoch uint64
 }
 
 // enterFallback records that an SSE provider has no working stream. The first
-// call of an outage logs once and wakes the poller.
+// call for a context wakes the poller. The outage is logged once per provider:
+// Identify during an outage does not log it again.
 func (p *ClientProvider) enterFallback(epoch uint64, reason string) {
 	p.mu.Lock()
 	if epoch != p.epoch || p.fatal || p.changeDetection != ChangeDetectionSSE || p.access == AccessPublic {
 		p.mu.Unlock()
 		return
 	}
-	first := p.fallbackReason == ""
+	first := p.fallbackReason == "" || p.fallbackReason == reasonLoadFailed
+	announce := !p.fallbackLogged
+	p.fallbackLogged = true
 	p.fallbackReason = reason
 	polling := p.streamFallback == StreamFallbackPolling
 	if polling {
@@ -230,13 +283,16 @@ func (p *ClientProvider) enterFallback(epoch uint64, reason string) {
 	} else {
 		p.setStatusLocked(ChangeDetectionModeNone, false, reason)
 	}
-	proxyHint := first && p.access == AccessProxied && reason == reasonNoStream && !p.streamed && !p.proxyWarned
+	proxyHint := announce && p.access == AccessProxied && reason == reasonNoStream && !p.streamed && !p.proxyWarned
 	if proxyHint {
 		p.proxyWarned = true
 	}
 	interval := formatInterval(p.fallbackInterval)
 	p.mu.Unlock()
-	if !first {
+	if first {
+		p.wakePoller()
+	}
+	if !announce {
 		return
 	}
 	var message string
@@ -251,7 +307,6 @@ func (p *ClientProvider) enterFallback(epoch uint64, reason string) {
 		message = fmt.Sprintf("Real-time updates are unavailable (%s). Waiting for them to resume without polling.", reason)
 	}
 	p.logger.WarnContext(context.Background(), "Flagship: "+message)
-	p.wakePoller()
 }
 
 // streamConnected records that every advertised stream is open, which ends a fallback.
@@ -262,12 +317,16 @@ func (p *ClientProvider) streamConnected(epoch uint64) {
 		return
 	}
 	resumed := p.fallbackReason != ""
+	announce := p.fallbackLogged
+	p.fallbackLogged = false
 	p.fallbackReason = ""
 	p.streamed = true
 	p.setStatusLocked(ChangeDetectionModeStream, false, "")
 	p.mu.Unlock()
-	if resumed {
+	if announce {
 		p.logger.InfoContext(context.Background(), "Flagship: Real-time updates resumed.")
+	}
+	if resumed {
 		p.wakePoller()
 	}
 }
@@ -333,6 +392,12 @@ func (p *ClientProvider) pollLoop(ctx context.Context, epoch uint64) {
 		case <-ctx.Done():
 			return
 		case <-p.pollWake:
+			// The schedule changed: a fallback started or ended, or a refresh
+			// succeeded after failures. Start the next wait from the new plan
+			// instead of finishing one armed for the old interval or backoff.
+			timer.Stop()
+			armed = false
+			failures = 0
 			continue
 		case <-timer.C:
 		}

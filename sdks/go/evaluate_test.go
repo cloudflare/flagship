@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -275,4 +277,281 @@ func valuesEqual(got, want any) bool {
 		}
 	}
 	return reflect.DeepEqual(got, want)
+}
+
+// evalCondition decodes a single condition from JSON and evaluates it, so the
+// tests exercise the same map shape that decodeEvalFlag produces.
+func evalCondition(t *testing.T, conditionJSON string, context map[string]any) bool {
+	t.Helper()
+	decoder := json.NewDecoder(strings.NewReader(conditionJSON))
+	decoder.UseNumber()
+	var condition map[string]any
+	if err := decoder.Decode(&condition); err != nil {
+		t.Fatalf("decode condition: %v", err)
+	}
+	return evaluateCondition(condition, context)
+}
+
+func TestConditionCaseInsensitiveStrict(t *testing.T) {
+	cases := []struct {
+		name   string
+		fields string
+		want   bool
+	}{
+		{"absent", ``, false},
+		{"true", `,"case_sensitive":true`, false},
+		{"false", `,"case_sensitive":false`, true},
+		{"null", `,"case_sensitive":null`, false},
+		{"string", `,"case_sensitive":"no"`, false},
+		{"string false", `,"case_sensitive":"false"`, false},
+		{"zero", `,"case_sensitive":0`, false},
+		{"object", `,"case_sensitive":{}`, false},
+		{"array", `,"case_sensitive":[false]`, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := evalCondition(t, `{"attribute":"plan","operator":"equals","value":"Pro"`+c.fields+`}`, map[string]any{"plan": "PRO"})
+			if got != c.want {
+				t.Fatalf("matched = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestMalformedConditionCaseSensitiveDoesNotBreakSnapshot(t *testing.T) {
+	flags := map[string]json.RawMessage{
+		"bad": json.RawMessage(`{"key":"bad","enabled":true,"default_variation":"off","variations":{"off":false,"on":true},` +
+			`"rules":[{"conditions":[{"attribute":"plan","operator":"equals","value":"Pro","case_sensitive":"no"}],"serve_variation":"on"}]}`),
+		"ok": json.RawMessage(`{"key":"ok","enabled":true,"default_variation":"off","variations":{"off":false,"on":true},` +
+			`"rules":[{"conditions":[{"attribute":"plan","operator":"equals","value":"Pro","case_sensitive":false}],"serve_variation":"on"}]}`),
+	}
+	snapshot := newDefinitionsSnapshot("etag", flags)
+	ctx := map[string]any{"plan": "PRO"}
+
+	bad, found, err := snapshot.get("bad")
+	if err != nil || !found {
+		t.Fatalf("bad flag: found=%v err=%v", found, err)
+	}
+	result, err := evaluateFlag(bad, ctx, "acct")
+	if err != nil || result.Reason != ReasonDefault {
+		t.Fatalf("malformed case_sensitive should stay case-sensitive: %#v, %v", result, err)
+	}
+
+	ok, found, err := snapshot.get("ok")
+	if err != nil || !found {
+		t.Fatalf("ok flag: found=%v err=%v", found, err)
+	}
+	result, err = evaluateFlag(ok, ctx, "acct")
+	if err != nil || result.Reason != ReasonTargetingMatch {
+		t.Fatalf("case_sensitive=false should match: %#v, %v", result, err)
+	}
+}
+
+func evaluateRuleJSON(t *testing.T, ruleJSON string, ctx map[string]any) EvaluationReason {
+	t.Helper()
+	raw := `{"key":"f","enabled":true,"default_variation":"off","variations":{"off":false,"on":true},"rules":[` + ruleJSON + `]}`
+	flagDef, err := decodeEvalFlag(json.RawMessage(raw))
+	if err != nil {
+		t.Fatalf("decode flag: %v", err)
+	}
+	result, err := evaluateFlag(flagDef, ctx, "acct")
+	if err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	return result.Reason
+}
+
+func TestCaseSensitiveIsPerCondition(t *testing.T) {
+	ctx := map[string]any{"plan": "PRO", "country": "FR"}
+	insensitivePlan := `{"attribute":"plan","operator":"equals","value":"pro","case_sensitive":false}`
+	sensitiveCountry := `{"attribute":"country","operator":"equals","value":"fr"}`
+
+	cases := []struct {
+		name string
+		rule string
+		want EvaluationReason
+	}{
+		{"sibling conditions are independent",
+			`{"conditions":[` + insensitivePlan + `,` + sensitiveCountry + `],"serve_variation":"on"}`, ReasonDefault},
+		{"each condition opts in on its own",
+			`{"conditions":[` + insensitivePlan + `,{"attribute":"country","operator":"equals","value":"fr","case_sensitive":false}],"serve_variation":"on"}`, ReasonTargetingMatch},
+		{"nested AND group, flag on the leaf",
+			`{"conditions":[{"logical_operator":"AND","clauses":[` + insensitivePlan + `]}],"serve_variation":"on"}`, ReasonTargetingMatch},
+		{"nested AND group, sibling leaf stays sensitive",
+			`{"conditions":[{"logical_operator":"AND","clauses":[` + insensitivePlan + `,` + sensitiveCountry + `]}],"serve_variation":"on"}`, ReasonDefault},
+		{"nested OR group, sensitive leaf fails but insensitive leaf matches",
+			`{"conditions":[{"logical_operator":"OR","clauses":[` + sensitiveCountry + `,` + insensitivePlan + `]}],"serve_variation":"on"}`, ReasonTargetingMatch},
+		{"deeply nested",
+			`{"conditions":[{"logical_operator":"OR","clauses":[{"logical_operator":"AND","clauses":[` + insensitivePlan + `]}]}],"serve_variation":"on"}`, ReasonTargetingMatch},
+		{"case_sensitive on a logical group is ignored",
+			`{"conditions":[{"logical_operator":"AND","case_sensitive":false,"clauses":[` + sensitiveCountry + `]}],"serve_variation":"on"}`, ReasonDefault},
+		{"rule-level false is ignored",
+			`{"conditions":[{"attribute":"plan","operator":"equals","value":"pro"}],"serve_variation":"on","case_sensitive":false}`, ReasonDefault},
+		{"rule-level false does not override condition true",
+			`{"conditions":[{"attribute":"plan","operator":"equals","value":"pro","case_sensitive":true}],"serve_variation":"on","case_sensitive":false}`, ReasonDefault},
+		{"rule-level true does not override condition false",
+			`{"conditions":[` + insensitivePlan + `],"serve_variation":"on","case_sensitive":true}`, ReasonTargetingMatch},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := evaluateRuleJSON(t, c.rule, ctx); got != c.want {
+				t.Fatalf("reason = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestCaseInsensitiveConditionDoesNotAffectRolloutBucketing(t *testing.T) {
+	// The bucketing hash must use the raw attribute, so changing only its case
+	// must be able to change the bucket even when the condition ignores case.
+	ruleFor := func(caseSensitive string) string {
+		return `{"conditions":[{"attribute":"targetingKey","operator":"contains","value":"user"` + caseSensitive + `}],` +
+			`"serve_variation":"on","rollout":{"percentage":50}}`
+	}
+	differs := false
+	for i := 0; i < 200 && !differs; i++ {
+		lower := map[string]any{"targetingKey": "user-" + strconv.Itoa(i)}
+		upper := map[string]any{"targetingKey": "USER-" + strconv.Itoa(i)}
+		a := evaluateRuleJSON(t, ruleFor(`,"case_sensitive":false`), lower)
+		b := evaluateRuleJSON(t, ruleFor(`,"case_sensitive":false`), upper)
+		sa := evaluateRuleJSON(t, ruleFor(``), lower)
+		if a != sa {
+			t.Fatalf("case_sensitive=false changed bucketing for lowercase key %d", i)
+		}
+		// Both keys satisfy the insensitive condition, so any difference comes from the raw-key bucket.
+		differs = a != b
+	}
+	if !differs {
+		t.Fatal("expected at least one targetingKey whose bucket depends on case")
+	}
+}
+
+func TestCaseInsensitiveUsesToLowerNotFolding(t *testing.T) {
+	if !evaluateStringOperator("equals", "ÄBC", "äbc", true) {
+		t.Fatal("ÄBC should equal äbc case-insensitively")
+	}
+	if evaluateStringOperator("equals", "STRASSE", "straße", true) {
+		t.Fatal("STRASSE must not equal straße (no full case folding)")
+	}
+	if evaluateStringOperator("equals", "ABC", "abc", false) {
+		t.Fatal("case-sensitive equals must not fold")
+	}
+}
+
+func TestJSToLower(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"ABC", "abc"},
+		{"ÄBC", "äbc"},
+		{"STRASSE", "strasse"},
+		{"straße", "straße"},
+		{"ΟΔΟΣ", "οδος"},
+		{"Σ", "σ"},
+		{"ΑΣ.", "ας."},
+		{"ΑΣΑ", "ασα"},
+		{"ΑΣ'Α", "ασ'α"},
+		{"ΑΣ'", "ας'"},
+		{"Α.Σ", "α.ς"},
+		{"'Σ", "'σ"},
+		{"ΑΣ ΑΣ", "ας ας"},
+		{"İ", "i\u0307"},
+		{"İSTANBUL", "i\u0307stanbul"},
+		{"Α\u0301Σ", "α\u0301ς"},
+		{"ΑΣ\u0301Α", "ασ\u0301α"},
+		{"ΑΣʰ", "αςʰ"},
+		{"ΑΣΣ", "ασς"},
+		{"Α Σ", "α σ"},
+		{"ΑΣ1", "ας1"},
+		{"", ""},
+		// Invalid UTF-8 is replaced with U+FFFD, as strings.ToLower does.
+		{"A\xffΣ", "a\uFFFDσ"},
+	}
+	for _, c := range cases {
+		if got := jsToLower(c.in); got != c.want {
+			t.Errorf("jsToLower(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestJSToLowerDefaultPathDoesNotAllocate(t *testing.T) {
+	for _, in := range []string{"already lower", "straße"} {
+		if allocs := testing.AllocsPerRun(100, func() { _ = jsToLower(in) }); allocs != 0 {
+			t.Fatalf("jsToLower(%q) allocs = %v, want 0", in, allocs)
+		}
+	}
+}
+
+func TestCaseInsensitiveOperators(t *testing.T) {
+	cases := []struct {
+		operator string
+		attr     any
+		target   any
+		// insensitive and sensitive are the expected results with case_sensitive false and absent.
+		insensitive bool
+		sensitive   bool
+	}{
+		{"equals", "PRO", "pro", true, false},
+		{"not_equals", "PRO", "pro", false, true},
+		{"contains", "οδος", "ΟΔΟΣ", true, false},
+		{"contains", "ΟΔΟΣ", "οδος", true, false},
+		{"starts_with", "HELLO world", "hello", true, false},
+		{"ends_with", "hello WORLD", "world", true, false},
+		{"in", "FR", []any{"fr", "de"}, true, false},
+		{"not_in", "FR", []any{"fr", "de"}, false, true},
+		{"not_in", "ES", []any{"fr", "de"}, true, true},
+		{"has", []any{"Admin", "User"}, "admin", true, false},
+		{"not_has", []any{"Admin", "User"}, "admin", false, true},
+		{"not_has", []any{"Admin", "User"}, "guest", true, true},
+	}
+	for _, c := range cases {
+		condition := map[string]any{"attribute": "attr", "operator": c.operator, "value": c.target}
+		context := map[string]any{"attr": c.attr}
+		for _, mode := range []struct {
+			name            string
+			caseInsensitive bool
+			want            bool
+		}{{"insensitive", true, c.insensitive}, {"sensitive", false, c.sensitive}} {
+			if mode.caseInsensitive {
+				condition["case_sensitive"] = false
+			} else {
+				delete(condition, "case_sensitive")
+			}
+			if got := evaluateCondition(condition, context); got != mode.want {
+				t.Errorf("%s(%v, %v) %s = %v, want %v", c.operator, c.attr, c.target, mode.name, got, mode.want)
+			}
+		}
+	}
+}
+
+func TestCaseInsensitiveOnlyFoldsStringPairs(t *testing.T) {
+	cases := []struct {
+		name      string
+		condition string
+		context   map[string]any
+		want      bool
+	}{
+		{"bool attr vs string target", `{"attribute":"a","operator":"equals","value":"TRUE","case_sensitive":false}`, map[string]any{"a": true}, false},
+		{"string attr vs bool target", `{"attribute":"a","operator":"equals","value":true,"case_sensitive":false}`, map[string]any{"a": "TRUE"}, false},
+		{"bool attr vs matching string target", `{"attribute":"a","operator":"equals","value":"true","case_sensitive":false}`, map[string]any{"a": true}, true},
+		{"number attr vs number target", `{"attribute":"a","operator":"equals","value":5,"case_sensitive":false}`, map[string]any{"a": 5}, true},
+		{"number attr vs different number target", `{"attribute":"a","operator":"equals","value":5,"case_sensitive":false}`, map[string]any{"a": 6}, false},
+		{"exponent number vs string target", `{"attribute":"a","operator":"equals","value":"1E21","case_sensitive":false}`, map[string]any{"a": 1e21}, false},
+		{"bool attr in list with string", `{"attribute":"a","operator":"in","value":["TRUE"],"case_sensitive":false}`, map[string]any{"a": true}, false},
+		{"string attr in list with bool", `{"attribute":"a","operator":"in","value":[true],"case_sensitive":false}`, map[string]any{"a": "TRUE"}, false},
+		{"string attr in mixed list", `{"attribute":"a","operator":"in","value":[1,"PRO"],"case_sensitive":false}`, map[string]any{"a": "pro"}, true},
+		{"number attr in list", `{"attribute":"a","operator":"in","value":[1,2],"case_sensitive":false}`, map[string]any{"a": 2}, true},
+		{"string attr in list with number-looking string", `{"attribute":"a","operator":"in","value":[1],"case_sensitive":false}`, map[string]any{"a": "1"}, true},
+		{"not_in bool vs string", `{"attribute":"a","operator":"not_in","value":["TRUE"],"case_sensitive":false}`, map[string]any{"a": true}, true},
+		{"has bool element vs string target", `{"attribute":"a","operator":"has","value":"TRUE","case_sensitive":false}`, map[string]any{"a": []any{true}}, false},
+		{"has string element vs bool target", `{"attribute":"a","operator":"has","value":true,"case_sensitive":false}`, map[string]any{"a": []any{"TRUE"}}, false},
+		{"has mixed array", `{"attribute":"a","operator":"has","value":"ADMIN","case_sensitive":false}`, map[string]any{"a": []any{1, "admin"}}, true},
+		{"not_has bool element vs string target", `{"attribute":"a","operator":"not_has","value":"TRUE","case_sensitive":false}`, map[string]any{"a": []any{true}}, true},
+		{"contains with number target", `{"attribute":"a","operator":"contains","value":12,"case_sensitive":false}`, map[string]any{"a": "ab12"}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := evalCondition(t, c.condition, c.context); got != c.want {
+				t.Fatalf("matched = %v, want %v", got, c.want)
+			}
+		})
+	}
 }

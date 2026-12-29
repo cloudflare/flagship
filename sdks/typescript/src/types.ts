@@ -192,8 +192,8 @@ export interface FlagshipClientProviderOptions extends FlagshipProviderOptions {
 	 * `PROVIDER_CONFIGURATION_CHANGED` when results change. Values under 5000 are
 	 * raised to 5000. When unset, `'polling'` uses `fallbackPollInterval`.
 	 *
-	 * Ignored with `changeDetection: 'sse'`, where `fallbackPollInterval` applies
-	 * while no stream is available.
+	 * With `changeDetection: 'sse'`, setting it turns the stream fallback on, and
+	 * it is the fallback's interval when `fallbackPollInterval` is unset.
 	 */
 	pollInterval?: number;
 	/**
@@ -215,14 +215,16 @@ export interface FlagshipClientProviderOptions extends FlagshipProviderOptions {
 	/**
 	 * What a `changeDetection: 'sse'` provider does while it has no working
 	 * event stream: `'polling'` re-evaluates every `fallbackPollInterval`
-	 * milliseconds until a stream opens; `'none'` waits for a stream.
+	 * milliseconds until a stream opens; `'none'` waits for a stream. Without
+	 * credentials there is never a stream, so `'none'` makes no background requests.
 	 *
-	 * @default 'polling'
+	 * @default 'polling' when `fallbackPollInterval` or `pollInterval` is set, otherwise 'none'
 	 */
 	streamFallback?: 'polling' | 'none';
 	/**
-	 * Milliseconds between polls while the stream fallback is active. Values
-	 * under 5000 are raised to 5000.
+	 * Milliseconds between polls while the stream fallback is active. Setting it
+	 * turns the fallback on, unless `streamFallback` is `'none'`. Values under
+	 * 5000 are raised to 5000.
 	 *
 	 * @default 60_000 with credentials or a custom endpoint, 30_000 without credentials
 	 */

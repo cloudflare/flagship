@@ -134,17 +134,18 @@ export class FlagshipClientProvider implements Provider {
 		const resolved = this.access === 'public' ? toPublicOptions(merged) : resolveRelativeEndpoint(merged);
 		this.client = new FlagshipClient({ ...resolved, timeout: options.timeout ?? DEFAULT_TIMEOUT_MS });
 		this.detection = options.changeDetection ?? 'sse';
-		this.streamFallback = options.streamFallback ?? 'polling';
 		this.pollInterval = this.interval('pollInterval', options.pollInterval);
+		const fallbackPollInterval = this.interval('fallbackPollInterval', options.fallbackPollInterval) ?? this.pollInterval;
+		// Polling is opt-in: setting an interval asks for it, unless `streamFallback` says otherwise.
+		this.streamFallback = options.streamFallback ?? (fallbackPollInterval === undefined ? 'none' : 'polling');
 		this.fallbackPollInterval =
-			this.interval('fallbackPollInterval', options.fallbackPollInterval) ??
-			(this.access === 'public' ? DEFAULT_PUBLIC_POLL_INTERVAL_MS : DEFAULT_FALLBACK_POLL_INTERVAL_MS);
+			fallbackPollInterval ?? (this.access === 'public' ? DEFAULT_PUBLIC_POLL_INTERVAL_MS : DEFAULT_FALLBACK_POLL_INTERVAL_MS);
 		this.EventSourceImpl = options.eventSource ?? globalThis.EventSource;
 		this.inactivityDelaySec = options.inactivityDelaySec;
 		this.detectionStatus = this.initialDetectionStatus();
 
-		if (this.pollInterval !== undefined && this.detection !== 'polling') {
-			this.log('debug', `pollInterval is ignored with changeDetection: '${this.detection}'`);
+		if (this.pollInterval !== undefined && this.detection === 'none') {
+			this.log('debug', "pollInterval is ignored with changeDetection: 'none'");
 		}
 		if (this.access === 'public') {
 			const interval = this.pollingInterval();

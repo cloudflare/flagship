@@ -312,7 +312,7 @@ describe('FlagshipServerProvider access mode', () => {
 		it('records access and changeDetectionMode from the provider on evaluation and error events', async () => {
 			vi.useFakeTimers();
 			vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ flags: [] }), { status: 200 }));
-			const provider = new FlagshipClientProvider({ accountId, appId, authToken, eventSource: es });
+			const provider = new FlagshipClientProvider({ accountId, appId, authToken, eventSource: es, streamFallback: 'polling' });
 			const events: Array<TelemetryEvent> = [];
 			const hook = new TelemetryHook((event) => events.push(event), { provider });
 			await provider.initialize({});

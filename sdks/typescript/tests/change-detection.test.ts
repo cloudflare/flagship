@@ -161,9 +161,12 @@ describe('change detection', () => {
 	let providers: Array<FlagshipClientProvider>;
 	let logs: { debug: ReturnType<typeof vi.fn>; info: ReturnType<typeof vi.fn>; warn: ReturnType<typeof vi.fn> };
 
-	/** Creates a provider that talks to the fake API. `retries: 0` keeps one request per attempt. */
+	/**
+	 * Creates a provider that talks to the fake API, with the opt-in stream fallback on.
+	 * `retries: 0` keeps one request per attempt.
+	 */
 	const create = (options: FlagshipClientProviderOptions): FlagshipClientProvider => {
-		const provider = new FlagshipClientProvider({ retries: 0, ...options });
+		const provider = new FlagshipClientProvider({ retries: 0, streamFallback: 'polling', ...options });
 		providers.push(provider);
 		return provider;
 	};
@@ -341,13 +344,69 @@ describe('change detection', () => {
 			]);
 		});
 
-		it("ignores pollInterval with changeDetection: 'sse', with a debug log", async () => {
-			const provider = publicProvider({ pollInterval: 5000, logging: true });
+		describe('stream fallback default', () => {
+			/** Unlike `create`, leaves `streamFallback` to the provider. */
+			const plain = (options: FlagshipClientProviderOptions): FlagshipClientProvider => {
+				const provider = new FlagshipClientProvider({ retries: 0, accountId, appId, ...options });
+				providers.push(provider);
+				return provider;
+			};
+
+			it.each([
+				['without credentials', {}, 'no credentials'],
+				['with credentials', { authToken, eventSource: es }, 'no event stream advertised'],
+			])('makes no background requests %s', async (_name, options, reason) => {
+				const provider = plain(options);
+				await provider.initialize({});
+				await vi.advanceTimersByTimeAsync(30 * MINUTE);
+
+				expect(api.requests).toHaveLength(1);
+				expect(provider.changeDetection).toMatchObject({ mode: 'none', fallback: false, reason });
+			});
+
+			it.each([
+				['streamFallback without credentials', { streamFallback: 'polling' as const }, 30],
+				['streamFallback with credentials', { authToken, streamFallback: 'polling' as const }, 60],
+				['fallbackPollInterval', { authToken, fallbackPollInterval: 20 * SECOND }, 20],
+				['pollInterval', { authToken, pollInterval: 20 * SECOND }, 20],
+				['pollInterval, with fallbackPollInterval as the interval', { pollInterval: 20 * SECOND, fallbackPollInterval: 40 * SECOND }, 40],
+			])('polls when %s is set', async (_name, options, seconds) => {
+				const provider = plain(options);
+				await provider.initialize({});
+				expect(provider.changeDetection).toMatchObject({ mode: 'polling', fallback: true });
+				await vi.advanceTimersByTimeAsync((seconds - 1) * SECOND);
+				expect(api.requests).toHaveLength(1);
+				await vi.advanceTimersByTimeAsync(SECOND);
+
+				expect(api.requests).toHaveLength(2);
+				expect(api.last.url).toBe(api.requests[0].url);
+			});
+
+			it("does not poll with an interval and streamFallback: 'none'", async () => {
+				const provider = plain({ authToken, pollInterval: 20 * SECOND, fallbackPollInterval: 20 * SECOND, streamFallback: 'none' });
+				await provider.initialize({});
+				await vi.advanceTimersByTimeAsync(30 * MINUTE);
+
+				expect(api.requests).toHaveLength(1);
+			});
+
+			it("polls with changeDetection: 'polling' and no other option", async () => {
+				const provider = plain({ authToken, changeDetection: 'polling' });
+				await provider.initialize({});
+				await vi.advanceTimersByTimeAsync(MINUTE);
+
+				expect(api.requests).toHaveLength(2);
+				expect(provider.changeDetection).toMatchObject({ mode: 'polling', fallback: false });
+			});
+		});
+
+		it("ignores pollInterval with changeDetection: 'none', with a debug log", async () => {
+			const provider = publicProvider({ changeDetection: 'none', pollInterval: 5000, logging: true });
 			await provider.initialize({});
-			await vi.advanceTimersByTimeAsync(29 * SECOND);
+			await vi.advanceTimersByTimeAsync(MINUTE);
 
 			expect(api.requests).toHaveLength(1);
-			expect(messages(logs.debug)).toContain("[Flagship] pollInterval is ignored with changeDetection: 'sse'");
+			expect(messages(logs.debug)).toContain("[Flagship] pollInterval is ignored with changeDetection: 'none'");
 		});
 
 		it('spreads polls by ±10%', async () => {

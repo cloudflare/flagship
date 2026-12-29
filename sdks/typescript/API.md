@@ -367,10 +367,10 @@ The provider detects configuration changes through event streams and polls whene
 new FlagshipClientProvider({ accountId, appId }); // public flags, polling
 new FlagshipClientProvider({ accountId, appId, authToken }); // streams, polling while there is none
 new FlagshipClientProvider({ accountId, appId, authToken, changeDetection: 'polling', pollInterval: 30_000 });
-new FlagshipClientProvider({ ofrepBaseUrl: '/api/flagship' }); // through your backend
+new FlagshipClientProvider({ ofrepBaseUrl: '/api/flagship' }); // through your backend; relative to the page origin
 ```
 
-When a refresh finds changes, the provider replaces the cache and then emits `PROVIDER_CONFIGURATION_CHANGED` with the changed keys in `flagsChanged`. A failed refresh keeps serving the cached values and emits `PROVIDER_STALE` once; the next successful refresh emits `PROVIDER_READY`. Polls honor `Retry-After`, back off while they fail, pause while the page is hidden for longer than `inactivityDelaySec`, and stop when the provider is closed.
+When a refresh finds changes, the provider replaces the cache and then emits `PROVIDER_CONFIGURATION_CHANGED` with the changed keys in `flagsChanged`. A failed refresh keeps serving the cached values and emits `PROVIDER_STALE` once; the next successful refresh emits `PROVIDER_READY`. Polls honor `Retry-After`, back off while they fail, pause while the page is hidden for longer than `inactivityDelaySec`, and stop when the provider is closed. With credentials or a proxy, a failed `initialize()` or context change that isn't a `401` or `403` is retried the same way by a provider that polls or falls back to polling.
 
 `provider.changeDetection` returns `{ access, mode, fallback, reason?, since }`: the access mode, whether changes arrive by `'stream'`, `'polling'` or not at all (`'none'`), and whether polling is standing in for a stream.
 

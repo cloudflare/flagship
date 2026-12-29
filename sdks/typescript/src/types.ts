@@ -107,7 +107,9 @@ export interface FlagshipProviderOptions {
 	 *
 	 * Only retryable failures are retried — see `FlagshipError.retryable`.
 	 * Terminal responses (e.g. 400, 401, 403, 404) and caller aborts are
-	 * propagated immediately.
+	 * propagated immediately. So is a `429` whose `Retry-After` is longer than
+	 * `retryDelay`, such as an account usage limit: evaluations then fail
+	 * without a request until that time passes.
 	 * @default 1
 	 */
 	retries?: number;
@@ -360,6 +362,11 @@ export enum FlagshipErrorCode {
  * failures) from a definitive answer (`false` — 400, 401, 403, 404, other
  * terminal 4xx, caller aborts, unserializable context). Only a non-retryable
  * failure is safe to treat as authoritative and cache.
+ *
+ * `retryAfter` is set, in milliseconds, on a `429` whose `Retry-After` is
+ * longer than `retryDelay` (capped at 24 hours). Such a failure is not retried
+ * (`retryable` is `false`), its message is the server's own message, and it
+ * holds only until that time passes.
  */
 export class FlagshipError extends Error {
 	constructor(
@@ -368,6 +375,7 @@ export class FlagshipError extends Error {
 		public cause?: unknown,
 		public readonly retryable: boolean = false,
 		public readonly errorCode?: string,
+		public readonly retryAfter?: number,
 	) {
 		super(message);
 		this.name = 'FlagshipError';

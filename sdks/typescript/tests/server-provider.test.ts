@@ -41,6 +41,36 @@ describe('FlagshipServerProvider', () => {
 		});
 	});
 
+	describe('429 with a long Retry-After', () => {
+		it('returns the default with the server message and stops sending requests', async () => {
+			const transport = vi.fn(
+				async () =>
+					new Response(JSON.stringify({ success: false, error: 'Account usage limit reached', errorCode: 'GENERAL', code: 10_057 }), {
+						status: 429,
+						headers: { 'Retry-After': '3600' },
+					}),
+			);
+			const provider = new FlagshipServerProvider({ endpoint: 'https://api.example.com/evaluate', fetch: transport });
+
+			const first = await provider.resolveBooleanEvaluation('my-flag', true, {}, noopLogger);
+			const second = await provider.resolveStringEvaluation('other-flag', 'fallback', { targetingKey: 'user-1' }, noopLogger);
+
+			expect(transport).toHaveBeenCalledTimes(1);
+			expect(first).toEqual({
+				value: true,
+				errorCode: ErrorCode.GENERAL,
+				errorMessage: '10057: Account usage limit reached',
+				reason: 'ERROR',
+			});
+			expect(second).toEqual({
+				value: 'fallback',
+				errorCode: ErrorCode.GENERAL,
+				errorMessage: '10057: Account usage limit reached',
+				reason: 'ERROR',
+			});
+		});
+	});
+
 	describe('resolveBooleanEvaluation', () => {
 		it('should resolve boolean flag with correct value', async () => {
 			(global.fetch as any).mockResolvedValueOnce({

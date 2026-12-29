@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FlagshipClient, mergeSignals } from '../src/client.js';
 import { FlagshipError, FlagshipErrorCode } from '../src/types.js';
 
@@ -929,6 +929,207 @@ describe('FlagshipClient', () => {
 			expect(seen[0]).toBeInstanceOf(AbortSignal);
 			expect(seen[0]?.aborted).toBe(true);
 			expect(error.code).toBe(FlagshipErrorCode.TIMEOUT_ERROR);
+		});
+	});
+
+	describe('429 with Retry-After', () => {
+		const START = Date.parse('2030-01-01T00:00:00Z');
+		const LIMIT_BODY = { success: false, error: 'Account usage limit reached', errorCode: 'GENERAL', code: 10_057 };
+		const OK_BODY = { flagKey: 'my-flag', value: true, variant: 'on', reason: 'DEFAULT' };
+
+		function limited(retryAfter: string | undefined, body: unknown = LIMIT_BODY): Response {
+			return new Response(JSON.stringify(body), {
+				status: 429,
+				statusText: 'Too Many Requests',
+				headers: retryAfter === undefined ? {} : { 'Retry-After': retryAfter },
+			});
+		}
+
+		function clientFor(transport: typeof globalThis.fetch, retryDelay = 1000) {
+			return new FlagshipClient({ endpoint: 'https://api.example.com/evaluate', fetch: transport, retries: 1, retryDelay });
+		}
+
+		beforeEach(() => {
+			// Only the clock is faked, so zero-delay retries still run on real timers.
+			vi.useFakeTimers({ toFake: ['Date'] });
+			vi.setSystemTime(START);
+		});
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		it('does not retry when Retry-After is longer than retryDelay', async () => {
+			const transport = vi.fn(async () => limited('3600'));
+
+			const error = await clientFor(transport)
+				.evaluate('my-flag', {})
+				.catch((error_) => error_);
+
+			expect(transport).toHaveBeenCalledTimes(1);
+			expect(error).toBeInstanceOf(FlagshipError);
+			expect(error.code).toBe(FlagshipErrorCode.NETWORK_ERROR);
+			expect(error.retryable).toBe(false);
+			expect(error.retryAfter).toBe(3_600_000);
+			expect(error.errorCode).toBe('GENERAL');
+			expect((error.cause as Response).status).toBe(429);
+		});
+
+		it('still retries when Retry-After is at or below retryDelay', async () => {
+			vi.useFakeTimers();
+			vi.setSystemTime(START);
+			const transport = vi.fn(async () => limited('1'));
+
+			const pending = clientFor(transport)
+				.evaluate('my-flag', {})
+				.catch((error_) => error_);
+			await vi.advanceTimersByTimeAsync(1000);
+			const error = await pending;
+
+			expect(transport).toHaveBeenCalledTimes(2);
+			expect(error.retryable).toBe(true);
+			expect(error.retryAfter).toBeUndefined();
+			expect(error.message).toBe('HTTP 429: Account usage limit reached');
+		});
+
+		it.each([
+			['missing', undefined],
+			['empty', ''],
+			['unparsable', 'soon'],
+			['negative', '-5'],
+			['fractional', '3600.5'],
+			['a date without GMT', '2030-01-01T02:00:00Z'],
+			['a date in the past', 'Mon, 31 Dec 2029 23:00:00 GMT'],
+		])('keeps retrying when Retry-After is %s', async (_label, header) => {
+			const transport = vi.fn(async () => limited(header));
+			const client = clientFor(transport, 0);
+
+			const error = await client.evaluate('my-flag', {}).catch((error_) => error_);
+			await client.evaluate('my-flag', {}).catch(() => {});
+
+			expect(error.retryable).toBe(true);
+			expect(error.retryAfter).toBeUndefined();
+			expect(error.message).toBe('HTTP 429: Account usage limit reached');
+			// Two attempts per call, and the second call was not skipped.
+			expect(transport).toHaveBeenCalledTimes(4);
+		});
+
+		it('skips requests until Retry-After passes, then resumes', async () => {
+			const transport = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(limited('3600')).mockResolvedValue(Response.json(OK_BODY));
+			const client = clientFor(transport);
+
+			const first = await client.evaluate('my-flag', {}).catch((error_) => error_);
+
+			vi.setSystemTime(START + 3_599_000);
+			const skipped = await client.evaluate('other-flag', { targetingKey: 'user-1' }).catch((error_) => error_);
+			const skippedBulk = await client.evaluateAll({}).catch((error_) => error_);
+
+			expect(transport).toHaveBeenCalledTimes(1);
+			expect(skipped).toBe(first);
+			expect(skippedBulk).toBe(first);
+
+			vi.setSystemTime(START + 3_600_000);
+			await expect(client.evaluate('my-flag', {})).resolves.toEqual(OK_BODY);
+			expect(transport).toHaveBeenCalledTimes(2);
+		});
+
+		it('skips evaluations after a limited bulk request', async () => {
+			const transport = vi.fn(async () =>
+				limited('3600', { errorCode: 'GENERAL', errorDetails: 'Account usage limit reached', code: 10_057 }),
+			);
+			const client = clientFor(transport);
+
+			const first = await client.evaluateAll({}).catch((error_) => error_);
+			const skipped = await client.evaluate('my-flag', {}).catch((error_) => error_);
+
+			expect(transport).toHaveBeenCalledTimes(1);
+			expect(first.message).toBe('10057: Account usage limit reached');
+			expect(skipped).toBe(first);
+		});
+
+		it.each([
+			['prefixes the numeric code', LIMIT_BODY, '10057: Account usage limit reached'],
+			[
+				'does not repeat a code the message starts with',
+				{ error: '10057: Account usage limit reached', errorCode: 'GENERAL', code: 10_057 },
+				'10057: Account usage limit reached',
+			],
+			[
+				'passes the message through without a code',
+				{ error: 'Account usage limit reached', errorCode: 'GENERAL' },
+				'Account usage limit reached',
+			],
+			['reads errorDetails', { errorDetails: 'Account usage limit reached', errorCode: 'GENERAL' }, 'Account usage limit reached'],
+			['falls back to the status without a message', { code: 10_057 }, 'HTTP 429: Too Many Requests'],
+		])('%s', async (_label, body, expected) => {
+			const transport = vi.fn(async () => limited('3600', body));
+
+			const error = await clientFor(transport)
+				.evaluate('my-flag', {})
+				.catch((error_) => error_);
+
+			expect(error.message).toBe(expected);
+		});
+
+		it('accepts an HTTP date', async () => {
+			const transport = vi
+				.fn<typeof globalThis.fetch>()
+				.mockResolvedValueOnce(limited('Tue, 01 Jan 2030 02:00:00 GMT'))
+				.mockResolvedValue(Response.json(OK_BODY));
+			const client = clientFor(transport);
+
+			const error = await client.evaluate('my-flag', {}).catch((error_) => error_);
+			expect(error.retryable).toBe(false);
+			expect(error.retryAfter).toBe(7_200_000);
+
+			vi.setSystemTime(START + 7_199_000);
+			await expect(client.evaluate('my-flag', {})).rejects.toBe(error);
+			expect(transport).toHaveBeenCalledTimes(1);
+
+			vi.setSystemTime(START + 7_200_000);
+			await expect(client.evaluate('my-flag', {})).resolves.toEqual(OK_BODY);
+			expect(transport).toHaveBeenCalledTimes(2);
+		});
+
+		it('caps Retry-After at 24 hours', async () => {
+			const transport = vi
+				.fn<typeof globalThis.fetch>()
+				.mockResolvedValueOnce(limited('99999999999'))
+				.mockResolvedValue(Response.json(OK_BODY));
+			const client = clientFor(transport);
+
+			const error = await client.evaluate('my-flag', {}).catch((error_) => error_);
+			expect(error.retryAfter).toBe(86_400_000);
+
+			vi.setSystemTime(START + 86_400_000);
+			await expect(client.evaluate('my-flag', {})).resolves.toEqual(OK_BODY);
+		});
+
+		it('leaves other statuses with Retry-After unchanged', async () => {
+			const transport = vi.fn(
+				async () => new Response(JSON.stringify({ error: 'unavailable' }), { status: 503, headers: { 'Retry-After': '3600' } }),
+			);
+			const client = clientFor(transport, 0);
+
+			const error = await client.evaluate('my-flag', {}).catch((error_) => error_);
+			await client.evaluate('my-flag', {}).catch(() => {});
+
+			expect(error.retryable).toBe(true);
+			expect(error.retryAfter).toBeUndefined();
+			expect(error.message).toBe('HTTP 503: unavailable');
+			expect(transport).toHaveBeenCalledTimes(4);
+		});
+
+		it('does not pause evaluations when a definitions request is limited', async () => {
+			const transport = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(limited('3600')).mockResolvedValue(Response.json(OK_BODY));
+			const client = clientFor(transport);
+
+			const error = await client.fetchDefinitions().catch((error_) => error_);
+			expect(error.retryable).toBe(false);
+			expect(transport).toHaveBeenCalledTimes(1);
+
+			await expect(client.evaluate('my-flag', {})).resolves.toEqual(OK_BODY);
+			expect(transport).toHaveBeenCalledTimes(2);
 		});
 	});
 

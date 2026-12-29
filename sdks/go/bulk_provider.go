@@ -91,7 +91,10 @@ type ClientProviderOptions struct {
 	// FallbackPollInterval when that is unset, and ignored otherwise.
 	PollInterval time.Duration
 	// StreamFallback selects what ChangeDetectionSSE does while there is no
-	// working stream. Defaults to StreamFallbackPolling.
+	// working stream. Defaults to StreamFallbackPolling when
+	// FallbackPollInterval or PollInterval is set, and to StreamFallbackNone
+	// otherwise. Without credentials there is never a stream, so
+	// StreamFallbackNone makes no background requests.
 	StreamFallback StreamFallback
 	// FallbackPollInterval is the polling interval while the stream fallback is
 	// active. Defaults to 60 seconds, or 30 seconds without credentials. Values
@@ -244,7 +247,11 @@ func NewClientProvider(options ClientProviderOptions) (*ClientProvider, error) {
 	}
 	streamFallback := options.StreamFallback
 	if streamFallback == "" {
-		streamFallback = StreamFallbackPolling
+		// Polling is opt-in: setting an interval asks for it.
+		streamFallback = StreamFallbackNone
+		if options.FallbackPollInterval > 0 || options.PollInterval > 0 {
+			streamFallback = StreamFallbackPolling
+		}
 	}
 	if streamFallback != StreamFallbackPolling && streamFallback != StreamFallbackNone {
 		return nil, fmt.Errorf(`Flagship: StreamFallback must be "polling" or "none"`)

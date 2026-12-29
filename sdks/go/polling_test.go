@@ -488,6 +488,50 @@ func TestPublicProviderWithoutFallbackMakesNoBackgroundRequests(t *testing.T) {
 	}
 }
 
+func TestStreamFallbackIsOptIn(t *testing.T) {
+	setPollTimings(t, func() {
+		defaultFallbackPollInterval, defaultPublicPollInterval = 20*time.Millisecond, 20*time.Millisecond
+	})
+	interval := 20 * time.Millisecond
+	tests := map[string]struct {
+		options ClientProviderOptions
+		polls   bool
+	}{
+		"default":                    {ClientProviderOptions{}, false},
+		"stream fallback":            {ClientProviderOptions{StreamFallback: StreamFallbackPolling}, true},
+		"fallback interval":          {ClientProviderOptions{FallbackPollInterval: interval}, true},
+		"poll interval":              {ClientProviderOptions{PollInterval: interval}, true},
+		"none wins over an interval": {ClientProviderOptions{StreamFallback: StreamFallbackNone, PollInterval: interval, FallbackPollInterval: interval}, false},
+	}
+	for name, test := range tests {
+		for _, token := range []string{"", "token"} {
+			t.Run(fmt.Sprintf("%s, credentials %t", name, token != ""), func(t *testing.T) {
+				server := newAPIServer(t, func(w http.ResponseWriter, r *http.Request) {
+					serveBulk(w, r, `"e1"`, "v1", []map[string]any{boolFlag("flag", true)}, nil)
+				})
+				options := test.options
+				options.AppID, options.AccountID, options.BaseURL, options.AuthToken, options.Logger = "app", "acct", server.URL, token, &recordingLogger{}
+				provider := newTestClientProvider(t, options)
+				if err := provider.Init(openfeature.EvaluationContext{}); err != nil {
+					t.Fatal(err)
+				}
+				if test.polls {
+					waitFor(t, func() bool { return len(server.polls()) >= 2 })
+				} else {
+					time.Sleep(150 * time.Millisecond)
+				}
+				status := provider.ChangeDetection()
+				if status.Fallback != test.polls || (status.Mode == ChangeDetectionModePolling) != test.polls {
+					t.Fatalf("status = %#v", status)
+				}
+				if requests := len(server.bulk()); !test.polls && requests != 1 {
+					t.Fatalf("requests = %d", requests)
+				}
+			})
+		}
+	}
+}
+
 func TestPublicProviderHonorsRetryAfter(t *testing.T) {
 	tests := map[string]struct {
 		status  int
@@ -1541,7 +1585,7 @@ func TestProxiedProviderBehavesAsAuthenticated(t *testing.T) {
 			}
 			serveBulk(w, r, etag, "v1", []map[string]any{boolFlag("private-flag", value)}, nil)
 		})
-		provider := newTestClientProvider(t, ClientProviderOptions{OFREPBaseURL: server.URL + "/api/flagship", Logger: logger})
+		provider := newTestClientProvider(t, ClientProviderOptions{OFREPBaseURL: server.URL + "/api/flagship", StreamFallback: StreamFallbackPolling, Logger: logger})
 		if err := provider.Init(openfeature.EvaluationContext{}); err != nil {
 			t.Fatal(err)
 		}

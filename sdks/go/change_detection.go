@@ -36,9 +36,10 @@ type StreamFallback string
 
 const (
 	// StreamFallbackPolling polls every FallbackPollInterval until a stream
-	// opens. It is the default.
+	// opens. It is the default when a polling interval is set.
 	StreamFallbackPolling StreamFallback = "polling"
-	// StreamFallbackNone waits for a stream without polling.
+	// StreamFallbackNone waits for a stream without polling. It is the default
+	// when no polling interval is set.
 	StreamFallbackNone StreamFallback = "none"
 )
 

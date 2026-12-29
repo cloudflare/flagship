@@ -190,6 +190,8 @@ Provider resolution methods return the default value plus an OpenFeature resolut
 
 400 and 404 responses are never retried. Other failures are retried up to `Retries` times unless `DisableRetries` is set.
 
+A 429 response whose `Retry-After` is longer than `RetryDelay` (for example, when an account has reached a usage limit) is not retried either. The evaluation resolves to the default value with `GENERAL` and the server's message, and until the `Retry-After` time passes, further evaluations resolve the same way without sending a request. `Retry-After` is capped at 24 hours, and `Error.RetryAfter` reports the wait the server asked for.
+
 ## Development
 
 ```sh

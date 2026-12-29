@@ -201,6 +201,31 @@ func TestProvider404MapsToFlagNotFound(t *testing.T) {
 	requireResolutionErrorCode(t, d.ResolutionDetail(), openfeature.FlagNotFoundCode)
 }
 
+func TestProviderUsageLimitReturnsDefaultAndStopsSendingRequests(t *testing.T) {
+	server, calls := limitServer("3600", limitBody, -1)
+	defer server.Close()
+	provider := newTestProvider(t, server.URL, Options{})
+
+	first := provider.BooleanEvaluation(context.Background(), "k", true, nil)
+	second := provider.StringEvaluation(context.Background(), "other", "fallback", openfeature.FlattenedContext{"targetingKey": "user-1"})
+
+	if calls.Load() != 1 {
+		t.Fatalf("calls = %d, want 1", calls.Load())
+	}
+	if first.Value != true || second.Value != "fallback" {
+		t.Fatalf("values = %v, %v, want the defaults", first.Value, second.Value)
+	}
+	for _, detail := range []openfeature.ResolutionDetail{first.ResolutionDetail(), second.ResolutionDetail()} {
+		requireResolutionErrorCode(t, detail, openfeature.GeneralCode)
+		if detail.Reason != openfeature.ErrorReason {
+			t.Fatalf("reason = %s, want ERROR", detail.Reason)
+		}
+		if detail.ErrorMessage != "10057: Account usage limit reached" {
+			t.Fatalf("message = %q", detail.ErrorMessage)
+		}
+	}
+}
+
 func TestProvider500MapsToGeneral(t *testing.T) {
 	server := statusServer(http.StatusInternalServerError)
 	defer server.Close()

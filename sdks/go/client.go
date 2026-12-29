@@ -8,7 +8,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/open-feature/go-sdk/openfeature"
@@ -25,6 +27,17 @@ type FlagshipClient struct {
 	authToken           string
 	headers             http.Header
 	headersFactory      HeaderFactory
+	now                 func() time.Time
+
+	// rateLimit is set while the server has asked, with a 429 and a long
+	// Retry-After, to stop sending evaluations.
+	rateLimitMu sync.Mutex
+	rateLimit   *rateLimit
+}
+
+type rateLimit struct {
+	until time.Time
+	err   *Error
 }
 
 type evaluationRequest struct {
@@ -86,6 +99,7 @@ func NewClient(options Options) (*FlagshipClient, error) {
 		authToken:           options.AuthToken,
 		headers:             cloneHeader(options.Headers),
 		headersFactory:      options.HeadersFactory,
+		now:                 time.Now,
 	}, nil
 }
 
@@ -118,12 +132,40 @@ func (c *FlagshipClient) Evaluate(ctx context.Context, flagKey string, evalCtx o
 
 // EvaluateFlat evaluates a flag using the flattened context passed to
 // OpenFeature providers.
+//
+// A 429 response whose Retry-After is longer than the retry delay is final: it
+// is not retried, and until that time passes evaluations return the same error
+// without sending a request.
 func (c *FlagshipClient) EvaluateFlat(ctx context.Context, flagKey string, flatCtx openfeature.FlattenedContext) (EvaluationResponse, error) {
 	request, err := c.buildRequest(flagKey, flatCtx)
 	if err != nil {
 		return EvaluationResponse{}, err
 	}
-	return c.fetchWithRetry(ctx, request)
+	if err := c.rateLimited(); err != nil {
+		return EvaluationResponse{}, err
+	}
+	response, err := c.fetchWithRetry(ctx, request)
+	if flagshipErr, ok := asFlagshipError(err); ok && flagshipErr.RetryAfter > 0 {
+		c.rateLimitMu.Lock()
+		c.rateLimit = &rateLimit{until: c.now().Add(flagshipErr.RetryAfter), err: flagshipErr}
+		c.rateLimitMu.Unlock()
+	}
+	return response, err
+}
+
+// rateLimited returns the remembered 429 error while its Retry-After has not
+// passed.
+func (c *FlagshipClient) rateLimited() error {
+	c.rateLimitMu.Lock()
+	defer c.rateLimitMu.Unlock()
+	if c.rateLimit == nil {
+		return nil
+	}
+	if c.now().Before(c.rateLimit.until) {
+		return c.rateLimit.err
+	}
+	c.rateLimit = nil
+	return nil
 }
 
 func (c *FlagshipClient) buildRequest(flagKey string, flatCtx openfeature.FlattenedContext) (evaluationRequest, error) {
@@ -319,9 +361,92 @@ func errorDetail(body []byte, fallback string) string {
 	return fallback
 }
 
+// rateLimitError returns a final error for a 429 that asks for a longer wait
+// than the client retries after, such as an account usage limit that resets in
+// hours. Retrying cannot help, so the error carries the server's own message.
+// It returns nil for every other response and leaves the body unread.
+func (c *FlagshipClient) rateLimitError(resp *http.Response) *Error {
+	if resp.StatusCode != http.StatusTooManyRequests {
+		return nil
+	}
+	retryAfter, ok := parseRetryAfter(resp.Header.Get("Retry-After"), c.now())
+	if !ok || retryAfter <= c.retryDelay {
+		return nil
+	}
+	body, _ := io.ReadAll(resp.Body)
+	message := rateLimitMessage(body)
+	if message == "" {
+		message = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, resp.Status)
+	}
+	flagshipErr := newError(ErrorCodeGeneral, message, resp.StatusCode, nil)
+	flagshipErr.RetryAfter = retryAfter
+	return flagshipErr
+}
+
+// parseRetryAfter parses a Retry-After header, either delta-seconds or an HTTP
+// date, into a wait from now capped at maxRetryAfter. It reports false when
+// the header is missing or malformed.
+func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, false
+	}
+	if strings.Trim(value, "0123456789") == "" {
+		seconds, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || seconds > int64(maxRetryAfter/time.Second) {
+			return maxRetryAfter, true
+		}
+		return time.Duration(seconds) * time.Second, true
+	}
+	when, err := http.ParseTime(value)
+	if err != nil {
+		return 0, false
+	}
+	return min(when.Sub(now), maxRetryAfter), true
+}
+
+// rateLimitMessage returns the server's message, prefixed with its numeric
+// code unless the message already starts with it.
+func rateLimitMessage(body []byte) string {
+	var data map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if err := decoder.Decode(&data); err != nil {
+		return ""
+	}
+	candidates := []any{data["errorMessage"], data["errorDetails"], data["error"]}
+	if list, ok := data["errors"].([]any); ok && len(list) > 0 {
+		if first, ok := list[0].(map[string]any); ok {
+			candidates = append(candidates, first["message"])
+		}
+	}
+	message := ""
+	for _, candidate := range candidates {
+		if text, ok := candidate.(string); ok {
+			message = text
+			break
+		}
+	}
+	code, ok := data["code"].(json.Number)
+	if message == "" || !ok {
+		return message
+	}
+	if _, err := code.Int64(); err != nil {
+		return message
+	}
+	prefix := code.String() + ": "
+	if strings.HasPrefix(message, prefix) {
+		return message
+	}
+	return prefix + message
+}
+
 func isRetryable(err error) bool {
 	flagshipErr, ok := asFlagshipError(err)
 	if !ok {
+		return false
+	}
+	if flagshipErr.RetryAfter > 0 {
 		return false
 	}
 	switch flagshipErr.Code {

@@ -90,6 +90,22 @@ export function withJitter(delay: number): number {
 	return delay * (0.9 + Math.random() * 0.2);
 }
 
+/** The longest delay a timer accepts. Longer ones overflow a 32-bit integer and fire at once. */
+export const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+/** Bounds a delay to what `setTimeout` accepts, so a very long wait never becomes an immediate one. */
+export function clampTimerDelay(delay: number): number {
+	return Number.isFinite(delay) ? Math.min(Math.max(delay, 0), MAX_TIMER_DELAY_MS) : MAX_TIMER_DELAY_MS;
+}
+
+/**
+ * Spreads a server-requested wait upwards by up to 10%, so clients that were given the
+ * same `Retry-After` do not all return at the same instant. Never earlier than asked.
+ */
+export function withRetryAfterJitter(wait: number): number {
+	return wait * (1 + Math.random() * 0.1);
+}
+
 /** Formats milliseconds as seconds for log and event messages, e.g. `30 s`. */
 export function formatSeconds(ms: number): string {
 	return `${Math.round(ms / 100) / 10} s`;

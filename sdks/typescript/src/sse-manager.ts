@@ -1,3 +1,4 @@
+import { clampTimerDelay } from './access.js';
 import type { FlagshipEventStream } from './types.js';
 
 type EventSourceConstructor = new (url: string | URL, eventSourceInitDict?: EventSourceInit) => EventSource;
@@ -283,18 +284,21 @@ export class SseManager {
 				if (this.inactivity) {
 					clearTimeout(this.inactivity);
 				}
-				this.inactivity = setTimeout(() => {
-					this.inactivity = undefined;
-					this.idle = true;
-					if (this.reconnect) {
-						clearTimeout(this.reconnect);
-					}
-					this.reconnect = undefined;
-					for (const source of this.sources) {
-						source.close();
-					}
-					this.sources = [];
-				}, delay * 1000);
+				this.inactivity = setTimeout(
+					() => {
+						this.inactivity = undefined;
+						this.idle = true;
+						if (this.reconnect) {
+							clearTimeout(this.reconnect);
+						}
+						this.reconnect = undefined;
+						for (const source of this.sources) {
+							source.close();
+						}
+						this.sources = [];
+					},
+					clampTimerDelay(delay * 1000),
+				);
 				return;
 			}
 			if (this.inactivity) {

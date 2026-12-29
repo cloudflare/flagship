@@ -1,6 +1,7 @@
 import type { Provider, ResolutionDetails, EvaluationContext, JsonValue, ProviderMetadata, Logger } from '@openfeature/web-sdk';
 import { ErrorCode, OpenFeatureEventEmitter, ProviderEvents, ProviderFatalError, ProviderStatus } from '@openfeature/web-sdk';
 import {
+	clampTimerDelay,
 	DEFAULT_FALLBACK_POLL_INTERVAL_MS,
 	DEFAULT_PUBLIC_POLL_INTERVAL_MS,
 	formatSeconds,
@@ -10,6 +11,7 @@ import {
 	resolvePollInterval,
 	toPublicOptions,
 	withJitter,
+	withRetryAfterJitter,
 } from './access.js';
 import { FlagshipClient, httpStatus, isAuthFailure, retryAfterMs } from './client.js';
 import type { BulkFetchOptions } from './client.js';
@@ -114,6 +116,14 @@ export class FlagshipClientProvider implements Provider {
 	private contextRejected = false;
 	/** True once a hidden page has outlasted the inactivity delay; polling waits for the page to return. */
 	private paused = false;
+	/**
+	 * A load or a poll failed and nothing else would repeat it, so the provider polls until a
+	 * refresh succeeds, even while it would otherwise not poll.
+	 */
+	private retrying = false;
+	/** Order in which bulk requests were sent, and the newest one whose response was applied. */
+	private requestSeq = 0;
+	private appliedSeq = 0;
 
 	constructor(options: FlagshipClientProviderOptions) {
 		this.metadata = { name: 'Flagship Client Provider' };
@@ -171,6 +181,7 @@ export class FlagshipClientProvider implements Provider {
 
 	async initialize(context: EvaluationContext = {}): Promise<void> {
 		this.installVisibility();
+		this.observeHiddenPage();
 		if (await this.load(context, 'initialization')) {
 			this.events.emit(ProviderEvents.Ready);
 		}
@@ -196,6 +207,7 @@ export class FlagshipClientProvider implements Provider {
 		this.noPublicFlags = false;
 		this.contextRejected = false;
 		this.paused = false;
+		this.retrying = false;
 		this.currentStatus = ProviderStatus.NOT_READY;
 		const initial = this.initialDetectionStatus();
 		this.setDetectionStatus(initial.mode, initial.fallback, initial.reason);
@@ -246,6 +258,11 @@ export class FlagshipClientProvider implements Provider {
 	 * that a flag made public later, or public evaluation being re-enabled, is
 	 * picked up without a reload. Only a rejected context stops it, until the
 	 * context changes.
+	 *
+	 * With credentials or a proxy a `401` or `403` is fatal. Any other failure
+	 * reports `ERROR` and is retried at the polling interval, with backoff, by a
+	 * provider that polls or falls back to polling; the first success makes it
+	 * `READY` and connects the advertised streams.
 	 */
 	private async load(context: EvaluationContext, phase: string): Promise<boolean> {
 		const epoch = ++this.epoch;
@@ -256,6 +273,8 @@ export class FlagshipClientProvider implements Provider {
 		this.pollFailures = 0;
 		this.noPublicFlags = false;
 		this.contextRejected = false;
+		this.retrying = false;
+		const seq = ++this.requestSeq;
 		try {
 			const response = await this.fetchAll('discover', phase);
 			if (epoch !== this.epoch) {
@@ -264,6 +283,7 @@ export class FlagshipClientProvider implements Provider {
 			if (response === 'not-modified') {
 				throw new Error('Flagship: unexpected 304 for an unconditional bulk evaluation');
 			}
+			this.appliedSeq = seq;
 			this.apply(response);
 			this.currentStatus = ProviderStatus.READY;
 			this.reconcileStreams(response, true);
@@ -275,7 +295,13 @@ export class FlagshipClientProvider implements Provider {
 			}
 			this.sse?.disconnect();
 			if (this.access !== 'public') {
-				this.currentStatus = error instanceof ProviderFatalError ? ProviderStatus.FATAL : ProviderStatus.ERROR;
+				if (error instanceof ProviderFatalError) {
+					this.currentStatus = ProviderStatus.FATAL;
+					this.setDetectionStatus('none', false, 'credentials rejected');
+					throw error;
+				}
+				this.currentStatus = ProviderStatus.ERROR;
+				this.loadFailed(error, epoch);
 				throw error;
 			}
 			this.currentStatus = ProviderStatus.ERROR;
@@ -293,6 +319,25 @@ export class FlagshipClientProvider implements Provider {
 			this.schedulePoll(epoch);
 			throw error;
 		}
+	}
+
+	/**
+	 * Keeps change detection alive after a load failed for a reason that may pass. The
+	 * streams are closed, so a provider that polls, or falls back to polling, retries
+	 * until a refresh succeeds; one that waits for streams has nothing to wait for and
+	 * reports that it detects nothing.
+	 */
+	private loadFailed(error: unknown, epoch: number): void {
+		const retries = this.detection === 'polling' || (this.detection === 'sse' && this.streamFallback === 'polling');
+		if (this.detection === 'sse' && this.streamDownReason === undefined) {
+			this.setDetectionStatus(retries ? 'polling' : 'none', retries, 'evaluation failed');
+		}
+		if (!retries) {
+			return;
+		}
+		this.retrying = true;
+		this.countFailure(error);
+		this.schedulePoll(epoch);
 	}
 
 	/**
@@ -412,7 +457,7 @@ export class FlagshipClientProvider implements Provider {
 			return undefined;
 		}
 		// Without credentials no stream is possible, so the fallback is always active.
-		return this.access === 'public' || this.streamDownReason !== undefined ? this.fallbackPollInterval : undefined;
+		return this.access === 'public' || this.streamDownReason !== undefined || this.retrying ? this.fallbackPollInterval : undefined;
 	}
 
 	/**
@@ -447,13 +492,18 @@ export class FlagshipClientProvider implements Provider {
 			await this.refresh('revalidate');
 			this.schedulePoll(epoch);
 		};
-		this.timer = setTimeout(
-			() => {
-				poll().catch((error: unknown) => this.log('warn', `Failed to poll for flag updates: ${String(error)}`));
-			},
-			// Jitter spreads clients out; a Retry-After is a floor the server asked for.
-			Math.max(withJitter(delay), this.blockedUntil - Date.now()),
-		);
+		this.timer = setTimeout(() => {
+			poll().catch((error: unknown) => this.log('warn', `Failed to poll for flag updates: ${String(error)}`));
+		}, this.timerDelay(delay));
+	}
+
+	/**
+	 * Jitter spreads clients out. A `Retry-After` is a floor the server asked for, so it is
+	 * only ever spread upwards. The result is bounded to what a timer accepts.
+	 */
+	private timerDelay(delay: number): number {
+		const blocked = this.blockedUntil - Date.now();
+		return clampTimerDelay(Math.max(withJitter(delay), blocked > 0 ? withRetryAfterJitter(blocked) : 0));
 	}
 
 	/**
@@ -475,7 +525,7 @@ export class FlagshipClientProvider implements Provider {
 						this.paused = true;
 						clearTimeout(this.timer);
 					},
-					(this.inactivityDelaySec ?? DEFAULT_INACTIVITY_SECONDS) * 1000,
+					clampTimerDelay((this.inactivityDelaySec ?? DEFAULT_INACTIVITY_SECONDS) * 1000),
 				);
 				return;
 			}
@@ -497,9 +547,24 @@ export class FlagshipClientProvider implements Provider {
 			if (this.detection === 'sse' && this.sse?.managing) {
 				return;
 			}
+			// Without credentials and with the fallback off, the provider makes no background requests.
+			if (this.detection === 'sse' && this.access === 'public' && this.streamFallback === 'none') {
+				return;
+			}
 			void this.refresh('revalidate');
 		};
 		document.addEventListener('visibilitychange', this.visibility);
+	}
+
+	/**
+	 * A page can already be hidden when the provider initializes, for example a tab opened
+	 * in the background. No `visibilitychange` event announces that, so the inactivity
+	 * delay starts here.
+	 */
+	private observeHiddenPage(): void {
+		if (this.visibility && document.visibilityState === 'hidden' && this.hiddenTimer === undefined && !this.paused) {
+			this.visibility();
+		}
 	}
 
 	private refresh(kind: RefreshKind, metadata?: RefetchMetadata, configurationEvent = false): Promise<string | undefined> {
@@ -520,6 +585,7 @@ export class FlagshipClientProvider implements Provider {
 			return undefined;
 		}
 		const epoch = this.epoch;
+		const seq = ++this.requestSeq;
 		try {
 			const response = await this.fetchAll(kind, 'refresh', metadata);
 			if (epoch !== this.epoch) {
@@ -527,10 +593,21 @@ export class FlagshipClientProvider implements Provider {
 			}
 			this.pollFailures = 0;
 			this.noPublicFlags = false;
+			this.retrying = false;
 			this.recover();
 			if (response === 'not-modified') {
 				return this.currentVersion;
 			}
+			if (seq < this.appliedSeq) {
+				// A request sent after this one has already been applied, so these evaluations
+				// may be older than the cache. Only the stream descriptors are still of use.
+				this.reconcileStreams(response, false);
+				if (configurationEvent) {
+					this.events.emit(ProviderEvents.ConfigurationChanged);
+				}
+				return this.currentVersion;
+			}
+			this.appliedSeq = seq;
 			const previous = this.cache;
 			const previousVersion = this.currentVersion;
 			this.apply(response);
@@ -544,7 +621,7 @@ export class FlagshipClientProvider implements Provider {
 			return this.currentVersion;
 		} catch (error) {
 			if (epoch === this.epoch) {
-				this.refreshFailed(error);
+				this.refreshFailed(error, kind);
 			}
 			return undefined;
 		}
@@ -556,7 +633,7 @@ export class FlagshipClientProvider implements Provider {
 	 * cache is cleared, and a `400` means the context was rejected. Everything else
 	 * keeps the cache and reports `PROVIDER_STALE` until a refresh succeeds.
 	 */
-	private refreshFailed(error: unknown): void {
+	private refreshFailed(error: unknown, kind: RefreshKind): void {
 		const message = error instanceof Error ? error.message : String(error);
 		if (error instanceof ProviderFatalError) {
 			this.fail(message);
@@ -585,6 +662,11 @@ export class FlagshipClientProvider implements Provider {
 			return;
 		}
 		this.countFailure(error);
+		// Stream-driven refreshes are repeated by the stream manager. A poll is repeated only
+		// while the provider polls, which a stream opening in the meantime ends.
+		if (kind === 'revalidate') {
+			this.retrying = true;
+		}
 		this.markStale(this.staleMessage(error, message));
 	}
 
@@ -627,13 +709,11 @@ export class FlagshipClientProvider implements Provider {
 	}
 
 	/**
-	 * Returns to `READY` after a successful refresh. In public access that includes
-	 * leaving `ERROR`, which is never final there.
+	 * Returns to `READY` after a successful refresh. That includes leaving `ERROR`, which
+	 * a failed load or an app without public flags sets; only `FATAL` is final.
 	 */
 	private recover(): void {
-		const recoverable =
-			this.currentStatus === ProviderStatus.STALE || (this.access === 'public' && this.currentStatus === ProviderStatus.ERROR);
-		if (!recoverable) {
+		if (this.currentStatus !== ProviderStatus.STALE && this.currentStatus !== ProviderStatus.ERROR) {
 			return;
 		}
 		this.currentStatus = ProviderStatus.READY;
@@ -643,6 +723,7 @@ export class FlagshipClientProvider implements Provider {
 	/** Stops background refreshes after the server rejects the credentials. */
 	private fail(message: string): void {
 		this.currentStatus = ProviderStatus.FATAL;
+		this.retrying = false;
 		clearTimeout(this.timer);
 		this.sse?.disconnect();
 		this.sse = undefined;
@@ -805,9 +886,11 @@ function resolveOfrepOptions(options: FlagshipClientProviderOptions): FlagshipCl
 	if (rest.appId || rest.endpoint) {
 		throw new Error('Flagship: provide only one of "ofrepBaseUrl", "appId", or "endpoint"');
 	}
+	// A path such as `/api/flagship` is relative to the page, like a relative `endpoint`.
+	const absolute = ofrepBaseUrl.startsWith('/') ? `${pageOrigin('ofrepBaseUrl', ofrepBaseUrl)}${ofrepBaseUrl}` : ofrepBaseUrl;
 	let url: URL;
 	try {
-		url = new URL(ofrepBaseUrl);
+		url = new URL(absolute);
 	} catch {
 		throw new Error(`Flagship: invalid ofrepBaseUrl: ${ofrepBaseUrl}`);
 	}
@@ -826,11 +909,15 @@ function resolveRelativeEndpoint(options: FlagshipClientProviderOptions): Flagsh
 		return options;
 	}
 
-	if (typeof window === 'undefined' || !window.location?.origin) {
-		throw new Error(`Flagship: relative endpoint "${endpoint}" requires a browser context with window.location.origin`);
-	}
+	return { ...options, endpoint: `${pageOrigin('endpoint', endpoint)}${endpoint}` };
+}
 
-	return { ...options, endpoint: `${window.location.origin}${endpoint}` };
+/** The page origin that a relative URL option resolves against. Throws outside a browser. */
+function pageOrigin(option: string, value: string): string {
+	if (typeof window === 'undefined' || !window.location?.origin) {
+		throw new Error(`Flagship: relative ${option} "${value}" requires a browser context with window.location.origin`);
+	}
+	return window.location.origin;
 }
 
 /** The initialization error for an app without public flags: not fatal, and it names the ways out. */

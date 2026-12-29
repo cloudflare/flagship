@@ -563,7 +563,8 @@ describe('change detection', () => {
 				expect(value(provider, 'banner').value).toBe(true);
 
 				api.reply = () => notModified();
-				await vi.advanceTimersByTimeAsync(90 * SECOND - 1);
+				// Never earlier than the server asked, and spread upwards by up to 10% (5% here).
+				await vi.advanceTimersByTimeAsync(94.5 * SECOND - 1);
 				expect(api.requests).toHaveLength(2);
 				await vi.advanceTimersByTimeAsync(1);
 				expect(api.requests).toHaveLength(3);
@@ -590,7 +591,7 @@ describe('change detection', () => {
 				);
 
 				api.reply = () => ok([flag('banner')]);
-				await vi.advanceTimersByTimeAsync(2 * MINUTE - 1);
+				await vi.advanceTimersByTimeAsync(126 * SECOND - 1);
 				expect(api.requests).toHaveLength(2);
 				await vi.advanceTimersByTimeAsync(1);
 				expect(api.requests).toHaveLength(3);
@@ -1016,7 +1017,7 @@ describe('change detection', () => {
 				expect(value(provider, 'private').value).toBe(true);
 
 				api.reply = () => notModified();
-				await vi.advanceTimersByTimeAsync(5 * MINUTE - 1);
+				await vi.advanceTimersByTimeAsync(315 * SECOND - 1);
 				expect(api.requests).toHaveLength(2);
 				await vi.advanceTimersByTimeAsync(1);
 				expect(api.requests).toHaveLength(3);
@@ -1229,6 +1230,382 @@ describe('change detection', () => {
 			await fast.initialize({});
 			await vi.advanceTimersByTimeAsync(MINUTE);
 			expect(api.requests).toHaveLength(3);
+		});
+	});
+
+	describe('keeping change detection alive', () => {
+		const withStream = (ticket = 't1') => ok([flag('private'), flag('public')], { eventStreams: stream(ticket) });
+		const withoutStream = () => ok([flag('private'), flag('public')]);
+		/** A response the test settles by hand, for requests that must overlap something else. */
+		const pending = () => {
+			let resolve!: (response: Response) => void;
+			let reject!: (error: unknown) => void;
+			const promise = new Promise<Response>((res, rej) => {
+				resolve = res;
+				reject = rej;
+			});
+			return { promise, resolve, reject };
+		};
+
+		describe('after a load fails with credentials or a proxy', () => {
+			it('retries a failed initialization at the fallback interval, then streams', async () => {
+				api.reply = () => failure(503);
+				const provider = authenticatedProvider({ eventSource: es });
+				const { ready } = events(provider);
+				await expect(provider.initialize({})).rejects.toThrow('HTTP 503');
+
+				expect(provider.status).toBe(ProviderStatus.ERROR);
+				expect(provider.changeDetection).toMatchObject({ mode: 'polling', fallback: true, reason: 'evaluation failed' });
+
+				api.reply = () => withStream();
+				await vi.advanceTimersByTimeAsync(MINUTE - 1);
+				expect(api.requests).toHaveLength(1);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(api.requests).toHaveLength(2);
+				expect(api.last.headers.get('Flagship-Event-Stream')).toBe('sse');
+				expect(provider.status).toBe(ProviderStatus.READY);
+				expect(ready).toHaveBeenCalledTimes(1);
+				expect(value(provider, 'private').value).toBe(true);
+
+				FakeEventSource.instances[0].emit('open');
+				expect(provider.changeDetection).toMatchObject({ mode: 'stream', fallback: false });
+				await vi.advanceTimersByTimeAsync(30 * MINUTE);
+				expect(api.requests).toHaveLength(2);
+			});
+
+			it('backs off while the retries keep failing', async () => {
+				api.reply = () => {
+					throw new TypeError('fetch failed');
+				};
+				const provider = authenticatedProvider({ eventSource: es });
+				await expect(provider.initialize({})).rejects.toThrow('Network error');
+
+				// Retries at 1, 3, 7 and 12 minutes: the wait doubles up to five minutes.
+				await vi.advanceTimersByTimeAsync(12 * MINUTE);
+				expect(api.requests).toHaveLength(5);
+				expect(provider.status).toBe(ProviderStatus.ERROR);
+			});
+
+			it('recovers from a context change made inside a Retry-After window', async () => {
+				api.reply = unchanged(withoutStream);
+				const provider = authenticatedProvider({ eventSource: es });
+				await provider.initialize({});
+				const { ready } = events(provider);
+
+				api.reply = () => failure(429, { 'Retry-After': '300' });
+				await vi.advanceTimersByTimeAsync(MINUTE);
+				expect(api.requests).toHaveLength(2);
+
+				// The server asked for silence, so the load fails without a request and the cache is gone.
+				api.reply = withoutStream;
+				await expect(provider.onContextChange({}, { targetingKey: 'user-2' })).rejects.toThrow(/rate limited/);
+				expect(api.requests).toHaveLength(2);
+				expect(provider.status).toBe(ProviderStatus.ERROR);
+				expect(value(provider, 'private').errorCode).toBe(ErrorCode.FLAG_NOT_FOUND);
+				expect(provider.changeDetection).toMatchObject({ mode: 'polling', fallback: true });
+
+				await vi.advanceTimersByTimeAsync(5 * MINUTE);
+				expect(api.requests).toHaveLength(2);
+				await vi.advanceTimersByTimeAsync(15 * SECOND);
+				expect(api.requests).toHaveLength(3);
+				expect(api.last.body).toEqual({ context: { targetingKey: 'user-2' } });
+				expect(api.last.headers.has('If-None-Match')).toBe(false);
+				expect(provider.status).toBe(ProviderStatus.READY);
+				expect(ready).toHaveBeenCalledTimes(1);
+				expect(value(provider, 'private').value).toBe(true);
+
+				// The fallback carries on from there.
+				await vi.advanceTimersByTimeAsync(MINUTE);
+				expect(api.requests).toHaveLength(4);
+			});
+
+			it("keeps polling after a failed context change with changeDetection: 'polling'", async () => {
+				api.reply = unchanged(withoutStream);
+				const provider = authenticatedProvider({ changeDetection: 'polling', pollInterval: 30 * SECOND });
+				await provider.initialize({});
+				const { ready } = events(provider);
+
+				api.reply = () => failure(503);
+				await expect(provider.onContextChange({}, { targetingKey: 'user-2' })).rejects.toThrow('HTTP 503');
+				expect(provider.status).toBe(ProviderStatus.ERROR);
+				expect(provider.changeDetection).toMatchObject({ mode: 'polling', fallback: false });
+
+				api.reply = withoutStream;
+				await vi.advanceTimersByTimeAsync(30 * SECOND);
+				expect(api.requests).toHaveLength(3);
+				expect(provider.status).toBe(ProviderStatus.READY);
+				expect(ready).toHaveBeenCalledTimes(1);
+				expect(value(provider, 'private').value).toBe(true);
+
+				await vi.advanceTimersByTimeAsync(MINUTE);
+				expect(api.requests).toHaveLength(5);
+			});
+
+			it('retries through a proxy, never the public endpoint', async () => {
+				api.reply = () => failure(503);
+				const provider = create({ ofrepBaseUrl: 'https://app.example.com/api/flagship', eventSource: es });
+				await expect(provider.initialize({})).rejects.toThrow('HTTP 503');
+
+				api.reply = withoutStream;
+				await vi.advanceTimersByTimeAsync(MINUTE);
+				expect(provider.status).toBe(ProviderStatus.READY);
+				expect(api.requests.map((request) => request.url)).toEqual([
+					'https://app.example.com/api/flagship/ofrep/v1/evaluate/flags',
+					'https://app.example.com/api/flagship/ofrep/v1/evaluate/flags',
+				]);
+			});
+
+			it.each([401, 403])('stays fatal on a %i and reports that nothing is detected', async (status) => {
+				api.reply = () => failure(status);
+				const provider = authenticatedProvider({ eventSource: es });
+				await expect(provider.initialize({})).rejects.toThrow(`HTTP ${status}`);
+
+				expect(provider.status).toBe(ProviderStatus.FATAL);
+				expect(provider.changeDetection).toMatchObject({ mode: 'none', fallback: false, reason: 'credentials rejected' });
+				api.reply = withoutStream;
+				await vi.advanceTimersByTimeAsync(30 * MINUTE);
+				expect(api.requests).toHaveLength(1);
+			});
+
+			it("does not retry with streamFallback: 'none', and says so", async () => {
+				api.reply = () => failure(503);
+				const provider = authenticatedProvider({ eventSource: es, streamFallback: 'none' });
+				await expect(provider.initialize({})).rejects.toThrow('HTTP 503');
+
+				expect(provider.changeDetection).toMatchObject({ mode: 'none', fallback: false, reason: 'evaluation failed' });
+				api.reply = withoutStream;
+				await vi.advanceTimersByTimeAsync(30 * MINUTE);
+				expect(api.requests).toHaveLength(1);
+			});
+		});
+
+		it('recovers when a stream opens while a fallback poll that then fails is in flight', async () => {
+			api.reply = unchanged(withoutStream);
+			const provider = authenticatedProvider({ eventSource: es });
+			await provider.initialize({});
+			const { stale, ready } = events(provider);
+
+			// A poll discovers a stream, which has not opened yet, so the fallback continues.
+			api.reply = () => withStream();
+			await vi.advanceTimersByTimeAsync(MINUTE);
+			expect(FakeEventSource.instances).toHaveLength(1);
+
+			const poll = pending();
+			api.fetch.mockImplementationOnce(() => poll.promise);
+			await vi.advanceTimersByTimeAsync(MINUTE);
+			FakeEventSource.instances[0].emit('open');
+			expect(provider.changeDetection).toMatchObject({ mode: 'stream', fallback: false });
+			poll.reject(new TypeError('fetch failed'));
+			await vi.advanceTimersByTimeAsync(0);
+			expect(provider.status).toBe(ProviderStatus.STALE);
+			expect(stale).toHaveBeenCalledTimes(1);
+
+			// The stream ended the fallback, so the failed poll is repeated until one succeeds.
+			api.reply = unchanged(() => withStream());
+			const before = api.requests.length;
+			await vi.advanceTimersByTimeAsync(MINUTE);
+			expect(api.requests).toHaveLength(before + 1);
+			expect(provider.status).toBe(ProviderStatus.READY);
+			expect(ready).toHaveBeenCalledTimes(1);
+
+			await vi.advanceTimersByTimeAsync(30 * MINUTE);
+			expect(api.requests).toHaveLength(before + 1);
+			expect(FakeEventSource.open).toHaveLength(1);
+		});
+
+		describe('timer bounds', () => {
+			const MAX_TIMER_DELAY = 2 ** 31 - 1;
+			const longestTimer = (spy: ReturnType<typeof vi.spyOn>): number =>
+				Math.max(...spy.mock.calls.map(([, delay]) => (typeof delay === 'number' ? delay : 0)));
+
+			it.each([Number.MAX_SAFE_INTEGER, 2 ** 31, 3_000_000_000])(
+				'never sets a timer longer than a timer accepts (%d ms)',
+				async (interval) => {
+					api.reply = unchanged(() => ok([]));
+					const timers = vi.spyOn(globalThis, 'setTimeout');
+					const provider = publicProvider({ fallbackPollInterval: interval });
+					await provider.initialize({});
+
+					expect(longestTimer(timers)).toBe(MAX_TIMER_DELAY);
+					await vi.advanceTimersByTimeAsync(60 * MINUTE);
+					expect(api.requests).toHaveLength(1);
+				},
+			);
+
+			it('bounds the slow poll of an app without public flags', async () => {
+				api.reply = () => failure(401);
+				const timers = vi.spyOn(globalThis, 'setTimeout');
+				const provider = publicProvider({ fallbackPollInterval: 1_000_000_000 });
+				await expect(provider.initialize({})).rejects.toThrow(NO_PUBLIC_FLAGS);
+
+				expect(longestTimer(timers)).toBe(MAX_TIMER_DELAY);
+				await vi.advanceTimersByTimeAsync(60 * MINUTE);
+				expect(api.requests).toHaveLength(1);
+			});
+
+			it('bounds a Retry-After date far in the future', async () => {
+				vi.setSystemTime(new Date('2030-01-01T00:00:00Z'));
+				api.reply = unchanged(() => ok([]));
+				const provider = publicProvider();
+				await provider.initialize({});
+
+				const timers = vi.spyOn(globalThis, 'setTimeout');
+				api.reply = () => failure(429, { 'Retry-After': 'Wed, 01 Jan 2031 00:00:00 GMT' });
+				await vi.advanceTimersByTimeAsync(30 * SECOND);
+				expect(api.requests).toHaveLength(2);
+
+				expect(longestTimer(timers)).toBe(MAX_TIMER_DELAY);
+				await vi.advanceTimersByTimeAsync(60 * MINUTE);
+				expect(api.requests).toHaveLength(2);
+			});
+		});
+
+		describe('page visibility', () => {
+			let doc: FakeDocument;
+			beforeEach(() => {
+				doc = new FakeDocument();
+				vi.stubGlobal('document', doc);
+			});
+
+			it('pauses polling on a page that was already hidden when the provider initialized', async () => {
+				api.reply = unchanged(() => ok([flag('banner', false)]));
+				doc.visibilityState = 'hidden';
+				const provider = publicProvider();
+				await provider.initialize({});
+
+				// Polls at 30, 60 and 90 s, then the 120 s inactivity delay pauses them.
+				await vi.advanceTimersByTimeAsync(30 * MINUTE);
+				expect(api.requests).toHaveLength(4);
+
+				api.reply = (request) => (request.headers.has('If-None-Match') ? notModified() : ok([flag('banner', true)], { etag: '"e2"' }));
+				doc.set('visible');
+				await vi.advanceTimersByTimeAsync(0);
+				expect(api.requests).toHaveLength(5);
+				expect(api.last.headers.has('If-None-Match')).toBe(false);
+				expect(value(provider, 'banner').value).toBe(true);
+				await vi.advanceTimersByTimeAsync(30 * SECOND);
+				expect(api.requests).toHaveLength(6);
+			});
+
+			it('pauses again when it is closed and initialized on a hidden page', async () => {
+				api.reply = unchanged(() => ok([]));
+				const provider = publicProvider();
+				await provider.initialize({});
+				doc.set('hidden');
+				await provider.onClose();
+
+				api.requests = [];
+				await provider.initialize({});
+				await vi.advanceTimersByTimeAsync(30 * MINUTE);
+				expect(api.requests).toHaveLength(4);
+			});
+
+			it('pauses and resumes the fallback of a provider with credentials', async () => {
+				api.reply = unchanged(withoutStream);
+				const provider = authenticatedProvider({ eventSource: es });
+				await provider.initialize({});
+
+				doc.set('hidden');
+				// Polls at 60 s; the 120 s inactivity delay pauses the next one.
+				await vi.advanceTimersByTimeAsync(30 * MINUTE);
+				expect(api.requests).toHaveLength(2);
+
+				doc.set('visible');
+				await vi.advanceTimersByTimeAsync(0);
+				expect(api.requests).toHaveLength(3);
+				expect(api.last.url).toBe(AUTHENTICATED_BULK_URL);
+				expect(api.last.headers.has('If-None-Match')).toBe(false);
+				await vi.advanceTimersByTimeAsync(MINUTE);
+				expect(api.requests).toHaveLength(4);
+			});
+
+			it("makes no request on return to the page without credentials and with streamFallback: 'none'", async () => {
+				api.reply = unchanged(() => ok([flag('banner')]));
+				const provider = publicProvider({ streamFallback: 'none' });
+				await provider.initialize({});
+
+				for (let visit = 0; visit < 5; visit++) {
+					doc.set('hidden');
+					await vi.advanceTimersByTimeAsync(10 * MINUTE);
+					doc.set('visible');
+					await vi.advanceTimersByTimeAsync(MINUTE);
+				}
+				expect(api.requests).toHaveLength(1);
+				expect(provider.status).toBe(ProviderStatus.READY);
+			});
+
+			it('does not let a slow, older response replace a newer one', async () => {
+				api.reply = unchanged(() => ok([flag('banner', false)]));
+				const provider = publicProvider();
+				const { changed } = events(provider);
+				await provider.initialize({});
+				doc.set('hidden');
+				await vi.advanceTimersByTimeAsync(10 * MINUTE);
+
+				// Returning after a pause refetches unconditionally; this response is slow.
+				const slow = pending();
+				api.fetch.mockImplementationOnce(() => slow.promise);
+				doc.set('visible');
+				await vi.advanceTimersByTimeAsync(0);
+
+				// A second, quick return revalidates and gets the current configuration first.
+				api.reply = () => ok([flag('banner', true)], { etag: '"e3"', version: 'v3' });
+				doc.set('hidden');
+				doc.set('visible');
+				await vi.advanceTimersByTimeAsync(0);
+				expect(value(provider, 'banner').value).toBe(true);
+				expect(changed).toHaveBeenCalledTimes(1);
+
+				slow.resolve(ok([flag('banner', false)], { etag: '"e2"', version: 'v2' }));
+				await vi.advanceTimersByTimeAsync(0);
+				expect(value(provider, 'banner').value).toBe(true);
+				expect(changed).toHaveBeenCalledTimes(1);
+
+				// The next poll validates against the response that was kept.
+				await vi.advanceTimersByTimeAsync(30 * SECOND);
+				expect(api.last.headers.get('If-None-Match')).toBe('"e3"');
+			});
+		});
+
+		describe('relative proxy URLs', () => {
+			it('resolves a relative ofrepBaseUrl against the page origin', async () => {
+				vi.stubGlobal('window', { location: { origin: 'https://app.example.com' } });
+				api.reply = unchanged(withoutStream);
+				const provider = create({ ofrepBaseUrl: '/api/flagship', eventSource: es });
+				await provider.initialize({});
+
+				expect(provider.changeDetection.access).toBe('proxied');
+				expect(api.requests[0].url).toBe('https://app.example.com/api/flagship/ofrep/v1/evaluate/flags');
+				await vi.advanceTimersByTimeAsync(MINUTE);
+				expect(api.last.url).toBe('https://app.example.com/api/flagship/ofrep/v1/evaluate/flags');
+			});
+
+			it('says why a relative ofrepBaseUrl cannot be used without a page origin', () => {
+				vi.stubGlobal('window', undefined);
+				expect(() => create({ ofrepBaseUrl: '/api/flagship' })).toThrow(
+					'Flagship: relative ofrepBaseUrl "/api/flagship" requires a browser context with window.location.origin',
+				);
+			});
+
+			it('still rejects a base URL that is neither absolute nor relative to the origin', () => {
+				vi.stubGlobal('window', { location: { origin: 'https://app.example.com' } });
+				expect(() => create({ ofrepBaseUrl: 'api/flagship' })).toThrow('Flagship: invalid ofrepBaseUrl: api/flagship');
+			});
+		});
+
+		it.each<[string, FlagshipClientProviderOptions]>([
+			['endpoint', { endpoint: 'https://app.example.com/api/flagship/evaluate' }],
+			['the custom fetch', { accountId, appId, authToken, fetch: (...args: Parameters<typeof fetch>) => fetch(...args) }],
+		])('names %s in the warning when a proxied response advertises no stream', async (source, options) => {
+			api.reply = unchanged(withoutStream);
+			const provider = create({ ...options, eventSource: es, logging: true });
+			await provider.initialize({});
+
+			expect(provider.changeDetection).toMatchObject({ access: 'proxied', mode: 'polling', fallback: true });
+			expect(messages(logs.warn)).toEqual([
+				`[Flagship] The response from ${source} advertised no event stream, so changes are polled every 60 s. ` +
+					'If this is a proxy, forward the Flagship-Event-Stream and Origin headers and return the body unchanged.',
+			]);
 		});
 	});
 

@@ -711,7 +711,8 @@ describe('FlagshipClientProvider', () => {
 
 			await vi.advanceTimersByTimeAsync(5000);
 			expect(fetchBulk).toHaveBeenCalledTimes(2);
-			await vi.advanceTimersByTimeAsync(19_000);
+			// The wait is never shorter than Retry-After, and is spread upwards by up to 10% (5% here).
+			await vi.advanceTimersByTimeAsync(20_000);
 			expect(fetchBulk).toHaveBeenCalledTimes(2);
 			await vi.advanceTimersByTimeAsync(1000);
 			expect(fetchBulk).toHaveBeenCalledTimes(3);

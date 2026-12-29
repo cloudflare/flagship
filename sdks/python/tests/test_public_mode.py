@@ -357,3 +357,105 @@ def test_telemetry_hook_records_the_server_providers_access_and_mode() -> None:
         ]
     finally:
         api.clear_providers()
+
+
+# ── Rate limits and the kill switch on the public single-flag route ──────────
+
+
+@pytest.mark.parametrize(
+    ("response", "error"),
+    [
+        (httpx.Response(429, headers={"Retry-After": "60"}), RateLimitedError),
+        (httpx.Response(503, headers={"Retry-After": "60"}), ServiceUnavailableError),
+    ],
+    ids=["429", "503"],
+)
+@respx.mock
+async def test_public_single_flag_evaluation_honours_retry_after_and_is_not_retried(
+    response: httpx.Response, error: type[Exception]
+) -> None:
+    route = respx.get(PUBLIC_EVALUATE).mock(return_value=response)
+    for asynchronous in (False, True):
+        client = FlagshipClient(app_id="app", account_id="acct", base_url=BASE, retries=3, retry_delay=0.0)
+        before = route.call_count
+        with pytest.raises(error) as refused:
+            await client.evaluate_async("f") if asynchronous else client.evaluate("f")
+        assert refused.value.retry_after == 60.0  # type: ignore[attr-defined]
+        # One request, despite three retries being allowed.
+        assert route.call_count == before + 1
+        # Until the Retry-After time, evaluations fail without asking the server.
+        with pytest.raises(RateLimitedError, match="paused until the Retry-After time"):
+            client.evaluate("f")
+        with pytest.raises(RateLimitedError):
+            await client.evaluate_async("f")
+        assert route.call_count == before + 1
+        # When the time has passed, requests resume.
+        client._evaluate_blocked_until = 0.0
+        route.mock(return_value=evaluation())
+        assert client.evaluate("f").value is True
+        route.mock(return_value=response)
+
+
+@respx.mock
+def test_public_single_flag_429_without_retry_after_is_not_retried_and_503_without_it_is() -> None:
+    route = respx.get(PUBLIC_EVALUATE).mock(side_effect=[httpx.Response(429), httpx.Response(503), httpx.Response(503)])
+    client = FlagshipClient(app_id="app", account_id="acct", base_url=BASE, retries=1, retry_delay=0.0)
+    with pytest.raises(RateLimitedError) as limited:
+        client.evaluate("f")
+    assert limited.value.retry_after is None and route.call_count == 1
+    # Nothing to wait for, so the next evaluation asks again; a bare 503 is retried as before.
+    with pytest.raises(GeneralError, match="HTTP 503"):
+        client.evaluate("f")
+    assert route.call_count == 3
+
+
+@respx.mock
+def test_server_provider_reports_a_rate_limited_public_evaluation_as_an_error_default() -> None:
+    route = respx.get(PUBLIC_EVALUATE).mock(return_value=httpx.Response(429, headers={"Retry-After": "30"}))
+    api.set_provider_and_wait(public_provider(retries=2, retry_delay=0.0), "public-rate-limited")
+    try:
+        client = api.get_client("public-rate-limited")
+        for _ in range(3):
+            details = client.get_boolean_details("f", False)
+            assert (details.value, details.error_code) == (False, ErrorCode.GENERAL)
+        assert route.call_count == 1
+    finally:
+        api.clear_providers()
+
+
+@respx.mock
+def test_authenticated_single_flag_evaluation_keeps_retrying_server_errors() -> None:
+    route = respx.get(AUTH_EVALUATE).mock(return_value=httpx.Response(429, headers={"Retry-After": "60"}))
+    client = FlagshipClient(app_id="app", account_id="acct", base_url=BASE, auth_token="t", retries=1, retry_delay=0.0)
+    with pytest.raises(GeneralError, match="HTTP 429"):
+        client.evaluate("f")
+    assert route.call_count == 2
+
+
+# ── Server provider status across its lifecycle ──────────────────────────────
+
+
+@respx.mock
+def test_server_provider_local_evaluation_status_is_polling_only_between_initialize_and_shutdown() -> None:
+    def reported(provider: FlagshipServerProvider) -> tuple[str, bool, str | None]:
+        status = provider.change_detection
+        return (status.mode, status.fallback, status.reason)
+
+    route = respx.get(url__regex=r".*/definitions.*").mock(return_value=httpx.Response(503))
+    provider = FlagshipServerProvider(
+        app_id="app", account_id="acct", base_url=BASE, auth_token="token", local_evaluation=True, retries=0
+    )
+    assert reported(provider) == ("none", False, "not initialized")
+    with pytest.raises(GeneralError):
+        provider.initialize(EvaluationContext())
+    assert reported(provider) == ("none", False, "not initialized")
+
+    route.mock(return_value=httpx.Response(200, json={"flags": {}}, headers={"etag": "a" * 64}))
+    provider.initialize(EvaluationContext())
+    assert reported(provider) == ("polling", False, None)
+    provider.shutdown()
+    assert reported(provider) == ("none", False, "not initialized")
+
+    # HTTP evaluation asks the server on every call, initialized or not.
+    remote = FlagshipServerProvider(app_id="app", account_id="acct", base_url=BASE, auth_token="token")
+    assert reported(remote) == ("none", False, None)

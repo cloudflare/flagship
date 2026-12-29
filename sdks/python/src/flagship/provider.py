@@ -49,6 +49,7 @@ _EVENT_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 16.0)
 _PENDING_RETRY_INTERVAL = 30.0
 
 _NO_CREDENTIALS = "no credentials"
+_NOT_INITIALIZED = "not initialized"
 _STREAM_UNAVAILABLE = "stream unavailable"
 
 
@@ -193,10 +194,10 @@ class FlagshipServerProvider(AbstractProvider):
         self._stream_failures = 0
         self._status = ChangeDetectionStatus(
             access=self._access,
-            mode="polling" if self._local_evaluation and not self._public else "none",
+            mode="none",
             fallback=False,
             since=datetime.now(timezone.utc),
-            reason=_NO_CREDENTIALS if self._public else None,
+            reason=self._idle_reason(),
         )
         if self._public:
             # Streams need credentials, and every evaluation asks the server anyway.
@@ -216,8 +217,17 @@ class FlagshipServerProvider(AbstractProvider):
         ``"polling"`` while local definitions are refreshed on a timer only, and
         ``"none"`` otherwise: HTTP evaluation asks the server on every call. ``fallback``
         is true while the definitions timer stands in for a stream that is unavailable.
+        With local evaluation, the status is ``"none"`` with the reason
+        ``"not initialized"`` until ``initialize`` has loaded the definitions, and
+        again after ``shutdown``.
         """
         return self._status
+
+    def _idle_reason(self) -> str | None:
+        """Why nothing refreshes in the background while no session is running."""
+        if self._public:
+            return _NO_CREDENTIALS
+        return _NOT_INITIALIZED if self._local_evaluation else None
 
     def _set_status(self, mode: ChangeDetectionMode, fallback: bool, reason: str | None) -> None:
         current = self._status
@@ -226,15 +236,19 @@ class FlagshipServerProvider(AbstractProvider):
                 access=self._access, mode=mode, fallback=fallback, since=datetime.now(timezone.utc), reason=reason
             )
 
-    def _stream_connected(self) -> None:
+    def _stream_connected(self, epoch: int) -> None:
+        if epoch != self._epoch:
+            return
         self._stream_failures = 0
         lost = self._status.reason is not None
         self._set_status("stream", False, None)
         if lost:
             _logger.info("[Flagship] Real-time updates resumed.")
 
-    def _stream_failed(self) -> None:
+    def _stream_failed(self, epoch: int) -> None:
         """Count a failed stream attempt; the second in a row means the stream is unavailable."""
+        if epoch != self._epoch:
+            return
         self._stream_failures += 1
         if self._stream_failures < 2 or self._status.reason is not None:
             return
@@ -281,7 +295,7 @@ class FlagshipServerProvider(AbstractProvider):
             self._local_version = None
             self._pending_hint = None
             self._stream_failures = 0
-            self._set_status("polling" if self._local_evaluation else "none", False, None)
+            self._set_status("none", False, self._idle_reason())
             self._stop_event.set()
             old_thread = self._refresh_thread
             old_event_thread = self._event_thread
@@ -307,6 +321,7 @@ class FlagshipServerProvider(AbstractProvider):
             # by shutdown/re-init while the blocking fetch ran.
             if epoch == self._epoch:
                 if self._local_evaluation:
+                    self._set_status("polling", False, None)
                     thread = threading.Thread(
                         target=self._refresh_loop,
                         args=(epoch,),
@@ -346,6 +361,8 @@ class FlagshipServerProvider(AbstractProvider):
             self._stale = False
             self._terminal = False
             self._pending_hint = None
+            self._stream_failures = 0
+            self._set_status("none", False, self._idle_reason())
             self._stop_event.set()
             thread = self._refresh_thread
             event_thread = self._event_thread
@@ -812,7 +829,7 @@ class FlagshipServerProvider(AbstractProvider):
                         raise GeneralError("Configuration catch-up failed")
                     connected = True
                     opened = True
-                    self._stream_connected()
+                    self._stream_connected(epoch)
                     for hint in parse_sse_lines(response.iter_lines()):
                         if stop.is_set() or epoch != self._epoch:
                             return
@@ -853,7 +870,7 @@ class FlagshipServerProvider(AbstractProvider):
                 # A stream that was open and dropped is not a failure; failed reconnects are.
                 self._stream_failures = 0
             else:
-                self._stream_failed()
+                self._stream_failed(epoch)
             if stop.wait(delay * (0.75 + random.random() * 0.5)):
                 return
             delay = min(30.0, delay * 2)

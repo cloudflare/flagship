@@ -1,3 +1,4 @@
+import logging
 import time
 import weakref
 from collections.abc import Callable, Mapping
@@ -12,6 +13,9 @@ if TYPE_CHECKING:
     from openfeature.hook import HookContext, HookHints
 
 __all__ = ["TelemetryEvent", "TelemetryHook"]
+
+_logger = logging.getLogger("flagship")
+_lookup_warned = False
 
 
 @dataclass
@@ -126,12 +130,19 @@ class TelemetryHook(Hook):
 
 def _provider_for(hook_context: "HookContext") -> Any:
     """The provider registered for the evaluating client's domain, if it can be found."""
+    global _lookup_warned
     try:
-        from openfeature.provider._registry import provider_registry
+        from openfeature import api
 
         metadata = getattr(hook_context, "client_metadata", None)
-        return provider_registry.get_provider(getattr(metadata, "domain", None))
+        return api.get_client(getattr(metadata, "domain", None)).provider
     except Exception:
+        if not _lookup_warned:
+            _lookup_warned = True
+            _logger.warning(
+                "[Flagship] TelemetryHook could not look up the provider for an evaluation, so events do not "
+                "record access or change_detection_mode. Pass provider= to TelemetryHook to name it."
+            )
         return None
 
 

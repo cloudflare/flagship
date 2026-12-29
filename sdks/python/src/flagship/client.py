@@ -159,6 +159,8 @@ class FlagshipClient:
         self._headers_factory = _compose_headers_factory(auth_token, headers_factory)
         self._sync_client = httpx.Client(timeout=timeout)
         self._async_client = httpx.AsyncClient(timeout=timeout)
+        # Public single-flag evaluations wait out a Retry-After instead of sending requests.
+        self._evaluate_blocked_until = 0.0
 
     def close(self) -> None:
         self._sync_client.close()
@@ -174,8 +176,11 @@ class FlagshipClient:
         :class:`openfeature.exception.InvalidContextError`.
         Raises :class:`openfeature.exception.FlagNotFoundError` on 404.
         Raises :class:`openfeature.exception.GeneralError` on network or server errors.
+        Without credentials, a ``429`` or a ``503`` with ``Retry-After`` is not retried,
+        and later evaluations fail without a request until the ``Retry-After`` time.
         Raises :class:`openfeature.exception.ParseError` on malformed responses.
         """
+        self._check_evaluate_block()
         request = self._build_request(flag_key, context)
         return self._fetch_with_retry_sync(request, retries_left=self.retries, parse=self._parse_evaluation)
 
@@ -186,15 +191,36 @@ class FlagshipClient:
 
         Same error contract as :meth:`evaluate`.
         """
+        self._check_evaluate_block()
         request = self._build_request(flag_key, context)
         return await self._fetch_with_retry_async(request, retries_left=self.retries, parse=self._parse_evaluation)
 
     def _parse_evaluation(self, response: httpx.Response) -> FlagshipEvaluationResponse:
         # The public route answers 404 for a flag that is missing or not public, and 401
         # for an app with no public flags at all. Both mean this provider cannot see the flag.
-        if self.access == "public" and response.status_code in (401, 404):
-            raise FlagNotFoundError(PUBLIC_FLAG_NOT_FOUND)
+        if self.access == "public":
+            status = response.status_code
+            if status in (401, 404):
+                raise FlagNotFoundError(PUBLIC_FLAG_NOT_FOUND)
+            # The public route is rate limited per caller and can be switched off. Neither
+            # is retried: a second request would only add to the load being shed.
+            wait = _retry_after(response)
+            if status == 429:
+                self._block_evaluations(wait)
+                raise RateLimitedError("Public evaluation was rate limited (HTTP 429)", wait)
+            if status == 503 and wait is not None:
+                self._block_evaluations(wait)
+                raise ServiceUnavailableError("Public evaluation is unavailable (HTTP 503)", wait)
         return _parse_evaluation_response(response)
+
+    def _block_evaluations(self, wait: float | None) -> None:
+        if wait is not None:
+            self._evaluate_blocked_until = time.monotonic() + wait
+
+    def _check_evaluate_block(self) -> None:
+        wait = self._evaluate_blocked_until - time.monotonic()
+        if wait > 0:
+            raise RateLimitedError("Public evaluation is paused until the Retry-After time", wait)
 
     def fetch_definitions(self, etag: str | None = None) -> tuple[dict[str, Any], str] | None:
         """Fetch the app's flag definitions for local evaluation.
@@ -363,8 +389,9 @@ class FlagshipClient:
             except httpx.HTTPError as e:
                 raise GeneralError(f"Network error: {e}") from e
             return parse(response)
-        except (FlagNotFoundError, _BadRequestError, ParseError):
-            # 404, 400, parse errors — deterministic, never retry.
+        except (FlagNotFoundError, _BadRequestError, ParseError, RetryAfterError):
+            # 404, 400, parse errors, and a public 429 or 503 with Retry-After —
+            # deterministic or server-paced, never retry.
             raise
         except Exception:
             if retries_left > 0:

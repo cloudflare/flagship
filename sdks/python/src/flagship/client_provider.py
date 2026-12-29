@@ -67,6 +67,10 @@ _FALLBACK_POLL_INTERVAL = 60.0
 _PUBLIC_POLL_INTERVAL = 30.0
 _POLL_JITTER = 0.1
 _MAX_POLL_BACKOFF = 300.0
+# Doublings beyond this cannot change a backoff that is capped at five minutes.
+_MAX_BACKOFF_DOUBLINGS = 16
+# Wait after an unexpected error in a background thread before it carries on.
+_THREAD_ERROR_DELAY = 5.0
 # While a public app has no public flags, poll this many times slower, and no faster than the minimum.
 _NO_PUBLIC_FLAGS_FACTOR = 5.0
 _NO_PUBLIC_FLAGS_MIN_INTERVAL = 120.0
@@ -77,6 +81,8 @@ _REASON_NO_CREDENTIALS = "no credentials"
 _REASON_NO_STREAM = "no event stream advertised"
 _REASON_STREAM_CAPACITY = "stream capacity reached"
 _REASON_STREAM_UNAVAILABLE = "stream unavailable"
+_REASON_NOT_INITIALIZED = "not initialized"
+_REASON_AUTHORIZATION_FAILED = "authorization failed"
 
 _NO_PUBLIC_FLAGS = (
     "This app has no public flags, or doesn't exist. Mark a flag public, check account_id and app_id, "
@@ -204,11 +210,14 @@ class FlagshipClientProvider(AbstractProvider):
             raise ValueError('Flagship: the static-context provider requires an endpoint ending in "/evaluate"')
         self._access = self._client.access
         self._public = self._access == "public"
+        # An explicit URL may point at an app's public routes. There, as in public
+        # access, a 401 means the app has no public flags, not that credentials failed.
+        self._public_route = self._public or urlsplit(self._client.endpoint).path.endswith("/public/evaluate")
         self._initial_context = context
         self._change_detection: ChangeDetection = change_detection
         self._stream_fallback: StreamFallback = stream_fallback
         self._logging = logging
-        # 0 keeps its earlier meaning of "unset"; the option only applies to chosen polling.
+        # 0 means "unset" for both intervals; poll_interval only applies to chosen polling.
         self._poll_interval = (
             self._interval_option("poll_interval", poll_interval)
             if poll_interval and change_detection == "polling"
@@ -216,7 +225,7 @@ class FlagshipClientProvider(AbstractProvider):
         )
         self._fallback_poll_interval = (
             self._interval_option("fallback_poll_interval", fallback_poll_interval)
-            if fallback_poll_interval is not None
+            if fallback_poll_interval
             else _PUBLIC_POLL_INTERVAL
             if self._public
             else _FALLBACK_POLL_INTERVAL
@@ -251,7 +260,13 @@ class FlagshipClientProvider(AbstractProvider):
         self._retry_at: float | None = None
         self._lost_reason: str | None = None
         self._proxy_warned = False
-        self._status = self._configured_status()
+        self._status = ChangeDetectionStatus(
+            access=self._access,
+            mode="none",
+            fallback=False,
+            since=datetime.now(timezone.utc),
+            reason=_REASON_NOT_INITIALIZED,
+        )
 
         if self._public:
             refresh = (
@@ -269,10 +284,14 @@ class FlagshipClientProvider(AbstractProvider):
     def change_detection(self) -> ChangeDetectionStatus:
         """The access mode and how the provider currently learns that flags changed.
 
-        ``mode`` is ``"stream"`` while event streams are in use (including a brief
-        reconnect), ``"polling"`` while the provider polls, and ``"none"`` when nothing
-        refreshes in the background. ``fallback`` is true while polling stands in for a
-        stream; ``reason`` says why there is no stream.
+        ``mode`` is ``"stream"`` from the moment a response advertises event streams
+        (including a brief reconnect), ``"polling"`` while the provider polls, and
+        ``"none"`` when nothing refreshes in the background. ``fallback`` is true while
+        polling stands in for a stream; ``reason`` says why there is no stream. Before
+        ``initialize``, after a failed one that left nothing running, and after
+        ``shutdown``, the status is ``"none"`` with the reason ``"not initialized"``;
+        after the server rejects the credentials it is ``"none"`` with
+        ``"authorization failed"``.
         """
         return self._status
 
@@ -308,6 +327,9 @@ class FlagshipClientProvider(AbstractProvider):
             self._stale = False
             self._fatal = False
             self._error = False
+            self._lost_reason = None
+            self._pending_hint = None
+            self._set_status("none", False, _REASON_NOT_INITIALIZED)
 
     def pause(self) -> None:
         """Tell the provider the host became inactive, such as a backgrounded app.
@@ -432,24 +454,22 @@ class FlagshipClientProvider(AbstractProvider):
             self._change_detection == "sse" and self._stream_fallback == "polling"
         )
 
-    def _configured_status(self) -> ChangeDetectionStatus:
-        """The status before anything is known about streams."""
-        mode: ChangeDetectionMode = "none"
-        fallback = False
-        reason: str | None = None
+    def _set_running_status(self, streams_advertised: bool = False) -> None:
+        """Set the status of a provider whose background work has just started.
+
+        With credentials and ``"sse"``, a response that advertised no stream is
+        reported by :meth:`_stream_lost` instead.
+        """
         if self._change_detection == "polling":
-            mode = "polling"
-        elif self._change_detection == "sse":
-            if self._public:
-                # No stream is possible, so the fallback stands in from the start.
-                reason = _REASON_NO_CREDENTIALS
-                fallback = self._stream_fallback == "polling"
-                mode = "polling" if fallback else "none"
-            else:
-                mode = "stream"
-        return ChangeDetectionStatus(
-            access=self._access, mode=mode, fallback=fallback, since=datetime.now(timezone.utc), reason=reason
-        )
+            self._set_status("polling", False, None)
+        elif self._change_detection == "none":
+            self._set_status("none", False, None)
+        elif self._public:
+            # No stream is possible, so the fallback stands in from the start.
+            polling = self._stream_fallback == "polling"
+            self._set_status("polling" if polling else "none", polling, _REASON_NO_CREDENTIALS)
+        elif streams_advertised:
+            self._set_status("stream", False, None)
 
     def _set_status(self, mode: ChangeDetectionMode, fallback: bool, reason: str | None) -> None:
         current = self._status
@@ -469,7 +489,7 @@ class FlagshipClientProvider(AbstractProvider):
     def _stream_lost(self, reason: str, epoch: int) -> None:
         """Record that there is no working stream and start the fallback."""
         with self._lock:
-            if epoch != self._epoch or self._change_detection != "sse" or self._public:
+            if epoch != self._epoch or self._change_detection != "sse" or self._public or self._fatal:
                 return
             if self._lost_reason is not None:
                 return
@@ -501,7 +521,7 @@ class FlagshipClientProvider(AbstractProvider):
     def _stream_opened(self, epoch: int) -> None:
         """Record that every advertised stream is open and stop the fallback."""
         with self._lock:
-            if epoch != self._epoch or self._change_detection != "sse":
+            if epoch != self._epoch or self._change_detection != "sse" or self._fatal:
                 return
             resumed = self._lost_reason is not None
             self._lost_reason = None
@@ -535,29 +555,36 @@ class FlagshipClientProvider(AbstractProvider):
             self._poll_failures = 0
             self._retry_at = None
             self._lost_reason = None
-            configured = self._configured_status()
-            self._set_status(configured.mode, configured.fallback, configured.reason)
+            # Nothing refreshes in the background until this load is answered.
+            self._set_status("none", False, _REASON_NOT_INITIALIZED)
             self._stop = threading.Event()
             self._poll_wake = threading.Event()
         try:
             result = self._fetch("discover")
         except Exception as error:
             self._log("[Flagship] Bulk evaluation failed during %s", "initialization" if initial else "identify")
-            if not self._public or isinstance(error, _BadRequestError):
+            no_public_flags = isinstance(error, StreamAuthError) and error.status == 401 and self._public_route
+            if isinstance(error, _BadRequestError) or not (self._public or no_public_flags):
                 raise
-            # Without credentials nothing is fatal: keep polling so that marking a flag
+            # On the public routes nothing is fatal: keep polling so that marking a flag
             # public, or the service coming back, is picked up without a restart.
             with self._lock:
                 if epoch != self._epoch:
                     raise
                 self._error = True
-                if isinstance(error, StreamAuthError) and error.status == 401:
+                if no_public_flags:
                     self._no_public_flags = True
                     self._snapshot = _Snapshot(_context_key(evaluation_context), {}, None, None)
                 else:
                     self._note_failure(error)
-                self._start_polling(epoch)
-            if self._no_public_flags:
+                self._set_running_status()
+            if not self._public and self._change_detection == "sse":
+                # An explicit URL that points at the public routes: no stream is advertised there.
+                self._stream_lost(_REASON_NO_STREAM, epoch)
+            with self._lock:
+                if epoch == self._epoch:
+                    self._start_polling(epoch)
+            if no_public_flags:
                 raise GeneralError(_NO_PUBLIC_FLAGS) from error
             raise
         if result is None:
@@ -568,7 +595,9 @@ class FlagshipClientProvider(AbstractProvider):
             self._snapshot = _snapshot(evaluation_context, result)
             stop = self._stop
             streaming = self._change_detection == "sse" and not self._public
-            if streaming and stream_urls(result.event_streams, self._client.bulk_endpoint or ""):
+            advertised = streaming and bool(stream_urls(result.event_streams, self._client.bulk_endpoint or ""))
+            self._set_running_status(advertised)
+            if advertised:
                 self._session = _StreamSession(self, epoch, stop, result.event_streams)
                 self._start(self._session.run, "flagship-event-streams")
             elif streaming:
@@ -617,7 +646,26 @@ class FlagshipClientProvider(AbstractProvider):
                 # Something changed (a stream opened or was lost): work out the wait again.
                 wake.clear()
                 continue
+            try:
+                self._poll(epoch)
+            except Exception as error:
+                # Nothing may end this thread but shutdown: without it, changes go unseen.
+                self._log("[Flagship] Unexpected error while polling: %s", error)
+                if stop.wait(_THREAD_ERROR_DELAY):
+                    return
+
+    def _poll(self, epoch: int) -> None:
+        """Make one poll. With no stream session to do it, the poll carries a pending hint."""
+        with self._lock:
+            hint = self._pending_hint if self._session is None else None
+        if hint is None:
             self._refresh("revalidate", epoch=epoch)
+            return
+        # The session that received the change event is gone (streams stopped being
+        # advertised). Ask for the announced version once more; whatever the server
+        # answers is its current state, so the hint is settled either way.
+        if self._refresh("hint", hint, epoch=epoch) is not False and self._pending_hint is hint:
+            self._pending_hint = None
 
     def _poll_wait(self, wake: threading.Event, delay: float | None) -> bool:
         """Wait for the next poll. Returns ``True`` when woken early."""
@@ -632,18 +680,25 @@ class FlagshipClientProvider(AbstractProvider):
                 # The server said when to come back.
                 return max(0.0, self._retry_at - time.monotonic())
             interval = self._interval()
-            if self._no_public_flags:
+            slow = self._no_public_flags
+            if slow:
                 delay = max(interval * _NO_PUBLIC_FLAGS_FACTOR, _NO_PUBLIC_FLAGS_MIN_INTERVAL)
             elif self._poll_failures:
                 delay = self._backoff()
             else:
                 delay = interval
-        return delay * (1 - _POLL_JITTER + 2 * _POLL_JITTER * random.random())
+        delay *= 1 - _POLL_JITTER + 2 * _POLL_JITTER * random.random()
+        if slow and delay < _NO_PUBLIC_FLAGS_MIN_INTERVAL:
+            # The minimum holds after jitter: reflect the delay above it rather than
+            # clamping, so clients stay spread out.
+            delay = 2 * _NO_PUBLIC_FLAGS_MIN_INTERVAL - delay
+        return delay
 
     def _backoff(self) -> float:
         """Exponential backoff from the polling interval, capped at five minutes."""
         interval = self._interval()
-        return max(interval, min(_MAX_POLL_BACKOFF, interval * 2 ** (max(self._poll_failures, 1) - 1)))
+        doublings = min(max(self._poll_failures, 1) - 1, _MAX_BACKOFF_DOUBLINGS)
+        return max(interval, min(_MAX_POLL_BACKOFF, interval * 2**doublings))
 
     def _fetch(
         self, kind: Literal["discover", "hint", "revalidate"], hint: _Hint | None = None
@@ -739,11 +794,11 @@ class FlagshipClientProvider(AbstractProvider):
     def _refresh_failed(self, error: Exception) -> None:
         """Apply the failure rules shared by polls, stream-driven refreshes and rediscovery."""
         if isinstance(error, StreamAuthError):
+            if error.status == 401 and self._public_route:
+                self._no_public_flags_remain()
+                return
             if not self._public:
                 self._fail(str(error))
-                return
-            if error.status == 401:
-                self._no_public_flags_remain()
                 return
         if isinstance(error, _BadRequestError):
             # The context is invalid: nothing changes until identify() supplies another.
@@ -823,6 +878,8 @@ class FlagshipClientProvider(AbstractProvider):
             self._stop.set()
             self._poll_wake.set()
             session, self._session = self._session, None
+            self._lost_reason = None
+            self._set_status("none", False, _REASON_AUTHORIZATION_FAILED)
         if session is not None:
             session.close()
         self.emit_provider_error(ProviderEventDetails(message=message, error_code=ErrorCode.PROVIDER_FATAL))
@@ -836,7 +893,9 @@ class _StreamSession:
     """Holds every advertised event stream open and turns their hints into refreshes.
 
     Stream URLs carry short-lived credentials, so a dropped connection is replaced by
-    rediscovering fresh descriptors, never by reopening an old URL.
+    rediscovering fresh descriptors, never by reopening an old URL. Descriptors handed
+    over by a poll (:meth:`offer`) are accepted only while the session is waiting to
+    retry, so they are always used at once.
     """
 
     def __init__(
@@ -852,61 +911,84 @@ class _StreamSession:
         self._suspended = threading.Event()
         self._wake = threading.Event()
         self._retry_now = threading.Event()
+        self._waiting = False
+        self._delay = _RECONNECT_DELAY
+        self._failures = 0
         self._attempt = 0
         self._retry_at = 0.0
         self.connected = False
         self.inactivity_delay = inactivity_delay(descriptors)
 
     def run(self) -> None:
-        provider = self._provider
-        delay = _RECONNECT_DELAY
-        failures = 0
+        self._delay = _RECONNECT_DELAY
+        self._failures = 0
         while self._active():
-            if self._suspended.is_set():
-                self._wake.wait(0.5)
-                self._wake.clear()
-                continue
-            with self._lock:
-                descriptors, self._descriptors = self._descriptors, None
-            self._retry_now.clear()
-            discovered = descriptors is not None
-            if descriptors is None:
-                result = provider._refresh("discover", epoch=self._epoch)
-                discovered = isinstance(result, BulkEvaluation)
-                descriptors = result.event_streams if isinstance(result, BulkEvaluation) else []
-            # Rediscovery is unhinted, so a hint that is still pending is retried here too.
-            self._refresh_pending()
-            urls = stream_urls(descriptors, provider._client.bulk_endpoint or "")
-            outcome = "unadvertised" if discovered else "failed"
-            if urls:
-                self.inactivity_delay = inactivity_delay(descriptors) or self.inactivity_delay
-                outcome = self._listen(urls)
-            if not self._active() or self._suspended.is_set():
-                continue
-            if outcome == "opened":
-                # A stream that was open and dropped is not a failure; failed reconnects are.
-                delay = _RECONNECT_DELAY
-                failures = 0
-            else:
-                failures += 1
-            if outcome == "unadvertised":
-                provider._stream_lost(_REASON_NO_STREAM, self._epoch)
-                if provider._stream_fallback == "polling":
-                    # Nothing to reconnect to: polls rediscover, and a later response that
-                    # advertises streams starts a new session.
-                    provider._detach(self)
+            try:
+                if not self._cycle():
                     return
-            elif outcome == "rate_limited":
-                provider._stream_lost(_REASON_STREAM_CAPACITY, self._epoch)
-            elif failures >= _STREAM_FAILURES_BEFORE_FALLBACK:
-                provider._stream_lost(_REASON_STREAM_UNAVAILABLE, self._epoch)
-            if not (provider._lost_reason is not None and provider._stream_fallback == "polling"):
-                # While the fallback polls, the cache stays current without the stream.
-                provider._mark_stale("Configuration stream interrupted")
-            self._retry_now.wait(delay * (0.75 + random.random() * 0.5))
-            if self._stop.is_set():
-                return
-            delay = min(_MAX_RECONNECT_DELAY, delay * 2)
+            except Exception as error:
+                # Nothing may end this thread but shutdown: without it, the stream is
+                # never reconnected.
+                self._provider._log("[Flagship] Unexpected error in the event stream session: %s", error)
+                if self._stop.wait(_THREAD_ERROR_DELAY):
+                    return
+
+    def _cycle(self) -> bool:
+        """Make one connection attempt and wait before the next. Returns ``False`` to end the session."""
+        provider = self._provider
+        if self._suspended.is_set():
+            self._wake.wait(0.5)
+            self._wake.clear()
+            return True
+        with self._lock:
+            descriptors, self._descriptors = self._descriptors, None
+        self._retry_now.clear()
+        discovered = descriptors is not None
+        if descriptors is None:
+            result = provider._refresh("discover", epoch=self._epoch)
+            discovered = isinstance(result, BulkEvaluation)
+            descriptors = result.event_streams if isinstance(result, BulkEvaluation) else []
+        # Rediscovery is unhinted, so a hint that is still pending is retried here too.
+        self._refresh_pending()
+        urls = stream_urls(descriptors, provider._client.bulk_endpoint or "")
+        outcome = "unadvertised" if discovered else "failed"
+        if urls:
+            self.inactivity_delay = inactivity_delay(descriptors) or self.inactivity_delay
+            outcome = self._listen(urls)
+        if not self._active() or self._suspended.is_set():
+            return True
+        if outcome == "opened":
+            # A stream that was open and dropped is not a failure; failed reconnects are.
+            self._delay = _RECONNECT_DELAY
+            self._failures = 0
+        else:
+            self._failures += 1
+        if outcome == "unadvertised":
+            provider._stream_lost(_REASON_NO_STREAM, self._epoch)
+            if provider._stream_fallback == "polling":
+                # Nothing to reconnect to: polls rediscover (and carry a hint that is
+                # still pending), and a later response that advertises streams starts
+                # a new session.
+                provider._detach(self)
+                return False
+        elif outcome == "rate_limited":
+            provider._stream_lost(_REASON_STREAM_CAPACITY, self._epoch)
+        elif self._failures >= _STREAM_FAILURES_BEFORE_FALLBACK:
+            provider._stream_lost(_REASON_STREAM_UNAVAILABLE, self._epoch)
+        if not (provider._lost_reason is not None and provider._stream_fallback == "polling"):
+            # While the fallback polls, the cache stays current without the stream.
+            provider._mark_stale("Configuration stream interrupted")
+        with self._lock:
+            self._waiting = True
+        try:
+            self._retry_now.wait(self._delay * (0.75 + random.random() * 0.5))
+        finally:
+            with self._lock:
+                self._waiting = False
+        if self._stop.is_set():
+            return False
+        self._delay = min(_MAX_RECONNECT_DELAY, self._delay * 2)
+        return True
 
     @property
     def suspended(self) -> bool:
@@ -915,12 +997,19 @@ class _StreamSession:
     def offer(self, descriptors: list[dict[str, object]]) -> None:
         """Use freshly discovered descriptors for the next connection attempt, without waiting."""
         with self._lock:
+            if not self._waiting:
+                # A connection attempt is under way. By the time these could be used
+                # they may have expired, so the session rediscovers instead.
+                return
             self._descriptors = descriptors
         self._retry_now.set()
 
     def suspend(self) -> None:
         """Close the streams for inactivity; :meth:`resume` reconnects them."""
         self._suspended.set()
+        with self._lock:
+            # Resuming reconnects with fresh descriptors.
+            self._descriptors = None
         self._close_responses()
 
     def resume(self) -> None:
@@ -1040,6 +1129,10 @@ class _StreamSession:
                     return
                 with self._lock:
                     self._responses.append(response)
+                if not self._active() or self._suspended.is_set():
+                    # The session was closed or suspended while this connection was being
+                    # made, after the open ones were closed. Leaving closes this one too.
+                    return
                 self._events.put(_OPENED)
                 for message in parse_sse_lines(response.iter_lines()):
                     etag = message.get("etag")

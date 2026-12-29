@@ -535,7 +535,10 @@ def test_app_without_public_flags_polls_no_faster_than_every_two_minutes() -> No
         with pytest.raises(GeneralError):
             provider.initialize(EvaluationContext())
         wait_for(lambda: len(clock.timed) == 1)
-        assert 108.0 <= clock.timed[0] <= 132.0
+        # Two minutes is a floor: jitter spreads the polls above it, never below.
+        assert 120.0 <= clock.timed[0] <= 132.0
+        provider._no_public_flags = True
+        assert all(120.0 <= (provider._next_poll_delay() or 0.0) <= 132.0 for _ in range(500))
     finally:
         provider.shutdown()
 
@@ -800,8 +803,10 @@ def lost_at(provider: FlagshipClientProvider, stream: respx.Route) -> list[tuple
     original = provider._stream_lost
 
     def spy(reason: str, epoch: int) -> None:
-        lost.append((reason, stream.call_count))
+        # Record after the provider has acted, so a test that sees the entry also sees the new status.
+        attempts = stream.call_count
         original(reason, epoch)
+        lost.append((reason, attempts))
 
     provider._stream_lost = spy  # type: ignore[method-assign]
     return lost
@@ -817,7 +822,6 @@ def test_stream_429_starts_the_fallback_on_the_first_refusal(caplog: pytest.LogC
     seen = record(provider)
     try:
         provider.initialize(EvaluationContext())
-        assert provider.change_detection.mode == "stream"
         wait_for(lambda: bool(lost))
         assert lost[0] == ("stream capacity reached", 1)
         status = provider.change_detection
@@ -857,7 +861,10 @@ def test_stream_503_or_network_failure_starts_the_fallback_after_the_second_fail
         wait_for(lambda: bool(clock.timed))
         # Between polls the stream keeps being retried.
         wait_for(lambda: stream.call_count >= 4)
-        assert len(lost) == 1 or all(reason == "stream unavailable" for reason, _ in lost)
+        # Later failures keep the first reason, and the status does not flap.
+        assert {reason for reason, _ in lost} == {"stream unavailable"}
+        status = provider.change_detection
+        assert (status.mode, status.fallback, status.reason) == ("polling", True, "stream unavailable")
     finally:
         provider.shutdown()
 
@@ -926,9 +933,6 @@ def test_fallback_poll_that_advertises_streams_connects_at_once_and_polling_stop
 def test_fallback_poll_hands_fresh_streams_to_a_session_that_is_waiting_to_retry(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # Slow reconnects: after the second failure the session waits long enough for the poll to win.
-    monkeypatch.setattr(client_provider_module, "_RECONNECT_DELAY", 0.05)
-    monkeypatch.setattr(client_provider_module, "_MAX_RECONNECT_DELAY", 30.0)
     healthy = False
     tickets = itertools.count(1)
 
@@ -945,10 +949,19 @@ def test_fallback_poll_hands_fresh_streams_to_a_session_that_is_waiting_to_retry
     try:
         provider.initialize(EvaluationContext())
         wait_for(lambda: bool(lost))
-        monkeypatch.setattr(client_provider_module, "_RECONNECT_DELAY", 30.0)
+        # From here on the session's retry wait only ends when a poll hands it descriptors.
+        session = provider._session
+        assert session is not None
+        parked = threading.Event()
+        timed_wait = session._retry_now.wait
+
+        def wait_for_an_offer(timeout: float | None = None) -> bool:
+            parked.set()
+            return timed_wait(30.0)
+
+        monkeypatch.setattr(session._retry_now, "wait", wait_for_an_offer)
+        wait_for(parked.is_set)
         wait_for(lambda: bool(clock.timed))
-        # Let the session reach a long retry wait before the poll.
-        quiet(0.4)
         attempts = stream.call_count
         polls = route.call_count
         healthy = True
@@ -1285,11 +1298,19 @@ def test_proxied_provider_with_streams_blocked_polls_through_the_proxy() -> None
 # ── Observability ────────────────────────────────────────────────────────────
 
 
-def test_change_detection_is_read_only_and_reports_the_configured_mode_before_initialize() -> None:
+def test_change_detection_is_read_only_and_reports_not_initialized_before_initialize() -> None:
     provider = auth_provider()
     status = provider.change_detection
     assert isinstance(status, ChangeDetectionStatus)
-    assert (status.access, status.mode, status.fallback, status.reason) == ("authenticated", "stream", False, None)
+    # Nothing streams or polls yet, whatever the configuration.
+    assert (status.access, status.mode, status.fallback, status.reason) == (
+        "authenticated",
+        "none",
+        False,
+        "not initialized",
+    )
+    assert public_provider().change_detection.reason == "not initialized"
+    assert auth_provider(change_detection="polling").change_detection.mode == "none"
     assert status.since.tzinfo is not None
     with pytest.raises(AttributeError):
         provider.change_detection = status  # type: ignore[misc]
@@ -1360,3 +1381,389 @@ def test_fallback_runs_on_the_real_timer_and_stops_when_a_stream_opens(monkeypat
         assert stream.call_count == 1
     finally:
         provider.shutdown()
+
+
+# ── Long outages and unexpected errors ───────────────────────────────────────
+
+
+@respx.mock
+def test_backoff_stays_capped_however_many_refreshes_fail_in_a_row() -> None:
+    respx.post(AUTH_BULK).mock(return_value=bulk([flag("f", True)]))
+    provider = auth_provider(change_detection="polling", poll_interval=60.0)
+    Clock(provider)
+    try:
+        provider.initialize(EvaluationContext())
+        # Days of failures: the delay is still five minutes, not an overflow.
+        for failures in (1, 2, 3, 1024, 1025, 100_000):
+            provider._poll_failures = failures
+            assert provider._backoff() == min(300.0, 60.0 * 2 ** min(failures - 1, 3))
+            delay = provider._next_poll_delay()
+            assert delay is not None and delay <= 330.0
+    finally:
+        provider.shutdown()
+
+
+@respx.mock
+def test_a_long_run_of_failed_polls_recovers_when_the_service_returns(monkeypatch: pytest.MonkeyPatch) -> None:
+    healthy = True
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return bulk([flag("f", True)]) if healthy else httpx.Response(500)
+
+    route = respx.post(AUTH_BULK).mock(side_effect=handler)
+    provider = auth_provider(change_detection="polling")
+    clock = Clock(provider)
+    seen = record(provider)
+    try:
+        provider.initialize(EvaluationContext())
+        healthy = False
+        provider._poll_failures = 1024
+        clock.tick()
+        wait_for(lambda: route.call_count == 2)
+        wait_for(lambda: kinds(seen) == [STALE])
+        healthy = True
+        clock.tick()
+        wait_for(lambda: kinds(seen) == [STALE, READY])
+        assert provider._poll_failures == 0
+    finally:
+        provider.shutdown()
+
+
+@respx.mock
+def test_an_unexpected_error_in_a_poll_does_not_end_polling(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(client_provider_module, "_THREAD_ERROR_DELAY", 0.01)
+    route = respx.post(AUTH_BULK).mock(return_value=bulk([flag("f", True)]))
+    provider = auth_provider(change_detection="polling", logging=True)
+    clock = Clock(provider)
+    refresh = provider._refresh
+    raised = threading.Event()
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        if not raised.is_set():
+            raised.set()
+            raise RuntimeError("bug in a refresh")
+        return refresh(*args, **kwargs)
+
+    try:
+        provider.initialize(EvaluationContext())
+        monkeypatch.setattr(provider, "_refresh", broken)
+        clock.tick()
+        wait_for(raised.is_set)
+        wait_for(lambda: len(clock.timed) == 2)
+        clock.tick()
+        wait_for(lambda: route.call_count == 2)
+    finally:
+        provider.shutdown()
+    assert messages(caplog, logging.WARNING, "Unexpected error while polling: bug in a refresh")
+
+
+@respx.mock
+def test_an_unexpected_error_in_the_stream_session_does_not_end_reconnects(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(client_provider_module, "_THREAD_ERROR_DELAY", 0.01)
+    respx.post(AUTH_BULK).mock(return_value=bulk([flag("f", True)], streams=STREAMS))
+    stream = respx.get(f"{STREAM}?ticket=t").mock(side_effect=lambda _request: open_stream())
+    listen = client_provider_module._StreamSession._listen
+    raised = threading.Event()
+
+    def broken(session: Any, urls: list[str]) -> str:
+        if not raised.is_set():
+            raised.set()
+            raise RuntimeError("bug in the session")
+        return listen(session, urls)
+
+    monkeypatch.setattr(client_provider_module._StreamSession, "_listen", broken)
+    provider = auth_provider()
+    Clock(provider)
+    try:
+        provider.initialize(EvaluationContext())
+        wait_for(raised.is_set)
+        wait_for(lambda: stream.call_count == 1)
+        wait_for(lambda: provider._session is not None and provider._session.connected)
+    finally:
+        provider.shutdown()
+
+
+# ── A pending change event when streams go away ──────────────────────────────
+
+
+@respx.mock
+def test_fallback_poll_settles_a_change_event_left_pending_when_streams_stop_being_advertised() -> None:
+    state = {"hint_answered": False}
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return bulk([flag("f", 1)], streams=STREAMS)
+        if "flagConfigEtag" in request.url.params and not state["hint_answered"]:
+            # The announced version cannot be confirmed yet.
+            return httpx.Response(503)
+        # The account no longer gets streams; the configuration has moved on to v3.
+        return bulk([flag("f", 3)], version="v3", etag='"e3"')
+
+    respx.post(AUTH_BULK).mock(side_effect=handler)
+    # One change event, then the stream ends.
+    respx.get(f"{STREAM}?ticket=t").mock(
+        side_effect=lambda _request: open_stream([{"type": "refetchEvaluation", "etag": "v2"}], hold=False)
+    )
+    provider = auth_provider()
+    clock = Clock(provider)
+    seen = record(provider)
+    try:
+        provider.initialize(EvaluationContext())
+        wait_for(lambda: provider.change_detection.reason == "no event stream advertised")
+        wait_for(lambda: provider._session is None)
+        assert STALE in kinds(seen) and READY not in kinds(seen)
+        assert provider._pending_hint is not None
+        assert provider.resolve_integer_details("f", 0).value == 3
+
+        # A poll that still cannot confirm the change keeps the provider stale.
+        wait_for(lambda: bool(clock.timed))
+        before = len(requests)
+        clock.tick()
+        wait_for(lambda: len(requests) == before + 1)
+        assert requests[-1].url.params["flagConfigEtag"] == "v2"
+        wait_for(lambda: len(clock.timed) >= 2)
+        assert READY not in kinds(seen) and provider._pending_hint is not None
+
+        # Once the server answers, the hint is settled and the provider is ready again.
+        state["hint_answered"] = True
+        clock.tick()
+        wait_for(lambda: READY in kinds(seen))
+        assert provider._pending_hint is None
+        before = len(requests)
+        clock.tick()
+        wait_for(lambda: len(requests) == before + 1)
+        # Later polls are ordinary ones, and ask for streams again.
+        assert "flagConfigEtag" not in requests[-1].url.params
+        assert requests[-1].headers["flagship-event-stream"] == "sse"
+    finally:
+        provider.shutdown()
+
+
+@respx.mock
+def test_descriptors_offered_while_a_stream_is_connecting_or_open_are_never_used_later() -> None:
+    tickets = itertools.count(1)
+    streams: list[Stream] = []
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return bulk([flag("f", True)], streams=[{"type": "sse", "url": f"{STREAM}?ticket={next(tickets)}"}])
+
+    def connect(_request: httpx.Request) -> httpx.Response:
+        streams.append(Stream())
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=streams[-1])
+
+    route = respx.post(AUTH_BULK).mock(side_effect=handler)
+    stream = respx.get(url__regex=rf"{STREAM}\?ticket=\d+").mock(side_effect=connect)
+    provider = auth_provider()
+    Clock(provider)
+    try:
+        provider.initialize(EvaluationContext())
+        wait_for(lambda: provider._session is not None and provider._session.connected)
+        session = provider._session
+        assert session is not None
+        # A poll that raced the connection hands over descriptors the session has no use for.
+        session.offer([{"type": "sse", "url": f"{STREAM}?ticket=999"}])
+        assert session._descriptors is None and not session._retry_now.is_set()
+
+        streams[0].close()
+        wait_for(lambda: stream.call_count == 2)
+        # The reconnect rediscovered: one more bulk request, and its ticket was used.
+        assert route.call_count == 2
+        assert str(stream.calls[-1].request.url).endswith("ticket=2")
+    finally:
+        provider.shutdown()
+        for held in streams:
+            held.close()
+
+
+# ── An explicit URL that points at the public routes ─────────────────────────
+
+
+@respx.mock
+def test_public_base_url_treats_401_as_no_public_flags_and_keeps_polling() -> None:
+    public = {"flags": True}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return bulk([flag("f", True)]) if public["flags"] else httpx.Response(401)
+
+    route = respx.post(PUBLIC_BULK).mock(side_effect=handler)
+    provider = FlagshipClientProvider(ofrep_base_url=f"{APP}/public", retries=0)
+    clock = Clock(provider)
+    seen = record(provider)
+    try:
+        provider.initialize(EvaluationContext())
+        assert provider.change_detection.access == "proxied"
+        wait_for(lambda: bool(clock.timed))
+        public["flags"] = False
+        clock.tick()
+        wait_for(lambda: kinds(seen) == [ERROR])
+        # Not fatal: the cache is cleared and the provider keeps polling, more slowly.
+        assert seen[0][1].error_code == ErrorCode.GENERAL
+        assert seen[0][1].message == "No public flags remain"
+        with pytest.raises(FlagNotFoundError):
+            provider.resolve_boolean_details("f", False)
+        wait_for(lambda: len(clock.timed) == 2)
+        assert 270.0 <= clock.timed[1] <= 330.0
+        public["flags"] = True
+        polls = route.call_count
+        clock.tick()
+        wait_for(lambda: route.call_count == polls + 1)
+        wait_for(lambda: READY in kinds(seen))
+        assert provider.resolve_boolean_details("f", False).value is True
+    finally:
+        provider.shutdown()
+
+
+@respx.mock
+def test_public_base_url_without_public_flags_at_initialize_is_not_fatal() -> None:
+    responses = iter([httpx.Response(401), bulk([flag("f", True)])])
+    route = respx.post(PUBLIC_BULK).mock(side_effect=lambda _request: next(responses))
+    provider = FlagshipClientProvider(ofrep_base_url=f"{APP}/public", retries=0)
+    clock = Clock(provider)
+    seen = record(provider)
+    try:
+        with pytest.raises(GeneralError, match="no public flags"):
+            provider.initialize(EvaluationContext())
+        status = provider.change_detection
+        assert (status.mode, status.fallback, status.reason) == ("polling", True, "no event stream advertised")
+        wait_for(lambda: bool(clock.timed))
+        clock.tick()
+        wait_for(lambda: route.call_count == 2)
+        wait_for(lambda: READY in kinds(seen))
+        assert provider.resolve_boolean_details("f", False).value is True
+    finally:
+        provider.shutdown()
+
+
+@respx.mock
+def test_a_proxy_that_answers_401_is_still_fatal() -> None:
+    responses = iter([bulk([flag("f", True)]), httpx.Response(401)])
+    respx.post(PROXY_BULK).mock(side_effect=lambda _request: next(responses))
+    provider = FlagshipClientProvider(ofrep_base_url=PROXY, retries=0)
+    clock = Clock(provider)
+    seen = record(provider)
+    try:
+        provider.initialize(EvaluationContext())
+        wait_for(lambda: bool(clock.timed))
+        clock.tick()
+        wait_for(lambda: kinds(seen) == [ERROR])
+        assert seen[0][1].error_code == ErrorCode.PROVIDER_FATAL
+    finally:
+        provider.shutdown()
+
+
+# ── Options and status ───────────────────────────────────────────────────────
+
+
+def test_fallback_poll_interval_of_zero_means_unset(caplog: pytest.LogCaptureFixture) -> None:
+    assert auth_provider(fallback_poll_interval=0)._interval() == 60.0
+    assert public_provider(fallback_poll_interval=0)._interval() == 30.0
+    assert auth_provider(change_detection="polling", poll_interval=0, fallback_poll_interval=0)._interval() == 60.0
+    assert not messages(caplog, logging.WARNING, "minimum")
+
+
+@respx.mock
+def test_change_detection_status_follows_the_provider_lifecycle() -> None:
+    def reported(provider: FlagshipClientProvider) -> tuple[str, bool, str | None]:
+        status = provider.change_detection
+        return (status.mode, status.fallback, status.reason)
+
+    # A failed initialize with credentials leaves nothing running.
+    route = respx.post(AUTH_BULK).mock(return_value=httpx.Response(503))
+    provider = auth_provider()
+    Clock(provider)
+    with pytest.raises(GeneralError):
+        provider.initialize(EvaluationContext())
+    assert reported(provider) == ("none", False, "not initialized")
+
+    # Streams are in use from the moment a response advertises them.
+    route.mock(return_value=bulk([flag("f", True)], streams=STREAMS))
+    respx.get(f"{STREAM}?ticket=t").mock(side_effect=lambda _request: open_stream())
+    provider.initialize(EvaluationContext())
+    assert reported(provider) == ("stream", False, None)
+    provider.shutdown()
+    assert reported(provider) == ("none", False, "not initialized")
+
+    # Chosen polling, then credentials rejected by a poll: nothing refreshes any more.
+    route.mock(return_value=bulk([flag("f", True)]))
+    polling = auth_provider(change_detection="polling")
+    clock = Clock(polling)
+    seen = record(polling)
+    try:
+        polling.initialize(EvaluationContext())
+        assert reported(polling) == ("polling", False, None)
+        route.mock(return_value=httpx.Response(401))
+        wait_for(lambda: bool(clock.timed))
+        clock.tick()
+        wait_for(lambda: kinds(seen) == [ERROR])
+        assert reported(polling) == ("none", False, "authorization failed")
+    finally:
+        polling.shutdown()
+    assert reported(polling) == ("none", False, "not initialized")
+
+
+@respx.mock
+def test_public_provider_status_is_polling_only_while_it_runs() -> None:
+    respx.post(PUBLIC_BULK).mock(return_value=httpx.Response(503))
+    provider = public_provider()
+    Clock(provider)
+    try:
+        # Without credentials a failed initialize keeps polling, and says so.
+        with pytest.raises(GeneralError):
+            provider.initialize(EvaluationContext())
+        status = provider.change_detection
+        assert (status.mode, status.fallback, status.reason) == ("polling", True, "no credentials")
+    finally:
+        provider.shutdown()
+    assert provider.change_detection.mode == "none"
+
+
+def test_telemetry_hook_warns_once_when_it_cannot_look_up_the_provider(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from openfeature.flag_evaluation import FlagEvaluationDetails, FlagType
+    from openfeature.hook import HookContext
+
+    import flagship.hooks.telemetry_hook as telemetry_module
+
+    def unavailable(_domain: str | None = None) -> Any:
+        raise RuntimeError("no such API")
+
+    monkeypatch.setattr(telemetry_module, "_lookup_warned", False)
+    monkeypatch.setattr(api, "get_client", unavailable)
+    events: list[TelemetryEvent] = []
+    hook = TelemetryHook(events.append)
+    context = HookContext("f", FlagType.BOOLEAN, False, EvaluationContext())
+    for _ in range(2):
+        hook.after(context, FlagEvaluationDetails(flag_key="f", value=True), {})
+    assert [(event.access, event.change_detection_mode) for event in events] == [(None, None), (None, None)]
+    assert len(messages(caplog, logging.WARNING, "could not look up the provider")) == 1
+
+
+@respx.mock
+def test_a_stream_that_connects_while_the_provider_shuts_down_is_closed() -> None:
+    respx.post(AUTH_BULK).mock(return_value=bulk([flag("f", True)], streams=STREAMS))
+    connecting = threading.Event()
+    release = threading.Event()
+    streams: list[Stream] = []
+
+    def connect(_request: httpx.Request) -> httpx.Response:
+        connecting.set()
+        release.wait(5)
+        streams.append(Stream())
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=streams[-1])
+
+    respx.get(f"{STREAM}?ticket=t").mock(side_effect=connect)
+    provider = auth_provider()
+    Clock(provider)
+    provider.initialize(EvaluationContext())
+    wait_for(connecting.is_set)
+    # Shut down while the connection is still being made, then let it complete.
+    threading.Timer(0.05, release.set).start()
+    started = time.monotonic()
+    provider.shutdown()
+    assert time.monotonic() - started < 2.0
+    wait_for(lambda: bool(streams) and streams[0].closed.is_set())

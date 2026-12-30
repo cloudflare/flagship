@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-
-	"github.com/open-feature/go-sdk/openfeature"
 )
 
 // AccessMode says which endpoint a client or provider talks to. It is derived
@@ -21,12 +19,12 @@ const (
 	// an Authorization entry in Headers, or a HeadersFactory. Every flag is
 	// visible and event streams are available.
 	AccessAuthenticated AccessMode = "authenticated"
-	// AccessPublic is AppID plus AccountID without credentials. Requests go to
-	// the public endpoint, which serves only flags marked public and has no
-	// event streams.
+	// AccessPublic is AppID plus AccountID without credentials, or
+	// ClientProviderOptions.Public. Requests go to a public endpoint, which
+	// serves only flags marked public and has no event streams.
 	AccessPublic AccessMode = "public"
-	// AccessProxied is an explicit Endpoint or OFREPBaseURL, or a custom
-	// HTTPClient without credentials. The URL is used as given, because a proxy
+	// AccessProxied is an explicit Endpoint or OFREPBaseURL that is not marked
+	// Public, or a custom HTTPClient without credentials. The URL is used as given, because a proxy
 	// or transport may add credentials the SDK cannot see, and the provider
 	// behaves as authenticated.
 	AccessProxied AccessMode = "proxied"
@@ -110,7 +108,8 @@ var (
 
 const noPublicFlagsIntervalFactor = 5
 
-// resolveAccess derives the access mode from the options.
+// resolveAccess derives the access mode from the options. ClientProviderOptions
+// can override it with Public.
 func resolveAccess(options Options) AccessMode {
 	if options.Endpoint != "" {
 		return AccessProxied
@@ -293,11 +292,10 @@ func (p *ClientProvider) enterFallback(epoch uint64, reason string) {
 	}
 	interval := formatInterval(p.fallbackInterval)
 	// Polls keep the cache current from here on, so they decide staleness.
-	ready := polling && p.endStreamLossLocked()
-	p.mu.Unlock()
-	if ready {
-		p.emit(openfeature.ProviderReady, openfeature.ProviderEventDetails{})
+	if polling {
+		p.endStreamLossLocked()
 	}
+	p.mu.Unlock()
 	if first {
 		p.wakePoller()
 	}
@@ -331,11 +329,8 @@ func (p *ClientProvider) streamConnected(epoch uint64) {
 	p.fallbackReason = ""
 	p.streamed = true
 	p.setStatusLocked(ChangeDetectionModeStream, false, "")
-	ready := p.endStreamLossLocked()
+	p.endStreamLossLocked()
 	p.mu.Unlock()
-	if ready {
-		p.emit(openfeature.ProviderReady, openfeature.ProviderEventDetails{})
-	}
 	if announce {
 		p.logger.InfoContext(context.Background(), "Flagship: Real-time updates resumed.")
 	}

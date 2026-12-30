@@ -152,7 +152,7 @@ provider, err := flagship.NewProvider(flagship.Options{
 })
 ```
 
-The token needs app read permission for stream discovery. In HTTP mode, `Endpoint` must end in `/evaluate` so the bulk evaluation URL can be derived. Each reconnect obtains a new stream URL and performs an unconditional refresh; one connection is not guaranteed to last forever. If the refresh for an event fails, for example with a `503` while the server cannot confirm the announced version yet, the provider reports `PROVIDER_STALE` and retries that refresh with backoff until it succeeds or a later event replaces it. While the stream itself is down, the provider reports `PROVIDER_STALE` once; local mode reports `PROVIDER_READY` again after the next successful `RefreshInterval` poll. Call `Shutdown` to stop the background subscriber. Do not log or share stream URLs: until they expire, their credentials grant access to the app's stream.
+The token needs app read permission for stream discovery. In HTTP mode, `Endpoint` must end in `/evaluate` so the bulk evaluation URL can be derived. Each reconnect obtains a new stream URL and performs an unconditional refresh; one connection is not guaranteed to last forever. If the refresh for an event fails, for example with a `503` while the server cannot confirm the announced version yet, the provider reports `PROVIDER_STALE` and retries that refresh with backoff until it succeeds or a later event replaces it. See [When a change event is settled](#when-a-change-event-is-settled). While the stream itself is down, the provider reports `PROVIDER_STALE` once; local mode reports `PROVIDER_READY` again after the next successful `RefreshInterval` poll. Call `Shutdown` to stop the background subscriber. Do not log or share stream URLs: until they expire, their credentials grant access to the app's stream.
 
 ## Static-Context Provider
 
@@ -192,25 +192,40 @@ With `ChangeDetectionSSE`, `StreamFallback: flagship.StreamFallbackPolling` or a
 
 If your application has an inactive state, call `Pause` when it becomes inactive and `Resume` when it becomes active. Streams close after the inactivity delay (`InactivityDelay`, else the server's `inactivityDelaySec`, else 120 seconds); `Resume` then refetches unconditionally and reconnects.
 
-To use any OFREP-compatible server, set `OFREPBaseURL` (the URL up to, but not including, `/ofrep`) and `Headers` instead of `AppID` or `Endpoint`. The default request timeout is 10 seconds.
+To use any OFREP-compatible server, set `OFREPBaseURL` (the URL up to, but not including, `/ofrep`) and `Headers` instead of `AppID` or `Endpoint`. If the URL is public, also set `Public: true`. The default request timeout is 10 seconds.
+
+### When a change event is settled
+
+A change event announces a configuration version, and the provider refetches until a response answers it. This applies to `ClientProvider` and to `ServerProvider` with `ConfigurationEvents`:
+
+| Response to the refetch                                           | What the provider does                                                                            |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| The announced version, or no `metadata.version`                   | Applies it. The event is settled.                                                                 |
+| A version that differs from the one in use when the event arrived | Applies it. The event is settled, because the configuration has moved past the announced version. |
+| The version in use when the event arrived                         | Retries a limited number of times, because the response may come from a stale cache.              |
+| `503`, another `5xx`, or a network error                          | Keeps the event pending, reports `PROVIDER_STALE`, and retries with backoff.                      |
+
+This relies on the server answering a refetch for an event with the announced version or a later one, and with `503` when it can't, as Flagship does.
 
 ## Change detection
 
 A provider learns about flag changes over an event stream, by polling, or not at all. Which endpoint it talks to depends only on its **access mode**, which is fixed when the provider is constructed:
 
-| Options                                                                                               | Access mode     | What it means                                                                                                           |
-| ----------------------------------------------------------------------------------------------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `AppID` + `AccountID` with `AuthToken`, an `Authorization` header in `Headers`, or a `HeadersFactory` | `authenticated` | Every flag is visible. Event streams are available.                                                                     |
-| `AppID` + `AccountID` with none of those                                                              | `public`        | Requests go to the public endpoint with no credentials. Only flags marked public are visible, and there are no streams. |
-| `Endpoint`, `OFREPBaseURL`, or an `HTTPClient` without credentials                                    | `proxied`       | The URL is used as given, because a proxy or transport may add credentials. The provider behaves as authenticated.      |
+| Options                                                                                               | Access mode     | What it means                                                                                                                 |
+| ----------------------------------------------------------------------------------------------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `AppID` + `AccountID` with `AuthToken`, an `Authorization` header in `Headers`, or a `HeadersFactory` | `authenticated` | Every flag is visible. Event streams are available.                                                                           |
+| `Public: true` on a `ClientProvider`                                                                  | `public`        | Overrides the other rows. The URL is used as given, or the public routes with `AppID` + `AccountID`. No credentials are sent. |
+| `AppID` + `AccountID` with none of those                                                              | `public`        | Requests go to the public endpoint with no credentials. Only flags marked public are visible, and there are no streams.       |
+| `Endpoint`, `OFREPBaseURL`, or an `HTTPClient` without credentials                                    | `proxied`       | The URL is used as given, because a proxy or transport may add credentials. The provider behaves as authenticated.            |
 
-No option selects the endpoint, and no combination of options is rejected because of the access mode. A `HeadersFactory` counts as credentials without being called. An `Authorization` header with an empty value, such as one built from an unset environment variable, does not count and is not sent.
+No combination of options is rejected because of the access mode. The provider can't tell a public URL from a proxy that adds credentials, so a public `Endpoint` or `OFREPBaseURL` needs [`Public: true`](#public-urls). A `HeadersFactory` counts as credentials without being called. An `Authorization` header with an empty value, such as one built from an unset environment variable, does not count and is not sent.
 
 `ClientProvider` has these options:
 
 | Option                 | Values                                                                | Default                                                                             | Meaning                                                                                                |
 | ---------------------- | --------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | `ChangeDetection`      | `ChangeDetectionSSE`, `ChangeDetectionPolling`, `ChangeDetectionNone` | `ChangeDetectionSSE`                                                                | Streams with the stream fallback, polling every `PollInterval`, or no background refresh.              |
+| `Public`               | `bool`                                                                | `false`                                                                             | Selects public access for any URL. See [Public URLs](#public-urls).                                    |
 | `PollInterval`         | `time.Duration`                                                       | `0`; without credentials, `FallbackPollInterval`                                    | Interval for `ChangeDetectionPolling`. Values below 5 seconds are raised to 5 seconds with a warning.  |
 | `StreamFallback`       | `StreamFallbackPolling`, `StreamFallbackNone`                         | `StreamFallbackPolling` when either interval is set, otherwise `StreamFallbackNone` | What `ChangeDetectionSSE` does while it has no working stream: poll, or wait.                          |
 | `FallbackPollInterval` | `time.Duration`                                                       | 60 seconds; 30 seconds without credentials                                          | Interval while the stream fallback is active. Setting it turns the fallback on. Same 5-second minimum. |
@@ -281,6 +296,18 @@ The provider polls every `PollInterval` and never opens a stream. Credentials de
 
 `ServerProvider` receives its context with each evaluation, so there is nothing to poll. Without credentials every evaluation calls the public single-flag endpoint and is current. That endpoint gives the same answer for a flag that isn't public, a flag that doesn't exist, and an app with no public flags, and all three resolve to the default value with `FLAG_NOT_FOUND`. A `429` or `503` from it is not retried within the evaluation, and while its `Retry-After` lasts (up to 5 minutes) evaluations return the default value without sending a request. `LocalEvaluation` and `ConfigurationEvents` need credentials, because flag definitions and event streams are never public. Without credentials they are ignored with a warning, and flags are evaluated through the public endpoint.
 
+### Public URLs
+
+```go
+provider, err := flagship.NewClientProvider(flagship.ClientProviderOptions{
+    OFREPBaseURL:   "https://flags.example.com/public",
+    Public:         true,
+    StreamFallback: flagship.StreamFallbackPolling,
+})
+```
+
+Set `Public: true` when `OFREPBaseURL` or `Endpoint` is a public URL, such as a public route on your own domain. The provider uses the URL as given and behaves as in [No credentials](#no-credentials): it doesn't request a stream, a `401` clears the cache without being fatal and polling continues, and intervals default to 30 seconds. `AuthToken` and any `Authorization` header, including one from a `HeadersFactory`, are not sent. Other headers are.
+
 ### Through a proxy
 
 ```go
@@ -289,7 +316,7 @@ provider, err := flagship.NewClientProvider(flagship.ClientProviderOptions{
 })
 ```
 
-A backend that holds the credential can forward `<OFREPBaseURL>/ofrep/v1/...` to `https://api.cloudflare.com/client/v4/accounts/<account-id>/flagship/apps/<app-id>/ofrep/v1/...` and add its token. The SDK can't see whether a proxy adds credentials, so `OFREPBaseURL`, `Endpoint`, and an `HTTPClient` without credentials always select proxied access: streams when a response advertises them, and, with the fallback on, polling the same URL every `FallbackPollInterval` (60 seconds) otherwise. The provider connects to the advertised stream URL directly, not through the proxy. If the URL is a public route, no stream is ever advertised, so turn the fallback on; the provider then polls it every 60 seconds; set `FallbackPollInterval` to change that.
+A backend that holds the credential can forward `<OFREPBaseURL>/ofrep/v1/...` to `https://api.cloudflare.com/client/v4/accounts/<account-id>/flagship/apps/<app-id>/ofrep/v1/...` and add its token. The SDK can't see whether a proxy adds credentials, so `OFREPBaseURL`, `Endpoint`, and an `HTTPClient` without credentials select proxied access unless `Public` is set: streams when a response advertises them, and, with the fallback on, polling the same URL every `FallbackPollInterval` (60 seconds) otherwise. The provider connects to the advertised stream URL directly, not through the proxy. If the URL forwards to a public route without adding credentials, set [`Public: true`](#public-urls) instead; otherwise a `401`, which there means that the app has no public flags, is fatal.
 
 The provider can only stream if the proxy passes stream discovery through. If no response advertises a stream, the provider logs one warning, and sees changes only if the fallback is on.
 
@@ -345,7 +372,7 @@ provider, err := flagship.NewProvider(flagship.Options{
 })
 ```
 
-Each entry is keyed by flag key, flag type, and the full evaluation context, so distinct contexts never share a value. Cache hits resolve with `reason == openfeature.CachedReason`. Disabled flags, errors, and type mismatches are never cached. Because freshness is TTL-based, a flag change in Flagship takes effect after the entry expires.
+Each entry is keyed by flag key, flag type, and the full evaluation context, so distinct contexts never share a value. Cache hits resolve with `reason == openfeature.CachedReason`. Disabled flags, errors, and type mismatches are never cached. Because freshness is TTL-based, a flag change in Flagship takes effect after the entry expires. With `ConfigurationEvents`, a change also clears the cache, and an evaluation that was in flight at that moment is returned but not cached.
 
 The cache is per-provider instance, guarded by a mutex for concurrent use, and cleared on `Shutdown`.
 

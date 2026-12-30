@@ -48,7 +48,11 @@ type evaluationRequest struct {
 
 // NewClient constructs a Flagship HTTP client.
 func NewClient(options Options) (*FlagshipClient, error) {
-	endpoint, err := resolveEndpoint(options)
+	return newClient(options, resolveAccess(options))
+}
+
+func newClient(options Options, access AccessMode) (*FlagshipClient, error) {
+	endpoint, err := resolveEndpoint(options, access)
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +93,6 @@ func NewClient(options Options) (*FlagshipClient, error) {
 		httpClient = http.DefaultClient
 	}
 
-	access := resolveAccess(options)
 	definitionsEndpoint := tryResolveDefinitionsEndpoint(options)
 	if access == AccessPublic {
 		// Flag definitions are never public.
@@ -217,12 +220,7 @@ func (c *FlagshipClient) fetchWithRetry(ctx context.Context, request evaluationR
 
 func (c *FlagshipClient) requestHeaders(ctx context.Context) (http.Header, error) {
 	headers := cloneHeader(c.headers)
-	if c.access == AccessPublic {
-		// Only an empty Authorization value can be configured in public
-		// access; the public endpoint is called without the header.
-		headers.Del("Authorization")
-	}
-	if c.authToken != "" && headers.Get("Authorization") == "" {
+	if c.access != AccessPublic && c.authToken != "" && headers.Get("Authorization") == "" {
 		headers.Set("Authorization", "Bearer "+c.authToken)
 	}
 
@@ -237,6 +235,10 @@ func (c *FlagshipClient) requestHeaders(ctx context.Context) (http.Header, error
 				headers.Add(key, value)
 			}
 		}
+	}
+	if c.access == AccessPublic {
+		// Public access never sends credentials, whatever was configured.
+		headers.Del("Authorization")
 	}
 
 	return headers, nil
@@ -321,7 +323,7 @@ func parseResponse(resp *http.Response) (EvaluationResponse, error) {
 	}, nil
 }
 
-func resolveEndpoint(options Options) (string, error) {
+func resolveEndpoint(options Options, access AccessMode) (string, error) {
 	if options.AppID != "" && options.Endpoint != "" {
 		return "", fmt.Errorf(`Flagship: provide either "appID" or "endpoint", not both`)
 	}
@@ -349,7 +351,7 @@ func resolveEndpoint(options Options) (string, error) {
 
 	// Without credentials only the public routes answer.
 	route := "evaluate"
-	if resolveAccess(options) == AccessPublic {
+	if access == AccessPublic {
 		route = "public/evaluate"
 	}
 	resolved := fmt.Sprintf(

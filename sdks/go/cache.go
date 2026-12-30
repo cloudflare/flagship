@@ -12,6 +12,9 @@ type responseCache struct {
 	maxSize int
 	items   map[string]*list.Element
 	order   *list.List
+	// generation counts clears. An evaluation notes it before its request, so a
+	// response that was in flight during a clear is not stored afterwards.
+	generation uint64
 }
 
 type responseCacheEntry struct {
@@ -51,9 +54,19 @@ func (c *responseCache) get(key string) (EvaluationResponse, bool) {
 	return entry.response, true
 }
 
-func (c *responseCache) set(key string, response EvaluationResponse) {
+func (c *responseCache) currentGeneration() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.generation
+}
+
+// set stores a response unless the cache was cleared since generation was read.
+func (c *responseCache) set(key string, response EvaluationResponse, generation uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if generation != c.generation {
+		return
+	}
 
 	if element, ok := c.items[key]; ok {
 		entry := element.Value.(*responseCacheEntry)
@@ -80,6 +93,7 @@ func (c *responseCache) clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.generation++
 	c.items = make(map[string]*list.Element)
 	c.order.Init()
 }

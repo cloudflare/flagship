@@ -124,30 +124,31 @@ func (c *FlagshipClient) bulkEndpoint() (string, error) {
 }
 
 // bulkVersion identifies the configuration a bulk evaluation response reflects.
-// version is empty for a server that does not send metadata.version.
 type bulkVersion struct {
-	version string
-	etag    string
-	streams []eventStreamDescriptor
+	// configurationVersion is metadata.version, empty if the server sends none.
+	configurationVersion string
+	// responseETag is the HTTP ETag.
+	responseETag string
+	streams      []eventStreamDescriptor
 }
 
 // identity is what tells two configurations apart: the version, else the ETag.
 func (v bulkVersion) identity() string {
-	if v.version != "" {
-		return v.version
+	if v.configurationVersion != "" {
+		return v.configurationVersion
 	}
-	return v.etag
+	return v.responseETag
 }
 
-func (c *FlagshipClient) fetchBulkVersion(ctx context.Context, hint string, discover bool) (bulkVersion, error) {
+func (c *FlagshipClient) fetchBulkVersion(ctx context.Context, pendingConfigurationVersion string, discover bool) (bulkVersion, error) {
 	endpoint, err := c.bulkEndpoint()
 	if err != nil {
 		return bulkVersion{}, err
 	}
 	u, _ := url.Parse(endpoint)
-	if hint != "" {
+	if pendingConfigurationVersion != "" {
 		query := u.Query()
-		query.Set("flagConfigEtag", hint)
+		query.Set("flagConfigEtag", pendingConfigurationVersion)
 		u.RawQuery = query.Encode()
 	}
 	request := evaluationRequest{method: http.MethodPost, url: u.String(), body: []byte(`{"context":{}}`)}
@@ -174,16 +175,41 @@ func (c *FlagshipClient) fetchBulkVersion(ctx context.Context, hint string, disc
 		if err := json.Unmarshal(body, &result); err != nil {
 			return bulkVersion{}, newError(ErrorCodeParse, "invalid configuration discovery response", resp.StatusCode, err)
 		}
-		return bulkVersion{version: result.Metadata.Version, etag: resp.Header.Get("ETag"), streams: result.EventStreams}, nil
+		return bulkVersion{configurationVersion: result.Metadata.Version, responseETag: resp.Header.Get("ETag"), streams: result.EventStreams}, nil
 	}
 	return fetchWithRetry(ctx, c, request, "", parse)
 }
 
-// hintSettled reports whether a full response answers a change event: it
-// carries the announced version, as metadata.version or as its ETag, or it has
-// no version to compare. Any other version may predate the change.
-func hintSettled(hint, version, etag string) bool {
-	return hint == "" || version == "" || version == hint || (etag != "" && opaqueTag(etag) == opaqueTag(hint))
+// pendingChange is a change event that has not been settled yet.
+//
+// Three values are easy to confuse. The event's wire field "etag" announces a
+// configuration version and is sent back as flagConfigEtag. A response reports
+// its own configuration version as metadata.version. The response's HTTP ETag
+// is a different value, used only for If-None-Match.
+type pendingChange struct {
+	configurationHint
+	// appliedConfigurationVersion was in use when the event arrived.
+	appliedConfigurationVersion string
+}
+
+func (c pendingChange) pendingConfigurationVersion() string { return c.ETag }
+
+// settledBy reports whether a full response answers the event. It does if it
+// carries the announced version, as metadata.version or as its ETag, or has no
+// version to compare. It also does if its version is neither the announced one
+// nor the one in use when the event arrived: the configuration has moved past
+// the announced version, because a server that cannot serve that version or a
+// later one answers 503. The version from before the event may come from a stale
+// cache, so it settles nothing.
+func (c pendingChange) settledBy(configurationVersion, responseETag string) bool {
+	pending := c.pendingConfigurationVersion()
+	if pending == "" || configurationVersion == "" || configurationVersion == pending {
+		return true
+	}
+	if responseETag != "" && opaqueTag(responseETag) == opaqueTag(pending) {
+		return true
+	}
+	return configurationVersion != c.appliedConfigurationVersion
 }
 
 // opaqueTag strips the weak prefix and the quotes from an entity tag.
@@ -278,9 +304,9 @@ func (p *ServerProvider) configurationEventsLoop(ctx context.Context, epoch uint
 	defer p.refreshWG.Done()
 	delay := streamReconnectBaseDelay
 	connectedBefore := false
-	// pending is a hinted version whose refetch failed. It survives reconnects so
+	// pending is a change event whose refetch failed. It survives reconnects so
 	// the change is applied without waiting for another event.
-	var pending *string
+	var pending *pendingChange
 	// interrupted is set once the current outage has been reported. Definitions
 	// polls can make a local-evaluation provider READY during an outage, and
 	// further failed reconnects must not take that back.
@@ -310,16 +336,18 @@ func (p *ServerProvider) configurationEventsLoop(ctx context.Context, epoch uint
 			if err == nil {
 				opened := time.Now()
 				if !p.localEvaluation && !connectedBefore {
-					p.snapshotMu.Lock()
-					p.remoteVersion = discovered.identity()
-					p.snapshotMu.Unlock()
+					p.lifecycleMu.Lock()
+					if p.epoch.Load() == epoch {
+						p.appliedConfigurationVersion = discovered.identity()
+					}
+					p.lifecycleMu.Unlock()
 				}
-				catchUp := ""
+				catchUp := pendingChange{}
 				if pending != nil {
 					catchUp = *pending
 				}
 				if refreshErr := p.refreshFromHint(ctx, epoch, catchUp, connectedBefore); refreshErr == nil {
-					p.setPending(&pending, nil)
+					p.setPending(epoch, &pending, nil)
 					connectedBefore = true
 					interrupted = false
 					p.setStreamStatus(true)
@@ -332,7 +360,7 @@ func (p *ServerProvider) configurationEventsLoop(ctx context.Context, epoch uint
 					}
 				} else {
 					if !isTransientRefreshError(refreshErr) {
-						p.setPending(&pending, nil)
+						p.setPending(epoch, &pending, nil)
 					}
 					err = errors.New("configuration refresh failed")
 				}
@@ -346,8 +374,8 @@ func (p *ServerProvider) configurationEventsLoop(ctx context.Context, epoch uint
 		if ctx.Err() != nil || p.epoch.Load() != epoch {
 			return
 		}
-		if !interrupted && (p.localEvaluation || p.cache != nil) && p.stale.CompareAndSwap(false, true) {
-			p.emit(openfeature.ProviderStale, openfeature.ProviderEventDetails{Message: "Configuration stream interrupted"})
+		if !interrupted && (p.localEvaluation || p.cache != nil) {
+			p.markStale(epoch, "Configuration stream interrupted")
 		}
 		interrupted = true
 		if p.logging {
@@ -363,9 +391,20 @@ func (p *ServerProvider) configurationEventsLoop(ctx context.Context, epoch uint
 
 // setPending records the change event that still needs a refetch, or nil.
 // hintPending keeps definitions polls from reporting older data as fresh.
-func (p *ServerProvider) setPending(pending **string, etag *string) {
-	*pending = etag
-	p.hintPending.Store(etag != nil)
+func (p *ServerProvider) setPending(epoch uint64, pending **pendingChange, change *pendingChange) {
+	*pending = change
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
+	if p.epoch.Load() == epoch {
+		p.hintPending.Store(change != nil)
+	}
+}
+
+// arrived records which version is in use as a change event is read.
+func (p *ServerProvider) arrived(hint configurationHint) pendingChange {
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
+	return pendingChange{configurationHint: hint, appliedConfigurationVersion: p.appliedConfigurationVersion}
 }
 
 // consumeHints reads change events from an open stream and refetches for each.
@@ -374,14 +413,14 @@ func (p *ServerProvider) setPending(pending **string, etag *string) {
 // succeeds or a later event supersedes it. *pending still holds the hint when
 // the stream ends first, so the reconnect refetch can carry it. delivered
 // reports whether the stream carried any event.
-func (p *ServerProvider) consumeHints(ctx context.Context, epoch uint64, response *http.Response, pending **string) (delivered bool, err error) {
+func (p *ServerProvider) consumeHints(ctx context.Context, epoch uint64, response *http.Response, pending **pendingChange) (delivered bool, err error) {
 	readCtx, stop := context.WithCancel(ctx)
-	hints := make(chan configurationHint, 16)
+	hints := make(chan pendingChange, 16)
 	done := make(chan error, 1)
 	go func() {
 		done <- readConfigurationEvents(response.Body, func(hint configurationHint) error {
 			select {
-			case hints <- hint:
+			case hints <- p.arrived(hint):
 				return nil
 			case <-readCtx.Done():
 				return readCtx.Err()
@@ -407,19 +446,17 @@ func (p *ServerProvider) consumeHints(ctx context.Context, epoch uint64, respons
 			// An event read just before the stream ended is still owed a refetch.
 			for {
 				select {
-				case hint := <-hints:
+				case change := <-hints:
 					delivered = true
-					etag := hint.ETag
-					p.setPending(pending, &etag)
+					p.setPending(epoch, pending, &change)
 					continue
 				default:
 				}
 				return delivered, err
 			}
-		case hint := <-hints:
+		case change := <-hints:
 			delivered = true
-			etag := hint.ETag
-			p.setPending(pending, &etag)
+			p.setPending(epoch, pending, &change)
 			attempt = 0
 		case <-retry.C:
 		}
@@ -428,7 +465,7 @@ func (p *ServerProvider) consumeHints(ctx context.Context, epoch uint64, respons
 		}
 		err := p.refreshFromHintOnce(ctx, epoch, **pending, true)
 		if err == nil {
-			p.setPending(pending, nil)
+			p.setPending(epoch, pending, nil)
 			retry.Stop()
 			continue
 		}
@@ -439,11 +476,11 @@ func (p *ServerProvider) consumeHints(ctx context.Context, epoch uint64, respons
 		if !transient && (isGoneError(err) || attempt >= len(hintRetryDelays)-1) {
 			// Rejected credentials, a removed app, or a version that never
 			// matched: drop the hint and let the reconnect path resynchronize.
-			p.setPending(pending, nil)
+			p.setPending(epoch, pending, nil)
 			return delivered, errors.New("configuration refresh failed")
 		}
-		if (p.localEvaluation || p.cache != nil) && p.stale.CompareAndSwap(false, true) {
-			p.emit(openfeature.ProviderStale, openfeature.ProviderEventDetails{Message: err.Error()})
+		if p.localEvaluation || p.cache != nil {
+			p.markStale(epoch, err.Error())
 		}
 		retry.Reset(hintRetryDelays[min(attempt, len(hintRetryDelays)-1)])
 		attempt++
@@ -451,74 +488,52 @@ func (p *ServerProvider) consumeHints(ctx context.Context, epoch uint64, respons
 }
 
 // refreshFromHint refetches until it succeeds, for a limited number of attempts.
-func (p *ServerProvider) refreshFromHint(ctx context.Context, epoch uint64, hint string, notification bool) error {
+func (p *ServerProvider) refreshFromHint(ctx context.Context, epoch uint64, pending pendingChange, notification bool) error {
 	err := errors.New("configuration refresh cancelled")
 	for attempt := 0; attempt < len(hintRetryDelays) && ctx.Err() == nil && p.epoch.Load() == epoch; attempt++ {
 		if attempt > 0 && sleepWithContext(ctx, hintRetryDelays[attempt-1]) != nil {
 			break
 		}
-		if err = p.refreshFromHintOnce(ctx, epoch, hint, notification); err == nil || isGoneError(err) {
+		if err = p.refreshFromHintOnce(ctx, epoch, pending, notification); err == nil || isGoneError(err) {
 			break
 		}
 	}
 	return err
 }
 
-func (p *ServerProvider) refreshFromHintOnce(ctx context.Context, epoch uint64, hint string, notification bool) error {
-	var err error
+func (p *ServerProvider) refreshFromHintOnce(ctx context.Context, epoch uint64, pending pendingChange, notification bool) error {
 	if p.localEvaluation {
-		err = p.refreshSnapshot(ctx, false, epoch, hint, true, notification)
-	} else {
-		var current bulkVersion
-		current, err = p.client.fetchBulkVersion(ctx, hint, false)
-		if err == nil && !hintSettled(hint, current.version, current.etag) {
-			err = errVersionNotPropagated
-			p.applyUnannouncedVersion(epoch, current.identity(), notification)
-		}
-		if err == nil && p.epoch.Load() == epoch {
-			p.snapshotMu.Lock()
-			if p.epoch.Load() == epoch {
-				if p.cache != nil {
-					p.cache.clear()
-				}
-				// Without a version or an ETag a change cannot be ruled out.
-				if version := current.identity(); notification && (version == "" || version != p.remoteVersion) {
-					p.emit(openfeature.ProviderConfigChange, openfeature.ProviderEventDetails{})
-				}
-				p.remoteVersion = current.identity()
-				if p.stale.CompareAndSwap(true, false) {
-					p.emit(openfeature.ProviderReady, openfeature.ProviderEventDetails{})
-				}
-			}
-			p.snapshotMu.Unlock()
-		}
+		return p.refreshSnapshot(ctx, false, epoch, pending, true, notification)
+	}
+	current, err := p.client.fetchBulkVersion(ctx, pending.pendingConfigurationVersion(), false)
+	if err != nil {
 		if isGoneError(err) && p.cache != nil {
 			p.cache.clear()
 		}
+		return err
 	}
-	return err
-}
-
-// applyUnannouncedVersion drops cached evaluations when a refetch for a change
-// event finds neither the announced version nor the one they came from. The
-// event stays pending, so the provider is not reported as recovered.
-func (p *ServerProvider) applyUnannouncedVersion(epoch uint64, version string, notification bool) {
-	p.snapshotMu.Lock()
-	defer p.snapshotMu.Unlock()
-	if p.epoch.Load() != epoch || version == p.remoteVersion {
-		return
+	if !pending.settledBy(current.configurationVersion, current.responseETag) {
+		return errVersionNotPropagated
+	}
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
+	if p.epoch.Load() != epoch {
+		return nil
 	}
 	if p.cache != nil {
 		p.cache.clear()
 	}
-	p.remoteVersion = version
-	if notification {
+	// Without a version or an ETag a change cannot be ruled out.
+	if version := current.identity(); notification && (version == "" || version != p.appliedConfigurationVersion) {
 		p.emit(openfeature.ProviderConfigChange, openfeature.ProviderEventDetails{})
 	}
+	p.appliedConfigurationVersion = current.identity()
+	p.markReadyLocked()
+	return nil
 }
 
-// errVersionNotPropagated reports a successful refetch that returned a version
-// other than the hinted one.
+// errVersionNotPropagated reports a successful refetch that did not settle the
+// change event: it returned the version from before the event.
 var errVersionNotPropagated = errors.New("configuration version has not propagated")
 
 // isGoneError reports rejected credentials or a missing app.

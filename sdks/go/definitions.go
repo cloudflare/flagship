@@ -17,8 +17,8 @@ import (
 // fetch. Flag entries stay as raw JSON and are decoded lazily on first use so a
 // single malformed flag yields PARSE_ERROR without invalidating the snapshot.
 type definitionsSnapshot struct {
-	etag  string
-	flags map[string]json.RawMessage
+	responseETag string
+	flags        map[string]json.RawMessage
 
 	mu    sync.Mutex
 	cache map[string]cachedFlag
@@ -29,11 +29,11 @@ type cachedFlag struct {
 	err  error
 }
 
-func newDefinitionsSnapshot(etag string, flags map[string]json.RawMessage) *definitionsSnapshot {
+func newDefinitionsSnapshot(responseETag string, flags map[string]json.RawMessage) *definitionsSnapshot {
 	return &definitionsSnapshot{
-		etag:  etag,
-		flags: flags,
-		cache: make(map[string]cachedFlag, len(flags)),
+		responseETag: responseETag,
+		flags:        flags,
+		cache:        make(map[string]cachedFlag, len(flags)),
 	}
 }
 
@@ -56,23 +56,25 @@ func (s *definitionsSnapshot) get(flagKey string) (evalFlag, bool, error) {
 
 // definitionsFetchResult is the outcome of a definitions HTTP request.
 type definitionsFetchResult struct {
-	NotModified  bool
-	ETag         string
+	NotModified bool
+	// ResponseETag is the HTTP ETag, sent back as If-None-Match.
+	ResponseETag string
 	Flags        map[string]json.RawMessage
-	Version      string
-	EventStreams []eventStreamDescriptor
+	// ConfigurationVersion is metadata.version.
+	ConfigurationVersion string
+	EventStreams         []eventStreamDescriptor
 }
 
 // fetchDefinitions downloads the app's flag definitions for local evaluation.
 //
-// Sends If-None-Match when etag is non-empty. A 304 yields NotModified; a 200
+// Sends If-None-Match when responseETag is non-empty. A 304 yields NotModified; a 200
 // yields the parsed flags map and the new ETag. Reuses the client's retry,
 // timeout, and header logic.
-func (c *FlagshipClient) fetchDefinitions(ctx context.Context, etag string) (definitionsFetchResult, error) {
-	return c.fetchDefinitionsHint(ctx, etag, "", false)
+func (c *FlagshipClient) fetchDefinitions(ctx context.Context, responseETag string) (definitionsFetchResult, error) {
+	return c.fetchDefinitionsHint(ctx, responseETag, "", false)
 }
 
-func (c *FlagshipClient) fetchDefinitionsHint(ctx context.Context, etag, hint string, discover bool) (definitionsFetchResult, error) {
+func (c *FlagshipClient) fetchDefinitionsHint(ctx context.Context, responseETag, pendingConfigurationVersion string, discover bool) (definitionsFetchResult, error) {
 	if c.definitionsEndpoint == "" {
 		return definitionsFetchResult{}, fmt.Errorf(
 			"Flagship: definitions endpoint is not configured. Provide appID+accountID, or an endpoint ending in /evaluate",
@@ -83,9 +85,9 @@ func (c *FlagshipClient) fetchDefinitionsHint(ctx context.Context, etag, hint st
 	if err != nil {
 		return definitionsFetchResult{}, err
 	}
-	if hint != "" {
+	if pendingConfigurationVersion != "" {
 		query := u.Query()
-		query.Set("flagConfigEtag", hint)
+		query.Set("flagConfigEtag", pendingConfigurationVersion)
 		u.RawQuery = query.Encode()
 	}
 	request := evaluationRequest{
@@ -95,7 +97,7 @@ func (c *FlagshipClient) fetchDefinitionsHint(ctx context.Context, etag, hint st
 	if discover {
 		request.extraHeaders = http.Header{"Flagship-Event-Stream": []string{"sse"}}
 	}
-	return fetchWithRetry(ctx, c, request, etag, parseDefinitionsResponse)
+	return fetchWithRetry(ctx, c, request, responseETag, parseDefinitionsResponse)
 }
 
 func parseDefinitionsResponse(resp *http.Response) (definitionsFetchResult, error) {
@@ -138,10 +140,10 @@ func parseDefinitionsResponse(resp *http.Response) (definitionsFetchResult, erro
 	}
 
 	return definitionsFetchResult{
-		ETag:         resp.Header.Get("ETag"),
-		Flags:        payload.Flags,
-		Version:      payload.Metadata.Version,
-		EventStreams: payload.EventStreams,
+		ResponseETag:         resp.Header.Get("ETag"),
+		Flags:                payload.Flags,
+		ConfigurationVersion: payload.Metadata.Version,
+		EventStreams:         payload.EventStreams,
 	}, nil
 }
 

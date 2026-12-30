@@ -427,7 +427,7 @@ func TestPublicProviderPollsPublicEndpoint(t *testing.T) {
 	}
 
 	phase.Store(2)
-	waitFor(t, func() bool { snap := provider.snapshot.Load(); return snap != nil && snap.etag == `"p3"` })
+	waitFor(t, func() bool { snap := provider.snapshot.Load(); return snap != nil && snap.responseETag == `"p3"` })
 	time.Sleep(100 * time.Millisecond)
 	if seen := drainEvents(provider.EventChannel()); len(seen) != 0 {
 		t.Fatalf("expected exactly one change event, then saw %v", seen)

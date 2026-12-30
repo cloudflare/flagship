@@ -192,15 +192,19 @@ func TestDefinitionsPollIsNotReadyWhileAHintIsPending(t *testing.T) {
 }
 
 // The server can be past the announced version already: what it serves is used
-// at once, while the event stays pending.
+// at once and settles the event.
 func TestNewerVersionThanAnnouncedIsApplied(t *testing.T) {
 	for _, local := range []bool{true, false} {
 		t.Run(fmt.Sprintf("local=%v", local), func(t *testing.T) {
 			setHintTimings(t, 20*time.Millisecond, time.Hour, time.Hour)
 			var newer atomic.Bool
+			var hinted atomic.Int32
 			publish := make(chan struct{})
 			var server *apiServer
 			server = newAPIServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("flagConfigEtag") == "v2" {
+					hinted.Add(1)
+				}
 				version, value := "v1", false
 				if newer.Load() {
 					version, value = "v3", true
@@ -236,8 +240,9 @@ func TestNewerVersionThanAnnouncedIsApplied(t *testing.T) {
 			close(publish)
 			seen := eventsUntil(t, provider.EventChannel(), openfeature.ProviderConfigChange)
 			waitFor(t, func() bool { return provider.BooleanEvaluation(context.Background(), "f", false, nil).Value })
-			if hasEvent(seen, openfeature.ProviderReady) || !provider.hintPending.Load() {
-				t.Fatalf("the event was treated as confirmed: %v", seen)
+			waitFor(t, func() bool { return !provider.hintPending.Load() })
+			if hasEvent(seen, openfeature.ProviderStale) || hinted.Load() != 1 {
+				t.Fatalf("the event was still chased: %d refetches, %v", hinted.Load(), seen)
 			}
 		})
 	}
@@ -595,22 +600,24 @@ func TestPauseDuringRediscoveryOpensNoStream(t *testing.T) {
 
 // ── Settling a change event ────────────────────────────────────────────────
 
-func TestHintSettled(t *testing.T) {
+func TestPendingChangeSettledBy(t *testing.T) {
 	for _, test := range []struct {
-		hint, version, etag string
-		want                bool
+		pending, applied, version, etag string
+		want                            bool
 	}{
-		{"", "v1", "", true},
-		{"v2", "v2", "", true},
-		{"v2", "v1", `"v1"`, false},
-		{"v2", "", "", true},
-		{"v2", "", `"other"`, true},
-		{`"abc"`, "v12", `"abc"`, true},
-		{"abc", "v12", `W/"abc"`, true},
-		{"abc", "v12", "", false},
+		{"", "v1", "v1", "", true},
+		{"v2", "v1", "v2", "", true},
+		{"v2", "v1", "v1", `"v1"`, false},
+		{"v2", "v1", "v3", `"v3"`, true},
+		{"v2", "v1", "", "", true},
+		{"v2", "v1", "", `"other"`, true},
+		{`"abc"`, "v12", "v12", `"abc"`, true},
+		{"abc", "v12", "v12", `W/"abc"`, true},
+		{"abc", "v12", "v12", "", false},
 	} {
-		if got := hintSettled(test.hint, test.version, test.etag); got != test.want {
-			t.Errorf("hintSettled(%q, %q, %q) = %v", test.hint, test.version, test.etag, got)
+		change := pendingChange{configurationHint: configurationHint{ETag: test.pending}, appliedConfigurationVersion: test.applied}
+		if got := change.settledBy(test.version, test.etag); got != test.want {
+			t.Errorf("%+v settled = %v", test, got)
 		}
 	}
 }

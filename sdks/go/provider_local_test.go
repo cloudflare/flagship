@@ -154,7 +154,7 @@ func TestFetchDefinitions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if result.ETag != `"abc"` || result.Flags["f1"] == nil {
+		if result.ResponseETag != `"abc"` || result.Flags["f1"] == nil {
 			t.Fatalf("result = %#v", result)
 		}
 		if !strings.HasSuffix(gotPath, "/definitions") {

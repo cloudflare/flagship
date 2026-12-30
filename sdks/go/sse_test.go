@@ -131,11 +131,14 @@ func TestLocalConfigurationEventsRefreshBeforeNotification(t *testing.T) {
 	close(remove)
 	select {
 	case event := <-provider.EventChannel():
-		if event.EventType != openfeature.ProviderError || provider.snapshot.Load() != nil {
-			t.Fatalf("deleted configuration did not invalidate local state: %#v", event)
+		if event.EventType != openfeature.ProviderStale {
+			t.Fatalf("unexpected event for a 404: %#v", event)
+		}
+		if details := provider.BooleanEvaluation(context.Background(), "enabled", false, nil); !details.Value {
+			t.Fatalf("a 404 dropped the last good definitions: %#v", details)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("deleted configuration did not report provider error")
+		t.Fatal("a 404 for a change event did not report a stale provider")
 	}
 }
 

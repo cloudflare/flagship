@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/open-feature/go-sdk/openfeature"
 )
 
 // AccessMode says which endpoint a client or provider talks to. It is derived
@@ -180,8 +182,9 @@ func (p *ClientProvider) ChangeDetection() ChangeDetectionStatus {
 }
 
 func (p *ClientProvider) setStatusLocked(mode ChangeDetectionMode, fallback bool, reason string) {
-	if p.badContext && mode == ChangeDetectionModePolling {
-		// Polling is off until Identify supplies a context the server accepts.
+	waiting := mode == ChangeDetectionModeNone && p.changeDetection == ChangeDetectionSSE && p.access != AccessPublic && p.fallbackReason != ""
+	if p.badContext && (mode == ChangeDetectionModePolling || waiting) {
+		// Polling and stream rediscovery are off until Identify supplies a context the server accepts.
 		mode, fallback, reason = ChangeDetectionModeNone, false, reasonBadContext
 	}
 	if !p.status.Since.IsZero() && p.status.Mode == mode && p.status.Fallback == fallback && p.status.Reason == reason {
@@ -289,7 +292,12 @@ func (p *ClientProvider) enterFallback(epoch uint64, reason string) {
 		p.proxyWarned = true
 	}
 	interval := formatInterval(p.fallbackInterval)
+	// Polls keep the cache current from here on, so they decide staleness.
+	ready := polling && p.endStreamLossLocked()
 	p.mu.Unlock()
+	if ready {
+		p.emit(openfeature.ProviderReady, openfeature.ProviderEventDetails{})
+	}
 	if first {
 		p.wakePoller()
 	}
@@ -323,12 +331,30 @@ func (p *ClientProvider) streamConnected(epoch uint64) {
 	p.fallbackReason = ""
 	p.streamed = true
 	p.setStatusLocked(ChangeDetectionModeStream, false, "")
+	ready := p.endStreamLossLocked()
 	p.mu.Unlock()
+	if ready {
+		p.emit(openfeature.ProviderReady, openfeature.ProviderEventDetails{})
+	}
 	if announce {
 		p.logger.InfoContext(context.Background(), "Flagship: Real-time updates resumed.")
 	}
 	if resumed {
 		p.wakePoller()
+	}
+}
+
+// loseStreamToRejection records that rediscovery stopped because the server
+// rejected the evaluation context, so there is no stream until it is accepted.
+func (p *ClientProvider) loseStreamToRejection(epoch uint64) {
+	p.mu.Lock()
+	down := p.fallbackReason != "" && p.fallbackReason != reasonLoadFailed
+	p.mu.Unlock()
+	if !down {
+		p.enterFallback(epoch, reasonStreamDown)
+	}
+	if !p.fallbackPolling() {
+		p.loseStream(epoch)
 	}
 }
 

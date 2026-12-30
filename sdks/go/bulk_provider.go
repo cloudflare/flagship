@@ -54,6 +54,10 @@ var hintRetryDelays = []time.Duration{time.Second, 2 * time.Second, 4 * time.Sec
 // streamReconnectBaseDelay is the first delay before reconnecting a stream.
 var streamReconnectBaseDelay = 500 * time.Millisecond
 
+// streamStableDuration is how long a stream must stay open, unless it delivers
+// an event, before a later drop reconnects from the base delay again.
+var streamStableDuration = 10 * time.Second
+
 // ClientProviderOptions configures a ClientProvider.
 //
 // Provide one of AppID plus AccountID, Endpoint (ending in /evaluate), or
@@ -144,8 +148,15 @@ type ClientProvider struct {
 	blockedUntil time.Time
 	// blockedStatus is the status (429 or 503) that set blockedUntil.
 	blockedStatus int
-	stale         bool
-	fatal         bool
+	// stale is the state last reported to the application. It follows from
+	// refreshFailed and streamLost.
+	stale bool
+	// refreshFailed is set from a failed refresh until one succeeds.
+	refreshFailed bool
+	// streamLost is set while a stream is down and nothing polls in its place.
+	// Refreshing once does not end it, because later changes would go unseen.
+	streamLost bool
+	fatal      bool
 	// status is what ChangeDetection reports.
 	status ChangeDetectionStatus
 	// fallbackReason is set while an SSE provider has no working stream.
@@ -393,6 +404,7 @@ func (p *ClientProvider) ShutdownWithContext(context.Context) error {
 	p.snapshot.Store(nil)
 	p.mu.Lock()
 	p.stale, p.fatal, p.noPublicFlags, p.badContext = false, false, false, false
+	p.refreshFailed, p.streamLost = false, false
 	p.fallbackReason, p.fallbackLogged = "", false
 	p.setStatusLocked(ChangeDetectionModeNone, false, reasonNotInitialized)
 	p.mu.Unlock()
@@ -428,11 +440,14 @@ func (p *ClientProvider) Resume(ctx context.Context) {
 		p.pauseTimer.Stop()
 		p.pauseTimer = nil
 	}
-	session, fatal, epoch := p.session, p.fatal, p.epoch
+	session, fatal, rejected, epoch := p.session, p.fatal, p.badContext, p.epoch
 	p.mu.Unlock()
 	if session != nil {
 		session.resume()
-		return
+		if !rejected {
+			return
+		}
+		// The session waits while the context is rejected: check it once.
 	}
 	if p.changeDetection != ChangeDetectionNone && p.snapshot.Load() != nil && !fatal {
 		_, _ = p.refresh(ctx, epoch, refreshRevalidate, configurationHint{}, false)
@@ -534,7 +549,11 @@ func (p *ClientProvider) load(ctx context.Context, evalCtx openfeature.Evaluatio
 	p.epoch++
 	epoch := p.epoch
 	p.evalCtx = evalCtx
+	// The application was told the provider is stale or in error, or an earlier
+	// evaluation failed: it needs a READY event once this one succeeds.
+	notReady := previous == nil || p.stale || p.fatal || p.noPublicFlags || p.badContext
 	p.stale, p.fatal, p.noPublicFlags, p.badContext = false, false, false, false
+	p.refreshFailed, p.streamLost = false, false
 	p.fallbackReason = ""
 	p.setStatusLocked(ChangeDetectionModeNone, false, reasonNotInitialized)
 	p.mu.Unlock()
@@ -576,7 +595,7 @@ func (p *ClientProvider) load(ctx context.Context, evalCtx openfeature.Evaluatio
 			// Retry-After the server sent is honoured before the next request.
 			p.mu.Lock()
 			if epoch == p.epoch {
-				p.stale = true
+				p.stale, p.refreshFailed = true, true
 				background, cancel := context.WithCancel(context.Background())
 				p.cancel = cancel
 				p.startBackgroundLocked(background, epoch, nil, true)
@@ -604,6 +623,9 @@ func (p *ClientProvider) load(ctx context.Context, evalCtx openfeature.Evaluatio
 		p.enterFallback(epoch, fallbackReason)
 	}
 	if !initial {
+		if notReady {
+			p.emit(openfeature.ProviderReady, openfeature.ProviderEventDetails{})
+		}
 		p.emitChanged(previous, snap, false, true)
 	}
 	return nil
@@ -613,7 +635,7 @@ func (p *ClientProvider) load(ctx context.Context, evalCtx openfeature.Evaluatio
 // rediscovery by one reconnect backoff, for a session started without
 // descriptors right after a failed evaluation.
 func (p *ClientProvider) startSessionLocked(ctx context.Context, epoch uint64, descriptors []eventStreamDescriptor, waitFirst bool) {
-	session := &streamSession{provider: p, epoch: epoch, descriptors: descriptors, waitFirst: waitFirst, wake: make(chan struct{}, 1), kick: make(chan struct{}, 1)}
+	session := &streamSession{provider: p, epoch: epoch, descriptors: descriptors, waitFirst: waitFirst, neverOffered: waitFirst, wake: make(chan struct{}, 1), kick: make(chan struct{}, 1)}
 	session.delay.Store(int64(streamInactivityDelay(descriptors)))
 	p.session = session
 	p.wg.Add(1)
@@ -793,12 +815,59 @@ func (p *ClientProvider) markStale(message string) {
 		p.logger.WarnContext(context.Background(), "Flagship refresh failed; keeping cached flags", "error", message)
 	}
 	p.mu.Lock()
+	p.refreshFailed = true
 	notify := !p.stale && !p.fatal && p.snapshot.Load() != nil
 	p.stale = p.stale || notify
 	p.mu.Unlock()
 	if notify {
 		p.emit(openfeature.ProviderStale, openfeature.ProviderEventDetails{Message: message})
 	}
+}
+
+const streamInterruptedMessage = "configuration stream interrupted"
+
+// loseStream records that a stream is down while no polling stands in for it.
+// The provider stays STALE until a stream connects.
+func (p *ClientProvider) loseStream(epoch uint64) {
+	p.mu.Lock()
+	if epoch != p.epoch || p.fatal {
+		p.mu.Unlock()
+		return
+	}
+	first := !p.streamLost
+	p.streamLost = true
+	// A rejected context was already reported as an error; recover reports the
+	// stale state once the context is accepted.
+	notify := !p.stale && !p.badContext && p.snapshot.Load() != nil
+	p.stale = p.stale || notify
+	p.mu.Unlock()
+	if first && p.logging {
+		p.logger.WarnContext(context.Background(), "Flagship: "+streamInterruptedMessage+"; keeping cached flags")
+	}
+	if notify {
+		p.emit(openfeature.ProviderStale, openfeature.ProviderEventDetails{Message: streamInterruptedMessage})
+	}
+}
+
+// endStreamLossLocked clears streamLost and reports whether the caller must
+// emit PROVIDER_READY after releasing p.mu.
+func (p *ClientProvider) endStreamLossLocked() bool {
+	if !p.streamLost {
+		return false
+	}
+	p.streamLost = false
+	if !p.stale || p.refreshFailed || p.badContext {
+		return false
+	}
+	p.stale = false
+	return true
+}
+
+// contextRejected reports whether the server answered 400 to this context.
+func (p *ClientProvider) contextRejected() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.badContext
 }
 
 // handleRefreshError reports a failed refresh to the application.
@@ -825,7 +894,7 @@ func (p *ClientProvider) publicFlagsGone() {
 	p.mu.Lock()
 	first := !p.noPublicFlags
 	p.noPublicFlags = true
-	p.stale = false
+	p.stale, p.refreshFailed = false, false
 	evalCtx := p.evalCtx
 	p.mu.Unlock()
 	if !first {
@@ -862,20 +931,30 @@ func (p *ClientProvider) rejectContext(message string) {
 	p.emit(openfeature.ProviderError, openfeature.ProviderEventDetails{Message: message, ErrorCode: openfeature.InvalidContextCode})
 }
 
+// recover records a successful refresh. It reports PROVIDER_READY unless a
+// stream is down with nothing polling in its place.
 func (p *ClientProvider) recover() {
 	p.mu.Lock()
-	notify := p.stale || p.noPublicFlags || p.badContext
-	rejected := p.badContext
-	p.stale, p.noPublicFlags, p.badContext = false, false, false
+	rejected, inError := p.badContext, p.noPublicFlags || p.badContext
+	notify := p.stale || inError
+	p.refreshFailed, p.noPublicFlags, p.badContext = false, false, false
 	if rejected {
 		p.syncStatusLocked()
 	}
+	stillStale, wasStale, session := p.streamLost, p.stale, p.session
+	p.stale = stillStale
 	p.mu.Unlock()
 	if notify {
 		// The polling schedule depends on the flags just cleared.
 		p.wakePoller()
 	}
-	if notify {
+	if rejected && session != nil {
+		session.wakeUp()
+	}
+	switch {
+	case stillStale && (inError || !wasStale):
+		p.emit(openfeature.ProviderStale, openfeature.ProviderEventDetails{Message: streamInterruptedMessage})
+	case !stillStale && notify:
 		p.emit(openfeature.ProviderReady, openfeature.ProviderEventDetails{})
 	}
 }
@@ -925,10 +1004,17 @@ type streamSession struct {
 	kick chan struct{}
 	// waitFirst makes run wait one reconnect backoff before its first
 	// rediscovery. Only the session goroutine touches it.
-	waitFirst  bool
-	mu         sync.Mutex
-	stopListen context.CancelFunc
-	offered    []eventStreamDescriptor
+	waitFirst bool
+	// neverOffered is set for a session started after a failed evaluation until
+	// a response advertises a stream. Only the session goroutine touches it.
+	neverOffered bool
+	mu           sync.Mutex
+	stopListen   context.CancelFunc
+	offered      []eventStreamDescriptor
+	// openedAt and delivered describe the last connection: when its streams had
+	// all opened, and whether it carried an event. listen sets them.
+	openedAt  time.Time
+	delivered bool
 }
 
 // offer hands the session stream descriptors from a fallback poll.
@@ -963,10 +1049,15 @@ func (s *streamSession) suspend() {
 
 func (s *streamSession) resume() {
 	if s.suspended.CompareAndSwap(true, false) {
-		select {
-		case s.wake <- struct{}{}:
-		default:
-		}
+		s.wakeUp()
+	}
+}
+
+// wakeUp makes run check again whether it is suspended or its context rejected.
+func (s *streamSession) wakeUp() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -978,6 +1069,17 @@ func (s *streamSession) run(ctx context.Context) {
 	failures := 0
 	for ctx.Err() == nil && p.current(s.epoch) {
 		if s.suspended.Load() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.wake:
+			}
+			continue
+		}
+		if p.contextRejected() {
+			// Every rediscovery would be answered 400 too: wait until another
+			// refresh succeeds. Identify replaces the session.
+			p.loseStreamToRejection(s.epoch)
 			select {
 			case <-ctx.Done():
 				return
@@ -1012,6 +1114,9 @@ func (s *streamSession) run(ctx context.Context) {
 			if err == nil || !isTransientRefreshError(err) {
 				s.pending = nil
 			}
+			if p.contextRejected() {
+				continue
+			}
 		}
 		urls := streamURLs(descriptors, p.bulkURL())
 		if delay := streamInactivityDelay(descriptors); delay > 0 {
@@ -1019,9 +1124,12 @@ func (s *streamSession) run(ctx context.Context) {
 		}
 		descriptors = nil
 		unadvertised := discovered && len(urls) == 0
-		if unadvertised && p.streamFallback == StreamFallbackPolling && p.endSession(s) {
+		s.neverOffered = s.neverOffered && len(urls) == 0
+		if unadvertised && (p.streamFallback == StreamFallbackPolling || s.neverOffered) && p.endSession(s) {
 			// The server stopped advertising a stream. Fallback polls double as
 			// discovery and start a new session once one is advertised again.
+			// Without them, a session that only existed to retry a failed
+			// evaluation is done, as after an Init that found no stream.
 			p.enterFallback(s.epoch, reasonNoStream)
 			return
 		}
@@ -1030,7 +1138,10 @@ func (s *streamSession) run(ctx context.Context) {
 			connected, capacity = s.listen(ctx, urls)
 		}
 		if connected {
-			delay = streamReconnectBaseDelay
+			if s.delivered || time.Since(s.openedAt) >= streamStableDuration {
+				// A stream that closes as soon as it opens keeps backing off.
+				delay = streamReconnectBaseDelay
+			}
 			failures = 0
 			// Descriptors offered while this connection was opening are spent.
 			s.takeOffered()
@@ -1056,9 +1167,9 @@ func (s *streamSession) run(ctx context.Context) {
 				p.enterFallback(s.epoch, reasonStreamDown)
 			}
 		}
-		if !p.fallbackPolling() {
+		if !s.neverOffered && !p.fallbackPolling() {
 			// While fallback polls keep the cache current, they decide staleness.
-			p.markStale("configuration stream interrupted")
+			p.loseStream(s.epoch)
 		}
 		wait := time.NewTimer(delay/2 + time.Duration(rand.Int63n(int64(delay)+1)))
 		select {
@@ -1083,6 +1194,11 @@ func (s *streamSession) listen(parent context.Context, urls []string) (connected
 	s.stopListen = cancel
 	s.mu.Unlock()
 	defer cancel()
+	s.openedAt, s.delivered = time.Time{}, false
+	if s.suspended.Load() {
+		// Suspended while rediscovering, before there was a stream to close.
+		return false, false
+	}
 
 	hints := make(chan configurationHint, 16)
 	closed := make(chan struct{}, len(urls))
@@ -1105,6 +1221,7 @@ func (s *streamSession) listen(parent context.Context, urls []string) (connected
 			defer stop()
 			defer response.Body.Close()
 			if int(open.Add(1)) == len(urls) {
+				s.openedAt = time.Now()
 				s.connected.Store(true)
 				s.provider.streamConnected(s.epoch)
 			}
@@ -1142,6 +1259,7 @@ func (s *streamSession) listen(parent context.Context, urls []string) (connected
 			for {
 				select {
 				case hint := <-hints:
+					s.delivered = true
 					s.pending = &hint
 					continue
 				default:
@@ -1149,6 +1267,7 @@ func (s *streamSession) listen(parent context.Context, urls []string) (connected
 				return int(open.Load()) == len(urls), full.Load()
 			}
 		case hint := <-hints:
+			s.delivered = true
 			// Coalesce bursts, including one change announced on several streams.
 			timer := time.NewTimer(hintCoalesceWindow)
 			done := false
@@ -1184,13 +1303,17 @@ func (s *streamSession) listen(parent context.Context, urls []string) (connected
 }
 
 // refreshFor refreshes once for a change event. done reports that the observed
-// version matches the hinted one or that retrying cannot help; transient
+// version settles the event (see hintSettled) or that retrying cannot help; transient
 // reports a failure worth retrying for as long as the event is pending.
 func (s *streamSession) refreshFor(ctx context.Context, hint configurationHint, notification bool) (transient, done bool) {
 	p := s.provider
-	if _, err := p.refresh(ctx, s.epoch, refreshHint, hint, notification); err != nil {
+	result, err := p.refresh(ctx, s.epoch, refreshHint, hint, notification)
+	if err != nil {
 		transient = isTransientRefreshError(err)
 		return transient, !transient && !errors.Is(err, errRefreshSuperseded) && isBadRequestError(err)
+	}
+	if result != nil {
+		return false, hintSettled(hint.ETag, result.version, result.etag)
 	}
 	snap := p.snapshot.Load()
 	return false, hint.ETag == "" || (snap != nil && snap.version == hint.ETag)
@@ -1262,7 +1385,11 @@ func parseBulkEvaluation(resp *http.Response) (*bulkEvaluation, error) {
 		} `json:"metadata"`
 		EventStreams []eventStreamDescriptor `json:"eventStreams"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&envelope); err != nil || envelope.Flags == nil {
+	body, err := readBody(resp, io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil || envelope.Flags == nil {
 		return nil, newError(ErrorCodeParse, "invalid bulk evaluation response", resp.StatusCode, err)
 	}
 	result := &bulkEvaluation{

@@ -103,9 +103,9 @@ func parseDefinitionsResponse(resp *http.Response) (definitionsFetchResult, erro
 		return definitionsFetchResult{NotModified: true}, nil
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readBody(resp, resp.Body)
 	if err != nil {
-		return definitionsFetchResult{}, newError(ErrorCodeNetwork, fmt.Sprintf("failed to read response body: %v", err), resp.StatusCode, err)
+		return definitionsFetchResult{}, err
 	}
 
 	switch {
@@ -143,6 +143,26 @@ func parseDefinitionsResponse(resp *http.Response) (definitionsFetchResult, erro
 		Version:      payload.Metadata.Version,
 		EventStreams: payload.EventStreams,
 	}, nil
+}
+
+// readBody reads a response body. A success response cut off part-way, by a
+// timeout or a reset, is reported like a request that got no response, with
+// status 0, so callers treat it as transient rather than as an invalid body.
+func readBody(resp *http.Response, reader io.Reader) ([]byte, error) {
+	body, err := io.ReadAll(reader)
+	if err == nil {
+		return body, nil
+	}
+	status := 0
+	if resp.StatusCode >= http.StatusBadRequest {
+		status = resp.StatusCode
+	}
+	code := ErrorCodeNetwork
+	var timeout interface{ Timeout() bool }
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()) {
+		code = ErrorCodeTimeout
+	}
+	return nil, newError(code, fmt.Sprintf("failed to read response body: %v", err), status, err)
 }
 
 // resolveDefinitionsEndpoint derives the definitions URL from provider options.

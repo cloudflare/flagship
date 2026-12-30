@@ -55,7 +55,8 @@ type ServerProvider struct {
 	refreshWG     sync.WaitGroup
 	events        chan openfeature.Event
 	stale         atomic.Bool
-	terminal      atomic.Bool
+	// hintPending is set while a change event still needs a refetch.
+	hintPending   atomic.Bool
 	snapshotMu    sync.Mutex
 	remoteVersion string
 	localVersion  string
@@ -227,7 +228,7 @@ func (p *ServerProvider) InitWithContext(ctx context.Context, _ openfeature.Eval
 	p.snapshot.Store(nil)
 	p.etag.Store("")
 	p.stale.Store(false)
-	p.terminal.Store(false)
+	p.hintPending.Store(false)
 	p.localVersion = ""
 	p.remoteVersion = ""
 
@@ -279,7 +280,7 @@ func (p *ServerProvider) ShutdownWithContext(ctx context.Context) error {
 		p.snapshot.Store(nil)
 		p.etag.Store("")
 		p.stale.Store(false)
-		p.terminal.Store(false)
+		p.hintPending.Store(false)
 
 		done := make(chan struct{})
 		go func() {
@@ -343,8 +344,16 @@ func (p *ServerProvider) refreshSnapshot(ctx context.Context, initial bool, epoc
 		requestETag = ""
 	}
 	result, err := p.client.fetchDefinitionsHint(ctx, requestETag, hint, false)
-	if err == nil && hint != "" && result.Version != hint {
-		err = errVersionNotPropagated
+	// unconfirmed is a full response with another version than the announced
+	// one. It may be older or newer, but it is what the server has now, so it is
+	// applied while the event stays pending.
+	unconfirmed := false
+	if err == nil && hint != "" {
+		if result.NotModified {
+			err = errVersionNotPropagated
+		} else {
+			unconfirmed = !hintSettled(hint, result.Version, result.ETag)
+		}
 	}
 	// Stale session (closed or superseded by a newer initialize).
 	if p.epoch.Load() != epoch {
@@ -354,19 +363,9 @@ func (p *ServerProvider) refreshSnapshot(ctx context.Context, initial bool, epoc
 		if initial {
 			return err
 		}
-		if flagshipErr, ok := asFlagshipError(err); ok &&
-			(flagshipErr.StatusCode == http.StatusNotFound || flagshipErr.StatusCode == http.StatusUnauthorized || flagshipErr.StatusCode == http.StatusForbidden) {
-			p.snapshot.Store(nil)
-			p.etag.Store("")
-			p.localVersion = ""
-			p.stale.Store(true)
-			if p.terminal.CompareAndSwap(false, true) {
-				p.emit(openfeature.ProviderError, openfeature.ProviderEventDetails{
-					Message: "Configuration unavailable", ErrorCode: openfeature.ProviderFatalCode,
-				})
-			}
-			return err
-		}
+		// Every failure keeps the last good snapshot. A 401, 403, or 404 is
+		// often passing, such as a token rotation, and dropping the definitions
+		// would revert every flag to its default.
 		if p.stale.CompareAndSwap(false, true) {
 			p.emit(openfeature.ProviderStale, openfeature.ProviderEventDetails{Message: err.Error()})
 		}
@@ -375,9 +374,11 @@ func (p *ServerProvider) refreshSnapshot(ctx context.Context, initial bool, epoc
 		}
 		return err
 	}
+	// A timer refresh can still see the version from before a pending change
+	// event, so only the refetch for that event ends the stale state.
+	canRecover := !unconfirmed && (unconditional || !p.hintPending.Load())
 	if result.NotModified {
-		p.terminal.Store(false)
-		if p.stale.CompareAndSwap(true, false) {
+		if canRecover && p.stale.CompareAndSwap(true, false) {
 			p.emit(openfeature.ProviderReady, openfeature.ProviderEventDetails{})
 		}
 		if p.logging {
@@ -394,7 +395,6 @@ func (p *ServerProvider) refreshSnapshot(ctx context.Context, initial bool, epoc
 	}
 	p.snapshot.Store(snap)
 	p.etag.Store(result.ETag)
-	p.terminal.Store(false)
 	previousVersion := p.localVersion
 	p.localVersion = result.Version
 	if result.ETag == "" && p.logging {
@@ -403,11 +403,14 @@ func (p *ServerProvider) refreshSnapshot(ctx context.Context, initial bool, epoc
 	if p.logging {
 		p.logger.DebugContext(ctx, "Flagship definitions snapshot updated", "flags", len(result.Flags))
 	}
-	if p.stale.CompareAndSwap(true, false) {
+	if canRecover && p.stale.CompareAndSwap(true, false) {
 		p.emit(openfeature.ProviderReady, openfeature.ProviderEventDetails{})
 	}
 	if !initial && (result.ETag != currentETag || (notification && result.Version != previousVersion)) {
 		p.emit(openfeature.ProviderConfigChange, openfeature.ProviderEventDetails{FlagChanges: changedDefinitionKeys(previous, snap)})
+	}
+	if unconfirmed {
+		return errVersionNotPropagated
 	}
 	return nil
 }

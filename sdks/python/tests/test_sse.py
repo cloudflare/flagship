@@ -328,7 +328,7 @@ def test_shutdown_closes_idle_sse_connection() -> None:
 
 
 @respx.mock
-def test_deleted_configuration_reports_error_without_change_event() -> None:
+def test_deleted_configuration_keeps_the_last_good_definitions_and_goes_stale() -> None:
     deleted = False
 
     def definitions(request: httpx.Request) -> httpx.Response:
@@ -364,10 +364,9 @@ def test_deleted_configuration_reports_error_without_change_event() -> None:
     try:
         provider.initialize(EvaluationContext())
         deadline = time.monotonic() + 3
-        while ProviderEvent.PROVIDER_ERROR not in received and time.monotonic() < deadline:
+        while not received and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert ProviderEvent.PROVIDER_ERROR in received
-        assert ProviderEvent.PROVIDER_CONFIGURATION_CHANGED not in received
-        assert provider._snapshot is None
+        assert received == [ProviderEvent.PROVIDER_STALE]
+        assert provider._snapshot is not None
     finally:
         provider.shutdown()

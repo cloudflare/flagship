@@ -247,7 +247,7 @@ class FlagshipClient:
         etag: str | None = None,
         flag_config_etag: str | None = None,
         request_event_stream: bool = False,
-    ) -> tuple[dict[str, Any], str, str, list[dict[str, object]]] | None:
+    ) -> tuple[dict[str, Any], str, str | None, list[dict[str, object]]] | None:
         if not self.definitions_endpoint:
             raise ValueError("Flagship: definitions endpoint is not configured")
         headers = {"If-None-Match": etag} if etag else {}
@@ -455,7 +455,7 @@ def _parse_definitions_response(response: httpx.Response) -> tuple[dict[str, Any
 
 def _parse_definitions_with_stream(
     response: httpx.Response,
-) -> tuple[dict[str, Any], str, str, list[dict[str, object]]] | None:
+) -> tuple[dict[str, Any], str, str | None, list[dict[str, object]]] | None:
     if response.status_code in (401, 403):
         raise StreamAuthError("Configuration discovery was not authorized")
     result = _parse_definitions_response(response)
@@ -469,7 +469,7 @@ def _parse_definitions_with_stream(
     return (
         flags,
         etag,
-        version if isinstance(version, str) else etag.strip('"'),
+        version if isinstance(version, str) and version else None,
         [item for item in streams if isinstance(item, dict)] if isinstance(streams, list) else [],
     )
 

@@ -183,7 +183,9 @@ def test_client_unhinted_rediscovery_does_not_pass_for_fresh_while_a_hint_is_pen
     seen = record(provider)
     try:
         provider.initialize(EvaluationContext())
-        wait_for(lambda: unhinted >= 2 and stream.call_count >= 2)
+        # Wait for the stream that stays open: while it is down the provider is stale regardless.
+        wait_for(lambda: unhinted >= 2 and provider._session is not None and provider._session.connected)
+        wait_for(lambda: stream.call_count >= 3 and provider._session is not None and provider._session.connected)
         time.sleep(0.1)
         assert READY not in seen and CHANGED not in seen
         assert STALE in seen

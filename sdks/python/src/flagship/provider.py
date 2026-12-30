@@ -3,6 +3,7 @@ import logging
 import math
 import random
 import threading
+import time
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -13,7 +14,6 @@ from cachetools import TTLCache
 from openfeature.evaluation_context import EvaluationContext
 from openfeature.event import ProviderEventDetails
 from openfeature.exception import (
-    ErrorCode,
     FlagNotFoundError,
     GeneralError,
     ParseError,
@@ -34,7 +34,7 @@ from ._metadata import to_flag_metadata
 from ._types import ChangeDetectionMode, ChangeDetectionStatus, FlagshipEvaluationResponse
 from .client import FLAGSHIP_DEFAULT_BASE_URL, FlagshipClient, _BadRequestError, resolve_definitions_endpoint
 from .context import normalize_context
-from .sse import StreamAuthError, parse_sse_lines, stream_url
+from .sse import StreamAuthError, close_stream, confirms_version, parse_sse_lines, stream_url
 
 __all__ = ["FlagshipServerProvider"]
 
@@ -43,6 +43,8 @@ _logger = logging.getLogger("flagship")
 _DEFAULT_REFRESH_INTERVAL = 30.0
 _REFRESH_JOIN_TIMEOUT = 5.0
 _RECONNECT_DELAY = 0.5
+# A stream must stay open this long, or deliver an event, before the reconnect delay starts over.
+_STABLE_STREAM_SECONDS = 10.0
 # Waits after each failed attempt to apply a configuration event.
 _EVENT_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 16.0)
 # How often an event the server could not confirm is retried once those attempts run out.
@@ -187,7 +189,6 @@ class FlagshipServerProvider(AbstractProvider):
         self._epoch = 0
         self._lifecycle_lock = threading.Lock()
         self._stale = False
-        self._terminal = False
 
         self._access = self._client.access
         self._public = self._access == "public"
@@ -262,6 +263,15 @@ class FlagshipServerProvider(AbstractProvider):
             else "Evaluations still ask the server on every call that is not cached.",
         )
 
+    def _stream_interrupted(self, message: str) -> None:
+        self._log_error("[Flagship] %s", message)
+        with self._refresh_lock:
+            if self._stale or self._status.fallback or not (self._local_evaluation or self._cache is not None):
+                # While the definitions timer stands in for the stream, its results decide the state.
+                return
+            self._stale = True
+            self.emit_provider_stale(ProviderEventDetails(message=message))
+
     def get_metadata(self) -> Metadata:
         return Metadata(name="Flagship Server Provider")
 
@@ -290,7 +300,6 @@ class FlagshipServerProvider(AbstractProvider):
             epoch = self._epoch
             self._snapshot = None
             self._stale = False
-            self._terminal = False
             self._remote_version = None
             self._local_version = None
             self._pending_hint = None
@@ -308,7 +317,7 @@ class FlagshipServerProvider(AbstractProvider):
             self._stop_event = threading.Event()
 
         if old_stream is not None:
-            old_stream.close()
+            close_stream(old_stream)
         for old in (old_thread, old_event_thread, old_pending_thread):
             if old is not None and old.is_alive():
                 old.join(timeout=_REFRESH_JOIN_TIMEOUT)
@@ -359,7 +368,6 @@ class FlagshipServerProvider(AbstractProvider):
             self._epoch += 1
             self._snapshot = None
             self._stale = False
-            self._terminal = False
             self._pending_hint = None
             self._stream_failures = 0
             self._set_status("none", False, self._idle_reason())
@@ -373,7 +381,7 @@ class FlagshipServerProvider(AbstractProvider):
             self._pending_thread = None
             self._active_stream = None
         if stream is not None:
-            stream.close()
+            close_stream(stream)
         current = threading.current_thread()
         for old in (thread, event_thread, pending_thread):
             if old is not None and old is not current and old.is_alive():
@@ -610,26 +618,24 @@ class FlagshipServerProvider(AbstractProvider):
                     if expected_version:
                         raise _NotPropagatedError("Configuration version has not propagated")
                     self._log_debug("[Flagship] Definitions not modified (304)")
-                    self._terminal = False
                     if self._stale:
                         self._stale = False
                         self.emit_provider_ready(ProviderEventDetails())
                     return True
 
-                flags, new_etag, version, _ = result
-                if expected_version and version != expected_version:
-                    raise _NotPropagatedError("Configuration version has not propagated")
+                flags, new_etag, served_version, _ = result
+                version = served_version or new_etag.strip('"')
+                confirmed = not expected_version or confirms_version(expected_version, served_version, new_etag)
                 previous_flags = self._snapshot[1] if self._snapshot is not None else {}
                 previous_version = self._local_version
                 self._snapshot = (new_etag, flags)
                 self._local_version = version
-                self._terminal = False
                 if not new_etag:
                     self._log_debug(
                         "[Flagship] Definitions response had no ETag; conditional refresh (304) is unavailable"
                     )
                 self._log_debug("[Flagship] Definitions snapshot updated (%d flags)", len(flags))
-                if self._stale:
+                if confirmed and self._stale:
                     self._stale = False
                     self.emit_provider_ready(ProviderEventDetails())
                 if not initial and (new_etag != current_etag or (notification and version != previous_version)):
@@ -637,6 +643,10 @@ class FlagshipServerProvider(AbstractProvider):
                         key for key in set(previous_flags) | set(flags) if previous_flags.get(key) != flags.get(key)
                     )
                     self.emit_provider_configuration_changed(ProviderEventDetails(flags_changed=changed or None))
+                if not confirmed:
+                    # The served version may be older or newer than the announced one. It is
+                    # what the server has now, so it is in use while the event stays pending.
+                    raise _NotPropagatedError("Configuration version has not propagated")
                 return True
             except Exception as error:
                 if epoch != self._epoch:
@@ -644,20 +654,6 @@ class FlagshipServerProvider(AbstractProvider):
                 if initial:
                     raise
                 self._refresh_answered = _answered(error)
-                if isinstance(error, (FlagNotFoundError, StreamAuthError)):
-                    self._snapshot = None
-                    self._local_version = None
-                    self._stale = True
-                    if not self._terminal:
-                        self._terminal = True
-                        self.emit_provider_error(
-                            ProviderEventDetails(
-                                message="Configuration unavailable", error_code=ErrorCode.PROVIDER_FATAL
-                            )
-                        )
-                    if unconditional and isinstance(error, StreamAuthError):
-                        raise
-                    return False
                 if not self._stale:
                     self._stale = True
                     self.emit_provider_stale(ProviderEventDetails(message=str(error)))
@@ -665,6 +661,9 @@ class FlagshipServerProvider(AbstractProvider):
                     "[Flagship] Definitions refresh failed; keeping last good snapshot: %s",
                     error,
                 )
+                if unconditional and isinstance(error, StreamAuthError):
+                    # Retrying at once cannot help; the event loop reconnects with backoff.
+                    raise
                 return False
 
     def _refresh_remote_events(self, epoch: int, expected_version: str | None, notification: bool) -> bool:
@@ -675,6 +674,12 @@ class FlagshipServerProvider(AbstractProvider):
                 if epoch != self._epoch:
                     return False
                 if expected_version and version != expected_version:
+                    if version != self._remote_version:
+                        # Not the announced version, but not the one the cache was filled from either.
+                        self._clear_cache()
+                        self._remote_version = version
+                        if notification:
+                            self.emit_provider_configuration_changed(ProviderEventDetails())
                     raise _NotPropagatedError("Configuration version has not propagated")
                 self._clear_cache()
                 if self._stale:
@@ -719,7 +724,15 @@ class FlagshipServerProvider(AbstractProvider):
         with self._refresh_lock:
             # A newer event supersedes one that is still waiting.
             self._pending_hint = hint
-        confirmed = self._refresh_for_event(epoch, stop, hint, True)
+        try:
+            confirmed = self._refresh_for_event(epoch, stop, hint, True)
+        except StreamAuthError:
+            # Nothing retries this hint, and while one is set the refresh timer stands
+            # still. The reconnect catches up on the change instead.
+            with self._refresh_lock:
+                if self._pending_hint == hint:
+                    self._pending_hint = None
+            raise
         with self._refresh_lock:
             if self._pending_hint != hint or hint is None:
                 return confirmed
@@ -787,7 +800,8 @@ class FlagshipServerProvider(AbstractProvider):
         delay = _RECONNECT_DELAY
         connected = False
         while not stop.is_set() and epoch == self._epoch:
-            opened = False
+            opened_at: float | None = None
+            delivered = False
             try:
                 if self._local_evaluation:
                     discovery = self._client.fetch_definitions_response(request_event_stream=True)
@@ -828,47 +842,36 @@ class FlagshipServerProvider(AbstractProvider):
                     ):
                         raise GeneralError("Configuration catch-up failed")
                     connected = True
-                    opened = True
+                    opened_at = time.monotonic()
                     self._stream_connected(epoch)
                     for hint in parse_sse_lines(response.iter_lines()):
                         if stop.is_set() or epoch != self._epoch:
                             return
+                        delivered = True
                         version = hint.get("etag")
                         if not self._apply_event(epoch, stop, version if isinstance(version, str) else None):
                             raise GeneralError("Configuration refresh failed")
                     raise GeneralError("Configuration stream closed")
             except StreamAuthError:
+                # A refused stream says nothing certain about the API credentials (its ticket may
+                # have expired), so local definitions stay in use. Definitions refreshes report theirs.
                 if not stop.is_set() and epoch == self._epoch:
-                    if self._local_evaluation:
-                        self._snapshot = None
-                        self._local_version = None
-                        self._stale = True
-                        if not self._terminal:
-                            self._terminal = True
-                            self.emit_provider_error(
-                                ProviderEventDetails(
-                                    message="Configuration stream authorization failed",
-                                    error_code=ErrorCode.PROVIDER_FATAL,
-                                )
-                            )
-                    else:
-                        self._clear_cache()
-                    self._log_error("[Flagship] Configuration stream authorization failed")
+                    self._clear_cache()
+                    self._stream_interrupted("Configuration stream authorization failed")
             except Exception:
                 if not stop.is_set() and epoch == self._epoch:
-                    if (self._local_evaluation or self._cache is not None) and not self._stale:
-                        self._stale = True
-                        self.emit_provider_stale(ProviderEventDetails(message="Configuration stream interrupted"))
-                    self._log_error("[Flagship] Configuration stream interrupted")
+                    self._stream_interrupted("Configuration stream interrupted")
             finally:
                 with self._lifecycle_lock:
                     if epoch == self._epoch:
                         self._active_stream = None
             if stop.is_set() or epoch != self._epoch:
                 return
-            if opened:
+            if opened_at is not None:
                 # A stream that was open and dropped is not a failure; failed reconnects are.
                 self._stream_failures = 0
+                if delivered or time.monotonic() - opened_at >= _STABLE_STREAM_SECONDS:
+                    delay = _RECONNECT_DELAY
             else:
                 self._stream_failed(epoch)
             if stop.wait(delay * (0.75 + random.random() * 0.5)):

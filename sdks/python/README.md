@@ -165,6 +165,7 @@ Notes:
 - Incompatible with `cache_ttl` (there is nothing to cache).
 - `account_id` is always required in local mode, including when `endpoint` is used.
 - With `endpoint`, the URL path must end in `/evaluate` so `/definitions` can be derived.
+- A definitions refresh that fails after the first load, including with `401`, `403` or `404`, keeps the last good definitions and reports `STALE`. The next successful refresh reports `READY`.
 - Local evaluations do **not** appear in server-side analytics.
 - A condition with boolean `case_sensitive: false` compares `equals`, `not_equals`, `contains`, `starts_with`, `ends_with`, `in`, `not_in`, `has` and `not_has` case-insensitively, but only between two strings; array operators decide this element by element. Other pairs are still converted to strings and compared without case folding, so `1` matches `"1"`, but `True` does not match `"TRUE"`. An absent field, or any value other than `False`, means case-sensitive.
 - The field lives on individual non-logical conditions, including those inside nested AND/OR `clauses`. Other conditions in the same rule are unaffected, a rule-level `case_sensitive` is ignored, and ordering operators and rollout bucketing never use it.
@@ -188,7 +189,7 @@ provider = FlagshipServerProvider(
 )
 ```
 
-Stream discovery requires app read permission; a custom HTTP-mode `endpoint` must end in `/evaluate`. The provider obtains a fresh ticket and refreshes unconditionally on reconnect. Call `shutdown()` (or `shutdown_async()`) to stop the background subscriber. Stream URLs contain sensitive tickets; do not log or share them.
+Stream discovery requires app read permission; a custom HTTP-mode `endpoint` must end in `/evaluate`. The provider obtains a fresh ticket and refreshes unconditionally on reconnect. With local evaluation, it keeps serving the last good definitions and reports `STALE` when the stream drops or is refused, until a refresh succeeds. Call `shutdown()` (or `shutdown_async()`) to stop the background subscriber. Stream URLs contain sensitive tickets; do not log or share them.
 
 ## Static-context provider
 
@@ -217,7 +218,7 @@ The OpenFeature Python SDK doesn't notify providers when the evaluation context 
 
 By default the provider streams changes. Set `stream_fallback="polling"` or a polling interval to poll while no stream is available. See [Change detection](#change-detection) for the options, for running without credentials, and for running behind a backend proxy.
 
-Change events forward `etag` and `lastModified` to the refresh request; other refreshes revalidate with the stored response `ETag`. When the refresh for a change event keeps failing with `5xx` or network errors, the provider stays `STALE`, keeps the event, and retries it with backoff until the server confirms that version or a newer event replaces it. `FlagshipServerProvider` with `configuration_events` does the same.
+Change events forward `etag` and `lastModified` to the refresh request; other refreshes revalidate with the stored response `ETag`. When the refresh for a change event keeps failing with `5xx` or network errors, the provider stays `STALE`, keeps the event, and retries it with backoff until the server confirms that version or a newer event replaces it. `FlagshipServerProvider` with `configuration_events` does the same. A response confirms an event when its `metadata.version` or its `ETag` matches the event's `etag`, or when it has no `metadata.version`.
 
 If your application has an inactive state, call `pause()` when it becomes inactive and `resume()` when it becomes active. Streams close after the inactivity delay (`inactivity_delay`, else the server's `inactivityDelaySec`, else 120 seconds); `resume()` then refetches unconditionally and reconnects. Without a stream, `resume()` revalidates the cache.
 
@@ -301,7 +302,7 @@ The provider logs once at `WARNING` when the fallback starts, naming the reason 
 
 Poll failures are handled as in the table above, except that `401` and `403` are fatal. An authenticated provider never polls the public endpoint.
 
-Without the fallback the provider only waits: it is `STALE` while a stream is down and sees nothing until streams return.
+Without the fallback the provider only waits: it is `STALE` while a stream is down, sees nothing until streams return, and reports `READY` once a stream is connected again.
 
 ### Polling instead of streams
 

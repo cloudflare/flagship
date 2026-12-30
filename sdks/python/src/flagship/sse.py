@@ -1,14 +1,19 @@
 import json
+import socket
 from collections.abc import Iterable, Iterator
 from datetime import datetime
 from urllib.parse import urljoin, urlparse
 
+import httpx
+from openfeature.exception import GeneralError
 
-class StreamAuthError(Exception):
+
+class StreamAuthError(GeneralError):
     """A request was rejected with ``401`` or ``403``."""
 
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
+        self.args = (message,)
         self.status = status
 
 
@@ -73,6 +78,40 @@ def last_modified(value: object) -> int | str | None:
             return None
         return value
     return None
+
+
+def confirms_version(hint: str, version: str | None, etag: str | None) -> bool:
+    """Whether a response to a request that carried an event's ``etag`` settles that event.
+
+    ``version`` is the response's ``metadata.version``. It is optional in OFREP, so a
+    response without one cannot be checked and is accepted. A server may also use its
+    HTTP ``ETag`` as the event's ``etag``.
+    """
+    wanted = _bare_etag(hint)
+    return not version or version == hint or version == wanted or (bool(etag) and _bare_etag(etag or "") == wanted)
+
+
+def _bare_etag(value: str) -> str:
+    return value.removeprefix("W/").strip('"')
+
+
+def close_stream(response: httpx.Response) -> None:
+    """Close a streaming response that another thread may be blocked reading.
+
+    Closing a socket does not wake a ``recv()`` that is already blocked on every
+    platform, but shutting the connection down does.
+    """
+    try:
+        sock = response.extensions["network_stream"].get_extra_info("socket")
+        if isinstance(sock, socket.socket):
+            # Not ``sock.shutdown()``: on a TLS socket that also drops the TLS state the reader is using.
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    except Exception:
+        pass
+    try:
+        response.close()
+    except Exception:
+        pass
 
 
 def parse_sse_lines(lines: Iterable[str]) -> Iterator[dict[str, object]]:

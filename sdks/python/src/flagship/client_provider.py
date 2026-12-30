@@ -44,7 +44,15 @@ from .client import (
 )
 from .context import normalize_context
 from .provider import _build_details
-from .sse import StreamAuthError, inactivity_delay, last_modified, parse_sse_lines, stream_urls
+from .sse import (
+    StreamAuthError,
+    close_stream,
+    confirms_version,
+    inactivity_delay,
+    last_modified,
+    parse_sse_lines,
+    stream_urls,
+)
 
 __all__ = ["ChangeDetection", "FlagshipClientProvider", "StreamFallback"]
 
@@ -59,6 +67,8 @@ _COALESCE_SECONDS = 0.05
 _HINT_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 16.0)
 _RECONNECT_DELAY = 0.5
 _MAX_RECONNECT_DELAY = 30.0
+# A stream must stay open this long, or deliver an event, before the reconnect delay starts over.
+_STABLE_STREAM_SECONDS = 10.0
 _JOIN_TIMEOUT = 5.0
 
 # Polling. Intervals below the minimum are raised to it.
@@ -257,6 +267,11 @@ class FlagshipClientProvider(AbstractProvider):
         # public-mode initialization that is being retried. The next success ends it.
         self._error = False
         self._no_public_flags = False
+        # The provider went stale because its stream is down. Unless polling stands in for the
+        # stream, only a reopened stream ends that: a successful refresh does not.
+        self._stream_down = False
+        # OpenFeature was told the provider is not ready, so the next successful load must say it is.
+        self._ready_due = False
         self._halted = False
         self._poll_failures = 0
         self._retry_at: float | None = None
@@ -330,6 +345,8 @@ class FlagshipClientProvider(AbstractProvider):
             self._fatal = False
             self._error = False
             self._lost_reason = None
+            self._stream_down = False
+            self._ready_due = False
             self._pending_hint = None
             self._set_status("none", False, _REASON_NOT_INITIALIZED)
 
@@ -527,10 +544,13 @@ class FlagshipClientProvider(AbstractProvider):
                 return
             resumed = self._lost_reason is not None
             self._lost_reason = None
+            recovered, self._stream_down = self._stream_down and self._pending_hint is None, False
             self._set_status("stream", False, None)
             wake = self._poll_wake
         if resumed:
             _logger.info("[Flagship] Real-time updates resumed.")
+        if recovered:
+            self._recover()
         wake.set()
 
     def _detach(self, session: "_StreamSession") -> None:
@@ -549,7 +569,10 @@ class FlagshipClientProvider(AbstractProvider):
             self._snapshot = None
             self._context = evaluation_context
             self._pending_hint = None
+            # Kept until a load succeeds: this one may fail and leave OpenFeature's state as it was.
+            self._ready_due = self._ready_due or self._stale or self._fatal or self._error
             self._stale = False
+            self._stream_down = False
             self._fatal = False
             self._error = False
             self._no_public_flags = False
@@ -565,6 +588,8 @@ class FlagshipClientProvider(AbstractProvider):
             result = self._fetch("discover")
         except Exception as error:
             self._log("[Flagship] Bulk evaluation failed during %s", "initialization" if initial else "identify")
+            if initial and epoch == self._epoch:
+                self._ready_due = True
             no_public_flags = isinstance(error, StreamAuthError) and error.status == 401 and self._public_route
             if isinstance(error, _BadRequestError) or not (self._public or no_public_flags):
                 raise
@@ -595,6 +620,14 @@ class FlagshipClientProvider(AbstractProvider):
             if epoch != self._epoch:
                 return
             self._snapshot = _snapshot(evaluation_context, result)
+            # After initialize(), the OpenFeature SDK reports READY itself.
+            ready_due, self._ready_due = self._ready_due and not initial, False
+        if ready_due:
+            # Before background work starts, so that nothing it reports is overridden.
+            self.emit_provider_ready(ProviderEventDetails())
+        with self._lock:
+            if epoch != self._epoch:
+                return
             stop = self._stop
             streaming = self._change_detection == "sse" and not self._public
             advertised = streaming and bool(stream_urls(result.event_streams, self._client.bulk_endpoint or ""))
@@ -757,7 +790,13 @@ class FlagshipClientProvider(AbstractProvider):
                 current = self._snapshot
                 pending = self._pending_hint
                 if pending is not None and (
-                    (hint is pending and pending.etag is None)
+                    (
+                        hint is pending
+                        and (
+                            pending.etag is None
+                            or (result is not None and confirms_version(pending.etag, result.version, result.etag))
+                        )
+                    )
                     or (current is not None and current.version == pending.etag)
                 ):
                     pending = self._pending_hint = None
@@ -836,6 +875,9 @@ class FlagshipClientProvider(AbstractProvider):
         """The public route answered 401 after a success: the flags are no longer public."""
         with self._lock:
             if self._no_public_flags:
+                # A wait set by an earlier 429 or 503 is over; keep polling at the slow interval.
+                self._poll_failures = 0
+                self._retry_at = None
                 return
             self._no_public_flags = True
             self._error = True
@@ -866,11 +908,24 @@ class FlagshipClientProvider(AbstractProvider):
         self._stale = True
         self.emit_provider_stale(ProviderEventDetails(message=message))
 
+    def _stream_interrupted(self) -> None:
+        """Go stale because the stream is down, unless polling keeps the cache current without it."""
+        with self._lock:
+            if self._lost_reason is not None and self._stream_fallback == "polling":
+                return
+            self._stream_down = True
+        self._mark_stale("Configuration stream interrupted")
+
     def _recover(self) -> None:
-        if not self._stale and not self._error:
-            return
-        self._stale = False
-        self._error = False
+        with self._lock:
+            if not self._stale and not self._error:
+                return
+            polled = self._lost_reason is not None and self._stream_fallback == "polling"
+            if self._stream_down and not polled:
+                return
+            self._stale = False
+            self._error = False
+            self._ready_due = False
         self.emit_provider_ready(ProviderEventDetails())
 
     def _fail(self, message: str) -> None:
@@ -909,7 +964,8 @@ class _StreamSession:
         self._descriptors: list[dict[str, object]] | None = descriptors
         self._lock = threading.Lock()
         self._responses: list[httpx.Response] = []
-        self._events: queue.Queue[object] = queue.Queue()
+        # Whether the last connection stayed open long enough, or delivered an event.
+        self._stable = False
         self._suspended = threading.Event()
         self._wake = threading.Event()
         self._retry_now = threading.Event()
@@ -961,8 +1017,9 @@ class _StreamSession:
             return True
         if outcome == "opened":
             # A stream that was open and dropped is not a failure; failed reconnects are.
-            self._delay = _RECONNECT_DELAY
             self._failures = 0
+            if self._stable:
+                self._delay = _RECONNECT_DELAY
         else:
             self._failures += 1
         if outcome == "unadvertised":
@@ -977,9 +1034,7 @@ class _StreamSession:
             provider._stream_lost(_REASON_STREAM_CAPACITY, self._epoch)
         elif self._failures >= _STREAM_FAILURES_BEFORE_FALLBACK:
             provider._stream_lost(_REASON_STREAM_UNAVAILABLE, self._epoch)
-        if not (provider._lost_reason is not None and provider._stream_fallback == "polling"):
-            # While the fallback polls, the cache stays current without the stream.
-            provider._mark_stale("Configuration stream interrupted")
+        provider._stream_interrupted()
         with self._lock:
             self._waiting = True
         try:
@@ -1035,19 +1090,24 @@ class _StreamSession:
         Returns ``"opened"`` when all of them connected, ``"rate_limited"`` when one
         was refused with ``429``, and ``"failed"`` otherwise.
         """
-        self._events = queue.Queue()
-        readers = [threading.Thread(target=self._read, args=(url,), daemon=True) for url in urls]
+        # Each connection attempt has its own queue, so a reader that outlives its attempt
+        # cannot end the next one.
+        events: queue.Queue[object] = queue.Queue()
+        readers = [threading.Thread(target=self._read, args=(url, events), daemon=True) for url in urls]
+        self._stable = False
+        opened_at: float | None = None
         for reader in readers:
             reader.start()
         opened = 0
         outcome = "failed"
         try:
-            while self._active():
+            # Checking for a pause here too means it doesn't depend on every reader noticing the close.
+            while self._active() and not self._suspended.is_set():
                 timeout = 0.5
                 if self._provider._pending_hint is not None:
                     timeout = min(timeout, max(0.0, self._retry_at - time.monotonic()))
                 try:
-                    item = self._events.get(timeout=timeout)
+                    item = events.get(timeout=timeout)
                 except queue.Empty:
                     if self._provider._pending_hint is not None and time.monotonic() >= self._retry_at:
                         self._refresh_pending()
@@ -1064,17 +1124,19 @@ class _StreamSession:
                         opened += 1
                         if opened == len(urls):
                             outcome = "opened"
+                            opened_at = time.monotonic()
                             self.connected = True
                             self._provider._stream_opened(self._epoch)
                     elif isinstance(item, _Hint):
                         if hint is None:
                             deadline = time.monotonic() + _COALESCE_SECONDS
                         hint = item
+                        self._stable = True
                     remaining = deadline - time.monotonic()
                     if hint is None or remaining <= 0:
                         break
                     try:
-                        item = self._events.get(timeout=remaining)
+                        item = events.get(timeout=remaining)
                     except queue.Empty:
                         break
                 if hint is not None:
@@ -1090,6 +1152,8 @@ class _StreamSession:
                     return outcome
             return outcome
         finally:
+            if opened_at is not None and time.monotonic() - opened_at >= _STABLE_STREAM_SECONDS:
+                self._stable = True
             self.connected = False
             self._close_responses()
             for reader in readers:
@@ -1117,7 +1181,7 @@ class _StreamSession:
             return
         self._retry_at = time.monotonic() + _HINT_RETRY_DELAYS[min(attempt, len(_HINT_RETRY_DELAYS) - 1)]
 
-    def _read(self, url: str) -> None:
+    def _read(self, url: str, events: "queue.Queue[object]") -> None:
         client = self._provider._client
         timeout = httpx.Timeout(None, connect=client.timeout if client.timeout > 0 else _DEFAULT_TIMEOUT)
         status: int | None = None
@@ -1135,10 +1199,10 @@ class _StreamSession:
                     # The session was closed or suspended while this connection was being
                     # made, after the open ones were closed. Leaving closes this one too.
                     return
-                self._events.put(_OPENED)
+                events.put(_OPENED)
                 for message in parse_sse_lines(response.iter_lines()):
                     etag = message.get("etag")
-                    self._events.put(
+                    events.put(
                         _Hint(
                             etag=etag if isinstance(etag, str) else None,
                             last_modified=last_modified(message.get("lastModified")),
@@ -1148,16 +1212,13 @@ class _StreamSession:
             # Stream URLs carry credentials, so the error (which may include the URL) is not logged.
             pass
         finally:
-            self._events.put(_Closed(status))
+            events.put(_Closed(status))
 
     def _close_responses(self) -> None:
         with self._lock:
             responses, self._responses = self._responses, []
         for response in responses:
-            try:
-                response.close()
-            except Exception:
-                pass
+            close_stream(response)
 
 
 def _seconds(value: float) -> str:

@@ -115,6 +115,7 @@ class FlagshipClient:
         timeout: float = 5.0,
         retries: int = 1,
         retry_delay: float = 1.0,
+        _public: bool = False,
     ) -> None:
         static_headers = dict(headers or {})
         has_credentials = (
@@ -122,7 +123,10 @@ class FlagshipClient:
             or headers_factory is not None
             or any(name.lower() == "authorization" for name in static_headers)
         )
-        self.access: AccessMode = "proxied" if endpoint else "authenticated" if has_credentials else "public"
+        # ``_public`` is set by FlagshipClientProvider(public=True) and overrides the rules above.
+        self.access: AccessMode = (
+            "public" if _public else "proxied" if endpoint else "authenticated" if has_credentials else "public"
+        )
         public = self.access == "public"
         self.endpoint = _resolve_endpoint(
             app_id=app_id, account_id=account_id, endpoint=endpoint, base_url=base_url, public=public

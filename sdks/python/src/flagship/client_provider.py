@@ -155,6 +155,10 @@ class FlagshipClientProvider(AbstractProvider):
     - ``endpoint`` (ending in ``/evaluate``) or ``ofrep_base_url`` (any OFREP server, up
       to but not including ``/ofrep``): proxied. The URL is used as given and treated as
       authenticated, because a proxy behind it may add credentials.
+    - ``public=True``: public, whichever of these is configured. Set it when ``endpoint``
+      or ``ofrep_base_url`` is a public URL. The URL is used as given, no ``Authorization``
+      header is sent, no event stream is requested, and a ``401`` is not fatal. With
+      ``app_id`` + ``account_id`` the public routes are used even if credentials are set.
 
     Change detection (``change_detection``):
 
@@ -186,6 +190,7 @@ class FlagshipClientProvider(AbstractProvider):
         account_id: str | None = None,
         endpoint: str | None = None,
         ofrep_base_url: str | None = None,
+        public: bool = False,
         base_url: str = FLAGSHIP_DEFAULT_BASE_URL,
         auth_token: str | None = None,
         headers: Mapping[str, str] | None = None,
@@ -224,6 +229,7 @@ class FlagshipClientProvider(AbstractProvider):
             timeout=timeout,
             retries=retries,
             retry_delay=retry_delay,
+            _public=public,
         )
         if not self._client.bulk_endpoint:
             raise ValueError('Flagship: the static-context provider requires an endpoint ending in "/evaluate"')
@@ -299,10 +305,16 @@ class FlagshipClientProvider(AbstractProvider):
                 if self._polls_by_default()
                 else "not refreshing in the background"
             )
+            cause, remedy = "No credentials configured", "Pass auth_token"
+            if public:
+                cause, remedy = "Public access selected", "Remove public=True and pass auth_token"
+                if auth_token or any(name.lower() == "authorization" for name in headers or {}):
+                    _logger.warning("[Flagship] Credentials are not sent with public=True")
             _logger.info(
-                "[Flagship] No credentials configured: evaluating public flags only, and %s. "
-                "Pass auth_token to evaluate every flag and stream changes.",
+                "[Flagship] %s: evaluating public flags only, and %s. %s to evaluate every flag and stream changes.",
+                cause,
                 refresh,
+                remedy,
             )
 
     @property

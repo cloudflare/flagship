@@ -24,7 +24,7 @@ class ChangeDetectionStatus:
     """How a provider currently learns that flags changed.
 
     ``access`` is fixed at construction: ``"authenticated"`` (every flag), ``"public"``
-    (no credentials, public flags only) or ``"proxied"`` (a custom URL, treated as
+    (no credentials sent, public flags only) or ``"proxied"`` (a custom URL, treated as
     authenticated). ``mode`` is ``"stream"``, ``"polling"`` or ``"none"``. ``fallback``
     is true while polling stands in for a stream, with ``reason`` saying why. ``since``
     is when ``mode``, ``fallback`` or ``reason`` last changed (UTC).

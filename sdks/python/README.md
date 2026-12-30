@@ -238,6 +238,7 @@ The provider picks its access mode once, at construction. It decides which endpo
 | --- | --- | --- |
 | `app_id` + `account_id` with credentials: `auth_token`, an `Authorization` entry in `headers`, or a `headers_factory` | `authenticated` | Every flag |
 | `app_id` + `account_id` with none of those | `public` | Only flags marked public, through the app's public routes, with no `Authorization` header |
+| `public=True` on `FlagshipClientProvider` | `public` | Only public flags. Overrides the other rows. The URL is used as given, or the public routes with `app_id` + `account_id`, with no `Authorization` header |
 | `ofrep_base_url` or `endpoint`, with or without credentials | `proxied` | Whatever the URL serves. The URL is used as given and treated as authenticated, because a proxy behind it may add credentials the SDK can't see |
 
 A `headers_factory` counts as credentials without being called. `base_url` only changes the host: with `app_id` + `account_id` the rules above still apply.
@@ -252,6 +253,7 @@ Every option means the same in every access mode, and no combination is rejected
 
 | Option | Values | Default | Meaning |
 | --- | --- | --- | --- |
+| `public` | `True`, `False` | `False` | Selects public access for any URL. See [Public URLs](#public-urls). |
 | `change_detection` | `"sse"`, `"polling"`, `"none"` | `"sse"` | `"sse"`: use streams, and the stream fallback while there is no working stream. `"polling"`: poll every `poll_interval`, never open a stream. `"none"`: refresh only on `initialize()` and `identify()`. |
 | `poll_interval` | Seconds | `fallback_poll_interval` | Interval for `change_detection="polling"`. With `"sse"` it turns the fallback on, and is its interval when `fallback_poll_interval` is unset. |
 | `stream_fallback` | `"polling"`, `"none"` | `"polling"` when either interval is set, otherwise `"none"` | What an `"sse"` provider does while it has no working stream: poll, or wait. |
@@ -284,6 +286,14 @@ No token. There is no stream to open, so polling is the only way to see changes:
 Nothing is fatal in public mode. Because `initialize()` raises for an app with no public flags, `api.set_provider_and_wait()` raises too; use `api.set_provider()` if your application should start anyway.
 
 Public requests are rate limited per IP address, so everything behind one NAT or proxy shares a limit. Keep the interval at 30 seconds or more for anything with many instances.
+
+### Public URLs
+
+```python
+FlagshipClientProvider(ofrep_base_url="https://flags.example.com/public", public=True, stream_fallback="polling")
+```
+
+Set `public=True` when `ofrep_base_url` or `endpoint` is a public URL, such as a public route on your own domain. The provider can't tell one from a proxy that adds credentials. It uses the URL as given and behaves as in [No credentials](#no-credentials): it doesn't request a stream, a `401` clears the cache without being fatal, and the default interval is 30 seconds. `auth_token` and any `Authorization` header, including one from a `headers_factory`, are not sent. Other headers are.
 
 ### With credentials: optional fallback while streams are unavailable
 
@@ -352,7 +362,7 @@ async def flagship(request):
 app = Starlette(routes=[Route("/api/flagship/ofrep/v1/{path:path}", flagship, methods=["POST"])])
 ```
 
-The provider can't see whether the proxy adds credentials, so an explicit URL always behaves as authenticated: it asks for streams, connects straight to the stream URL (the proxy isn't in that path), refetches through the proxy when notified, and, with the fallback on, polls the same URL every `fallback_poll_interval` (60 seconds) while there is no working stream.
+The provider can't see whether the proxy adds credentials, so an explicit URL behaves as authenticated unless you set [`public=True`](#public-urls): it asks for streams, connects straight to the stream URL (the proxy isn't in that path), refetches through the proxy when notified, and, with the fallback on, polls the same URL every `fallback_poll_interval` (60 seconds) while there is no working stream.
 
 | The proxy must | Otherwise |
 | --- | --- |
@@ -364,7 +374,7 @@ The provider can't see whether the proxy adds credentials, so an explicit URL al
 | Not cache responses that contain `eventStreams` (they carry a short-lived token) | Clients get expired stream URLs |
 | Keep the token server-side, and authorize the caller before forwarding | Anyone who can reach the proxy can evaluate every flag |
 
-If no response from the URL advertises a stream, the provider logs once at `WARNING` (*"The response from ofrep_base_url advertised no event stream, so changes are polled every 60 s. If this is a proxy, forward the Flagship-Event-Stream and Origin headers and return the body unchanged."*, or *"changes are not picked up"* without the fallback). That is also what happens when the URL is an app's public base URL (`.../apps/{app_id}/public`): correct, but polled every 60 seconds rather than the 30 second public default; set `fallback_poll_interval` to change it. There, as in public mode, a `401` means the app has no public flags: it is not fatal and the provider keeps polling. A proxied provider never logs the public-mode message.
+If no response from the URL advertises a stream, the provider logs once at `WARNING` (*"The response from ofrep_base_url advertised no event stream, so changes are polled every 60 s. If this is a proxy, forward the Flagship-Event-Stream and Origin headers and return the body unchanged."*, or *"changes are not picked up"* without the fallback). That is also what happens when the URL is an app's public base URL (`.../apps/{app_id}/public`): set [`public=True`](#public-urls) for it instead. Even without that option, a `401` from a URL with that path means the app has no public flags: it is not fatal and the provider keeps polling. A proxied provider never logs the public-mode message.
 
 ### What each setup sees
 

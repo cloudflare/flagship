@@ -1696,6 +1696,65 @@ def test_public_base_url_without_public_flags_at_initialize_is_not_fatal() -> No
         provider.shutdown()
 
 
+PUBLIC_URL = "https://flags.example.com/open"
+
+
+@pytest.mark.parametrize(
+    ("options", "url"),
+    [
+        ({"ofrep_base_url": PUBLIC_URL}, f"{PUBLIC_URL}/ofrep/v1/evaluate/flags"),
+        ({"endpoint": f"{PUBLIC_URL}/evaluate"}, f"{PUBLIC_URL}/ofrep/v1/evaluate/flags"),
+        ({"app_id": "app", "account_id": "acct", "base_url": BASE}, PUBLIC_BULK),
+    ],
+    ids=["ofrep_base_url", "endpoint", "app_id"],
+)
+@respx.mock
+def test_public_option_uses_public_access_with_any_url(
+    options: dict[str, Any], url: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    answers = iter([bulk([flag("f", True)], streams=STREAMS), httpx.Response(401), bulk([flag("f", True)])])
+    route = respx.post(url).mock(side_effect=lambda _request: next(answers))
+    stream = respx.get(f"{STREAM}?ticket=t").mock(side_effect=lambda _request: open_stream())
+    provider = FlagshipClientProvider(
+        public=True,
+        auth_token="token",
+        headers={"Authorization": "Bearer token", "X-App": "demo"},
+        headers_factory=lambda: {"authorization": "Bearer token"},
+        retries=0,
+        stream_fallback="polling",
+        **options,
+    )
+    clock = Clock(provider)
+    seen = record(provider)
+    try:
+        provider.initialize(EvaluationContext())
+        status = provider.change_detection
+        assert (status.access, status.mode, status.reason) == ("public", "polling", "no credentials")
+        assert provider.resolve_boolean_details("f", False).value is True
+        wait_for(lambda: bool(clock.timed))
+        assert 27.0 <= clock.timed[0] <= 33.0
+
+        clock.tick()
+        wait_for(lambda: kinds(seen) == [ERROR])
+        assert seen[0][1].error_code == ErrorCode.GENERAL
+        with pytest.raises(FlagNotFoundError):
+            provider.resolve_boolean_details("f", False)
+
+        clock.tick()
+        wait_for(lambda: READY in kinds(seen))
+        assert provider.resolve_boolean_details("f", False).value is True
+
+        assert stream.call_count == 0 and route.call_count == 3
+        for call in route.calls:
+            assert "authorization" not in call.request.headers
+            assert "flagship-event-stream" not in call.request.headers
+            assert call.request.headers["x-app"] == "demo"
+    finally:
+        provider.shutdown()
+    assert len(messages(caplog, logging.INFO, "Public access selected")) == 1
+    assert len(messages(caplog, logging.WARNING, "Credentials are not sent")) == 1
+
+
 @respx.mock
 def test_a_proxy_that_answers_401_is_still_fatal() -> None:
     responses = iter([bulk([flag("f", True)]), httpx.Response(401)])

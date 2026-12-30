@@ -80,15 +80,37 @@ def last_modified(value: object) -> int | str | None:
     return None
 
 
-def confirms_version(hint: str, version: str | None, etag: str | None) -> bool:
-    """Whether a response to a request that carried an event's ``etag`` settles that event.
+def settles_change(
+    pending_configuration_version: str,
+    configuration_version: str | None,
+    response_etag: str | None,
+    applied_configuration_version: str | None = None,
+) -> bool:
+    """Whether a successful response to a request for an announced change settles that change.
 
-    ``version`` is the response's ``metadata.version``. It is optional in OFREP, so a
-    response without one cannot be checked and is accepted. A server may also use its
-    HTTP ``ETag`` as the event's ``etag``.
+    Three identifiers are involved, and all are opaque:
+
+    - ``pending_configuration_version``: the ``etag`` of the change event, which the request
+      carried as ``flagConfigEtag``. It names the configuration that was announced.
+    - ``configuration_version``: the response's ``metadata.version``. It names the configuration
+      that was served, and ``applied_configuration_version`` the one that was in use when the
+      event arrived.
+    - ``response_etag``: the response's HTTP ``ETag``. It validates this response in
+      ``If-None-Match``. A generic OFREP server may also use it as the event's ``etag``.
+
+    A response settles the change when it serves the announced version, or a version other than
+    the one in use before: a newer change can replace the announced one before it is fetched.
+    A response that still serves the version in use can come from a cache that is behind.
+    ``metadata.version`` is optional in OFREP, so a response without one is accepted.
     """
-    wanted = _bare_etag(hint)
-    return not version or version == hint or version == wanted or (bool(etag) and _bare_etag(etag or "") == wanted)
+    if not configuration_version:
+        return True
+    wanted = _bare_etag(pending_configuration_version)
+    if configuration_version in (pending_configuration_version, wanted):
+        return True
+    if response_etag and _bare_etag(response_etag) == wanted:
+        return True
+    return applied_configuration_version is not None and configuration_version != applied_configuration_version
 
 
 def _bare_etag(value: str) -> str:

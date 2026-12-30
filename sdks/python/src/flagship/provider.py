@@ -34,7 +34,7 @@ from ._metadata import to_flag_metadata
 from ._types import ChangeDetectionMode, ChangeDetectionStatus, FlagshipEvaluationResponse
 from .client import FLAGSHIP_DEFAULT_BASE_URL, FlagshipClient, _BadRequestError, resolve_definitions_endpoint
 from .context import normalize_context
-from .sse import StreamAuthError, close_stream, confirms_version, parse_sse_lines, stream_url
+from .sse import StreamAuthError, close_stream, parse_sse_lines, settles_change, stream_url
 
 __all__ = ["FlagshipServerProvider"]
 
@@ -166,6 +166,8 @@ class FlagshipServerProvider(AbstractProvider):
             TTLCache(maxsize=cache_max_size, ttl=cache_ttl) if cache_ttl is not None and cache_ttl > 0 else None
         )
         self._cache_lock = threading.Lock()
+        # Counts invalidations. An evaluation requested before one is not cached after it.
+        self._cache_generation = 0
 
         # Local-evaluation lifecycle state.
         # Snapshot is an immutable (etag, flags) tuple swapped atomically under the GIL.
@@ -175,12 +177,14 @@ class FlagshipServerProvider(AbstractProvider):
         self._event_thread: threading.Thread | None = None
         self._active_stream: httpx.Response | None = None
         self._refresh_lock = threading.RLock()
-        self._remote_version: str | None = None
-        self._local_version: str | None = None
+        self._remote_configuration_version: str | None = None
+        self._local_configuration_version: str | None = None
         # Version announced by an event that has not been applied yet. When every attempt
         # fails with 5xx or network errors it is kept until a hinted refetch is answered
         # or a newer event replaces it; unhinted refreshes are skipped meanwhile.
-        self._pending_hint: str | None = None
+        self._pending_configuration_version: str | None = None
+        # The configuration version in use when that event arrived.
+        self._superseded_configuration_version: str | None = None
         self._pending_thread: threading.Thread | None = None
         self._refresh_answered = True
         # Generation counter: bumped on every initialize() and shutdown() so
@@ -289,6 +293,7 @@ class FlagshipServerProvider(AbstractProvider):
                 "Flagship: local evaluation needs credentials, because flag definitions have no public route. "
                 "Pass auth_token, or turn local_evaluation off to evaluate public flags over HTTP."
             )
+        self._client._reopen()
         if not self._local_evaluation and not self._configuration_events:
             return
 
@@ -300,9 +305,9 @@ class FlagshipServerProvider(AbstractProvider):
             epoch = self._epoch
             self._snapshot = None
             self._stale = False
-            self._remote_version = None
-            self._local_version = None
-            self._pending_hint = None
+            self._remote_configuration_version = None
+            self._local_configuration_version = None
+            self._pending_configuration_version = None
             self._stream_failures = 0
             self._set_status("none", False, self._idle_reason())
             self._stop_event.set()
@@ -357,6 +362,8 @@ class FlagshipServerProvider(AbstractProvider):
     async def shutdown_async(self) -> None:
         self._shutdown_local()
         self._clear_cache()
+        # Definitions and event streams use the synchronous transport.
+        self._client.close()
         await self._client.aclose()
 
     def _shutdown_local(self) -> None:
@@ -368,7 +375,7 @@ class FlagshipServerProvider(AbstractProvider):
             self._epoch += 1
             self._snapshot = None
             self._stale = False
-            self._pending_hint = None
+            self._pending_configuration_version = None
             self._stream_failures = 0
             self._set_status("none", False, self._idle_reason())
             self._stop_event.set()
@@ -479,8 +486,9 @@ class FlagshipServerProvider(AbstractProvider):
 
         self._log_debug("[Flagship] Evaluating flag %r", flag_key)
         key = self._cache_key(flag_type, flag_key, evaluation_context)
+        generation = 0
         if key is not None:
-            cached = self._cache_get(key)
+            cached, generation = self._cache_get(key)
             if cached is not None:
                 return cached
         result = self._client.evaluate(flag_key, evaluation_context)
@@ -493,7 +501,7 @@ class FlagshipServerProvider(AbstractProvider):
             details.variant,
         )
         if key is not None and result.reason != "DISABLED":
-            self._cache_store(key, details)
+            self._cache_store(key, details, generation)
         return details
 
     async def _resolve_async(
@@ -509,8 +517,9 @@ class FlagshipServerProvider(AbstractProvider):
 
         self._log_debug("[Flagship] Evaluating flag %r", flag_key)
         key = self._cache_key(flag_type, flag_key, evaluation_context)
+        generation = 0
         if key is not None:
-            cached = self._cache_get(key)
+            cached, generation = self._cache_get(key)
             if cached is not None:
                 return cached
         result = await self._client.evaluate_async(flag_key, evaluation_context)
@@ -523,7 +532,7 @@ class FlagshipServerProvider(AbstractProvider):
             details.variant,
         )
         if key is not None and result.reason != "DISABLED":
-            self._cache_store(key, details)
+            self._cache_store(key, details, generation)
         return details
 
     def _resolve_local(
@@ -588,7 +597,7 @@ class FlagshipServerProvider(AbstractProvider):
             if epoch != self._epoch:
                 return
             with self._refresh_lock:
-                if self._pending_hint is not None:
+                if self._pending_configuration_version is not None:
                     # An unhinted answer could predate the announced change and would end the
                     # stale state early; the hinted attempts refresh the snapshot instead.
                     continue
@@ -625,11 +634,13 @@ class FlagshipServerProvider(AbstractProvider):
 
                 flags, new_etag, served_version, _ = result
                 version = served_version or new_etag.strip('"')
-                confirmed = not expected_version or confirms_version(expected_version, served_version, new_etag)
+                confirmed = not expected_version or settles_change(
+                    expected_version, served_version, new_etag, self._superseded_configuration_version
+                )
                 previous_flags = self._snapshot[1] if self._snapshot is not None else {}
-                previous_version = self._local_version
+                previous_version = self._local_configuration_version
                 self._snapshot = (new_etag, flags)
-                self._local_version = version
+                self._local_configuration_version = version
                 if not new_etag:
                     self._log_debug(
                         "[Flagship] Definitions response had no ETag; conditional refresh (304) is unavailable"
@@ -644,8 +655,7 @@ class FlagshipServerProvider(AbstractProvider):
                     )
                     self.emit_provider_configuration_changed(ProviderEventDetails(flags_changed=changed or None))
                 if not confirmed:
-                    # The served version may be older or newer than the announced one. It is
-                    # what the server has now, so it is in use while the event stays pending.
+                    # Still the version in use before the event, probably from a cache that is behind.
                     raise _NotPropagatedError("Configuration version has not propagated")
                 return True
             except Exception as error:
@@ -673,21 +683,17 @@ class FlagshipServerProvider(AbstractProvider):
                 version, _ = self._client.fetch_bulk_version(expected_version)
                 if epoch != self._epoch:
                     return False
-                if expected_version and version != expected_version:
-                    if version != self._remote_version:
-                        # Not the announced version, but not the one the cache was filled from either.
-                        self._clear_cache()
-                        self._remote_version = version
-                        if notification:
-                            self.emit_provider_configuration_changed(ProviderEventDetails())
+                if expected_version and not settles_change(
+                    expected_version, version, None, self._superseded_configuration_version
+                ):
                     raise _NotPropagatedError("Configuration version has not propagated")
                 self._clear_cache()
                 if self._stale:
                     self._stale = False
                     self.emit_provider_ready(ProviderEventDetails())
-                if notification and version != self._remote_version:
+                if notification and version != self._remote_configuration_version:
                     self.emit_provider_configuration_changed(ProviderEventDetails())
-                self._remote_version = version
+                self._remote_configuration_version = version
                 return True
             except StreamAuthError:
                 raise
@@ -718,26 +724,29 @@ class FlagshipServerProvider(AbstractProvider):
         When every attempt for a hinted version fails without an answer (5xx after the
         client's retries, or a network error), the hint is kept rather than dropped: the
         provider stays stale, cached evaluations are discarded, and a background retry
-        keeps asking for that version until the server confirms it or a newer event
+        keeps asking for that version until the server answers or a newer event
         replaces it. The stream stays open so that newer event can arrive.
         """
         with self._refresh_lock:
             # A newer event supersedes one that is still waiting.
-            self._pending_hint = hint
+            self._pending_configuration_version = hint
+            self._superseded_configuration_version = (
+                self._local_configuration_version if self._local_evaluation else self._remote_configuration_version
+            )
         try:
             confirmed = self._refresh_for_event(epoch, stop, hint, True)
         except StreamAuthError:
             # Nothing retries this hint, and while one is set the refresh timer stands
             # still. The reconnect catches up on the change instead.
             with self._refresh_lock:
-                if self._pending_hint == hint:
-                    self._pending_hint = None
+                if self._pending_configuration_version == hint:
+                    self._pending_configuration_version = None
             raise
         with self._refresh_lock:
-            if self._pending_hint != hint or hint is None:
+            if self._pending_configuration_version != hint or hint is None:
                 return confirmed
             if confirmed or self._refresh_answered or stop.is_set() or epoch != self._epoch:
-                self._pending_hint = None
+                self._pending_configuration_version = None
                 return confirmed
             self._hold_pending(epoch, stop, hint)
         return True
@@ -769,7 +778,7 @@ class FlagshipServerProvider(AbstractProvider):
                     done = self._retry_pending(epoch)
                 except StreamAuthError:
                     # Credentials were rejected; the event loop reports that on its next request.
-                    self._pending_hint = None
+                    self._pending_configuration_version = None
                     self._clear_cache()
                     done = True
                 if done:
@@ -783,16 +792,16 @@ class FlagshipServerProvider(AbstractProvider):
 
         Caller holds ``_refresh_lock``.
         """
-        hint = self._pending_hint
+        hint = self._pending_configuration_version
         if hint is None:
             return True
         if self._refresh_once(epoch, hint, True):
-            self._pending_hint = None
+            self._pending_configuration_version = None
             return True
         if not self._refresh_answered:
             return False
-        # The server answered with another version: accept what it serves now.
-        self._pending_hint = None
+        # The server still answers with the version in use before the event: accept that.
+        self._pending_configuration_version = None
         self._refresh_once(epoch, None, True)
         return True
 
@@ -813,7 +822,7 @@ class FlagshipServerProvider(AbstractProvider):
                     version, descriptors = self._client.fetch_bulk_version(request_event_stream=True)
                     base = self._client.bulk_endpoint or ""
                     if not connected:
-                        self._remote_version = version
+                        self._remote_configuration_version = version
                 address = stream_url(descriptors, base)
                 if address is None:
                     raise GeneralError("Configuration stream not available")
@@ -834,7 +843,7 @@ class FlagshipServerProvider(AbstractProvider):
                     with self._refresh_lock:
                         # The catch-up is unhinted, so with a hint pending it is replaced
                         # by a hinted attempt; the background retry continues if that fails.
-                        caught_up = self._pending_hint is not None
+                        caught_up = self._pending_configuration_version is not None
                         if caught_up:
                             self._retry_pending(epoch)
                     if not caught_up and not self._refresh_for_event(
@@ -890,22 +899,25 @@ class FlagshipServerProvider(AbstractProvider):
         serialized = json.dumps(context, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return (flag_key, flag_type, serialized)
 
-    def _cache_get(self, key: Hashable) -> FlagResolutionDetails[Any] | None:
+    def _cache_get(self, key: Hashable) -> tuple[FlagResolutionDetails[Any] | None, int]:
+        """The cached details, if any, and the cache generation to pass to :meth:`_cache_store`."""
         assert self._cache is not None
         with self._cache_lock:
             cached = self._cache.get(key)
-        if cached is None:
-            return None
-        return replace(cached, reason=Reason.CACHED)
+            generation = self._cache_generation
+        return (None if cached is None else replace(cached, reason=Reason.CACHED)), generation
 
-    def _cache_store(self, key: Hashable, details: FlagResolutionDetails[Any]) -> None:
+    def _cache_store(self, key: Hashable, details: FlagResolutionDetails[Any], generation: int) -> None:
+        """Cache ``details`` unless the cache was invalidated since the lookup that returned ``generation``."""
         assert self._cache is not None
         with self._cache_lock:
-            self._cache[key] = details
+            if generation == self._cache_generation:
+                self._cache[key] = details
 
     def _clear_cache(self) -> None:
         if self._cache is not None:
             with self._cache_lock:
+                self._cache_generation += 1
                 self._cache.clear()
 
     def _log_debug(self, msg: str, *args: Any) -> None:

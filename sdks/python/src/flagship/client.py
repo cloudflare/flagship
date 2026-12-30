@@ -58,8 +58,9 @@ class ServiceUnavailableError(RetryAfterError):
 class BulkEvaluation:
     """A successful OFREP bulk evaluation.
 
-    ``etag`` is the HTTP response validator for this context's results;
-    ``version`` is the app-wide configuration version from ``metadata``.
+    ``etag`` is the HTTP ``ETag`` of this response, sent back as ``If-None-Match``;
+    ``version`` is the configuration version from ``metadata.version``. They identify
+    different things and are never compared with each other.
     """
 
     flags: dict[str, dict[str, Any]]
@@ -167,6 +168,13 @@ class FlagshipClient:
 
     async def aclose(self) -> None:
         await self._async_client.aclose()
+
+    def _reopen(self) -> None:
+        """Replace closed HTTP clients, so that a provider can be initialized again after a shutdown."""
+        if self._sync_client.is_closed:
+            self._sync_client = httpx.Client(timeout=self.timeout)
+        if self._async_client.is_closed:
+            self._async_client = httpx.AsyncClient(timeout=self.timeout)
 
     def evaluate(self, flag_key: str, context: EvaluationContext | None = None) -> FlagshipEvaluationResponse:
         """Evaluate a flag synchronously.

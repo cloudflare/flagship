@@ -296,11 +296,11 @@ def test_local_provider_newer_event_supersedes_a_pending_hint() -> None:
     try:
         provider.initialize(EvaluationContext())
         wait_for(lambda: requested.count(V2) >= 14)
-        assert provider._pending_hint == V2
+        assert provider._pending_configuration_version == V2
         source.release.set()
         wait_for(lambda: CHANGED in seen)
         assert provider.resolve_string_details("f", "").value == V3
-        assert provider._pending_hint is None
+        assert provider._pending_configuration_version is None
         superseded = requested.count(V2)
         time.sleep(0.2)
         assert requested.count(V2) == superseded
@@ -400,7 +400,7 @@ async def test_remote_provider_drops_cached_values_and_retries_the_hint_for_sync
         wait_for(lambda: CHANGED in seen)
         assert seen.index(READY) < seen.index(CHANGED)
         assert seen.count(CHANGED) == 1
-        assert provider._pending_hint is None
+        assert provider._pending_configuration_version is None
         settled = len(hinted)
         time.sleep(0.2)
         assert len(hinted) == settled

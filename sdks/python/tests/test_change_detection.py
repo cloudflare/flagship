@@ -1729,13 +1729,18 @@ def test_change_detection_status_follows_the_provider_lifecycle() -> None:
         status = provider.change_detection
         return (status.mode, status.fallback, status.reason)
 
-    # A failed initialize with credentials leaves nothing running.
+    # A failed initialize leaves nothing running without polling, and polls with it.
     route = respx.post(AUTH_BULK).mock(return_value=httpx.Response(503))
+    waiting = auth_provider(stream_fallback="none")
+    with pytest.raises(GeneralError):
+        waiting.initialize(EvaluationContext())
+    assert reported(waiting) == ("none", False, "not initialized")
+    waiting.shutdown()
     provider = auth_provider()
     Clock(provider)
     with pytest.raises(GeneralError):
         provider.initialize(EvaluationContext())
-    assert reported(provider) == ("none", False, "not initialized")
+    assert reported(provider) == ("polling", True, "evaluation failed")
 
     # Streams are in use from the moment a response advertises them.
     route.mock(return_value=bulk([flag("f", True)], streams=STREAMS))

@@ -218,11 +218,13 @@ The OpenFeature Python SDK doesn't notify providers when the evaluation context 
 
 By default the provider streams changes. Set `stream_fallback="polling"` or a polling interval to poll while no stream is available. See [Change detection](#change-detection) for the options, for running without credentials, and for running behind a backend proxy.
 
-Change events forward `etag` and `lastModified` to the refresh request; other refreshes revalidate with the stored response `ETag`. When the refresh for a change event keeps failing with `5xx` or network errors, the provider stays `STALE`, keeps the event, and retries it with backoff until the server confirms that version or a newer event replaces it. `FlagshipServerProvider` with `configuration_events` does the same. A response confirms an event when its `metadata.version` or its `ETag` matches the event's `etag`, or when it has no `metadata.version`.
+Change events forward `etag` and `lastModified` to the refresh request; other refreshes revalidate with the stored response `ETag`. When the refresh for a change event keeps failing with `5xx` or network errors, the provider stays `STALE`, keeps the event, and retries it with backoff until the server answers or a newer event replaces it. `FlagshipServerProvider` with `configuration_events` does the same.
+
+A successful response settles an event when its `metadata.version` or its `ETag` matches the event's `etag`, when its `metadata.version` differs from the version that was in use when the event arrived, or when it has no `metadata.version`. A different version is enough because a newer change can replace the announced one before it is fetched, and Flagship answers such a request only with the announced version or a later one. A response that still has the version in use can come from a cache that is behind, so the provider asks a few more times and then accepts it.
 
 If your application has an inactive state, call `pause()` when it becomes inactive and `resume()` when it becomes active. Streams close after the inactivity delay (`inactivity_delay`, else the server's `inactivityDelaySec`, else 120 seconds); `resume()` then refetches unconditionally and reconnects. Without a stream, `resume()` revalidates the cache.
 
-To use any OFREP-compatible server, pass `ofrep_base_url` (the URL up to, but not including, `/ofrep`) and `headers` instead of `app_id` or `endpoint`. The default request timeout is 10 seconds. Call `shutdown()` to stop background threads.
+To use any OFREP-compatible server, pass `ofrep_base_url` (the URL up to, but not including, `/ofrep`) and `headers` instead of `app_id` or `endpoint`. The default request timeout is 10 seconds. Call `shutdown()` to stop background threads and close connections; `initialize()` starts the provider again.
 
 ## Change detection
 
@@ -300,7 +302,7 @@ The provider logs once at `WARNING` when the fallback starts, naming the reason 
 
 `fallback_poll_interval` sets the cadence of the fallback polls, not of every request. While streams are advertised but can't be reached, the provider also keeps retrying the connection with its own backoff (0.5 to 30 seconds), and each retry starts with an unconditional bulk request for a fresh stream URL. A poll that asks for streams is answered in full when the account has streams enabled, because the response carries a new stream URL; it is a `304` only when no stream is on offer, as in public mode or behind a proxy that drops the stream header. A change event the server couldn't confirm before streams went away is carried by the next polls until it is answered.
 
-Poll failures are handled as in the table above, except that `401` and `403` are fatal. An authenticated provider never polls the public endpoint.
+Poll failures are handled as in the table above, except that `401` and `403` are fatal. If `initialize()` or `identify()` fails for a reason that may pass, such as a `503` or a network error, it raises and the provider keeps polling: the first success makes it `READY` and connects the advertised streams. The same applies to `change_detection="polling"`; without polling, call `initialize()` or `identify()` again. An authenticated provider never polls the public endpoint.
 
 Without the fallback the provider only waits: it is `STALE` while a stream is down, sees nothing until streams return, and reports `READY` once a stream is connected again.
 

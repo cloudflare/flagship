@@ -8,7 +8,7 @@ import random
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -47,10 +47,10 @@ from .provider import _build_details
 from .sse import (
     StreamAuthError,
     close_stream,
-    confirms_version,
     inactivity_delay,
     last_modified,
     parse_sse_lines,
+    settles_change,
     stream_urls,
 )
 
@@ -93,6 +93,7 @@ _REASON_STREAM_CAPACITY = "stream capacity reached"
 _REASON_STREAM_UNAVAILABLE = "stream unavailable"
 _REASON_NOT_INITIALIZED = "not initialized"
 _REASON_AUTHORIZATION_FAILED = "authorization failed"
+_REASON_EVALUATION_FAILED = "evaluation failed"
 
 _NO_PUBLIC_FLAGS = (
     "This app has no public flags, or doesn't exist. Mark a flag public, check account_id and app_id, "
@@ -122,14 +123,21 @@ class _Closed:
 class _Snapshot:
     context_key: str
     flags: dict[str, dict[str, Any]]
-    etag: str | None
-    version: str | None
+    response_etag: str | None
+    """The HTTP ``ETag`` of the response, sent as ``If-None-Match``."""
+    configuration_version: str | None
+    """``metadata.version``: the configuration these flags were evaluated with."""
 
 
 @dataclass(frozen=True)
 class _Hint:
-    etag: str | None
+    """A change event that has not been settled yet."""
+
+    pending_configuration_version: str | None
+    """The event's ``etag``, sent as ``flagConfigEtag``: the configuration that was announced."""
     last_modified: int | str | None
+    superseded_configuration_version: str | None = None
+    """The configuration version in use when the event arrived."""
 
 
 class FlagshipClientProvider(AbstractProvider):
@@ -255,7 +263,7 @@ class FlagshipClientProvider(AbstractProvider):
         self._poll_wake = threading.Event()
         self._threads: list[threading.Thread] = []
         self._session: _StreamSession | None = None
-        # The newest change event whose version the server has not served yet. It is kept
+        # The newest change event that is not settled yet (see settles_change). It is kept
         # until a hinted refresh is answered, so an unconfirmed change is never dropped,
         # and while it is set an unhinted answer does not end the stale state.
         self._pending_hint: _Hint | None = None
@@ -263,8 +271,8 @@ class FlagshipClientProvider(AbstractProvider):
         self._blocked_until = 0.0
         self._stale = False
         self._fatal = False
-        # Non-fatal error state: no public flags, an invalid context, or a failed
-        # public-mode initialization that is being retried. The next success ends it.
+        # Non-fatal error state: no public flags, an invalid context, or a failed load
+        # that polling is retrying. The next success ends it.
         self._error = False
         self._no_public_flags = False
         # The provider went stale because its stream is down. Unless polling stands in for the
@@ -323,8 +331,9 @@ class FlagshipClientProvider(AbstractProvider):
 
         Uses ``context`` from the constructor when given, otherwise the context the
         OpenFeature SDK passes. Raises on failure, putting the provider in ``ERROR``.
-        Without credentials the error is never fatal and the provider keeps polling,
-        so a flag made public later is picked up without a restart.
+        A provider that polls, or falls back to polling, keeps trying after a failure that
+        may pass, and becomes ``READY`` on the first success. Without credentials that
+        includes a ``401``, so a flag made public later is picked up without a restart.
         """
         self._load(self._initial_context if self._initial_context is not None else evaluation_context, initial=True)
 
@@ -333,12 +342,15 @@ class FlagshipClientProvider(AbstractProvider):
 
         The request is unconditional, so the previous context's ``ETag`` never
         validates the new context's results. On failure the cache is cleared and
-        the exception propagates.
+        the exception propagates; a provider that polls retries as after
+        :meth:`initialize`.
         """
         self._load(evaluation_context, initial=False)
 
     def shutdown(self) -> None:
+        """Stop background work, clear the cache and close connections. ``initialize`` starts it again."""
         self._stop_background()
+        self._client.close()
         with self._lock:
             self._snapshot = None
             self._stale = False
@@ -372,13 +384,16 @@ class FlagshipClientProvider(AbstractProvider):
 
         Reconnects a stream closed for inactivity with an unconditional refresh.
         Without a stream, revalidates the cache with ``If-None-Match`` unless
-        ``change_detection`` is ``"none"``.
+        ``change_detection`` is ``"none"``. Sends nothing after the server rejected the
+        context (``400``), until :meth:`identify` supplies another.
         """
         with self._lock:
             if self._pause_timer is not None:
                 self._pause_timer.cancel()
                 self._pause_timer = None
             session = self._session
+            if self._halted:
+                return
         if session is not None:
             session.resume()
         elif self._change_detection != "none" and self._snapshot is not None and not self._fatal:
@@ -562,6 +577,7 @@ class FlagshipClientProvider(AbstractProvider):
 
     def _load(self, evaluation_context: EvaluationContext, *, initial: bool) -> None:
         self._stop_background()
+        self._client._reopen()
         with self._lock:
             self._epoch += 1
             epoch = self._epoch
@@ -591,10 +607,12 @@ class FlagshipClientProvider(AbstractProvider):
             if initial and epoch == self._epoch:
                 self._ready_due = True
             no_public_flags = isinstance(error, StreamAuthError) and error.status == 401 and self._public_route
-            if isinstance(error, _BadRequestError) or not (self._public or no_public_flags):
+            rejected = isinstance(error, StreamAuthError) and not no_public_flags
+            may_pass = not rejected and self._polls_by_default()
+            if isinstance(error, _BadRequestError) or not (self._public or no_public_flags or may_pass):
                 raise
-            # On the public routes nothing is fatal: keep polling so that marking a flag
-            # public, or the service coming back, is picked up without a restart.
+            # Polling picks up the service coming back without a restart. On the public routes
+            # nothing is fatal, so it also picks up a flag being made public.
             with self._lock:
                 if epoch != self._epoch:
                     raise
@@ -606,8 +624,8 @@ class FlagshipClientProvider(AbstractProvider):
                     self._note_failure(error)
                 self._set_running_status()
             if not self._public and self._change_detection == "sse":
-                # An explicit URL that points at the public routes: no stream is advertised there.
-                self._stream_lost(_REASON_NO_STREAM, epoch)
+                # The public routes advertise no stream. Otherwise the next success looks for one.
+                self._stream_lost(_REASON_NO_STREAM if no_public_flags else _REASON_EVALUATION_FAILED, epoch)
             with self._lock:
                 if epoch == self._epoch:
                     self._start_polling(epoch)
@@ -744,7 +762,7 @@ class FlagshipClientProvider(AbstractProvider):
         if wait > 0:
             raise RateLimitedError("Bulk evaluation is rate limited until the Retry-After time", wait)
         snapshot = self._snapshot
-        etag = snapshot.etag if snapshot is not None else None
+        etag = snapshot.response_etag if snapshot is not None else None
         session = self._session
         wants_stream = self._change_detection == "sse" and (session is None or not session.connected)
         try:
@@ -754,7 +772,7 @@ class FlagshipClientProvider(AbstractProvider):
                 return self._client.fetch_bulk(
                     self._context,
                     if_none_match=etag,
-                    flag_config_etag=hint.etag if hint else None,
+                    flag_config_etag=hint.pending_configuration_version if hint else None,
                     flag_config_last_modified=hint.last_modified if hint else None,
                 )
             return self._client.fetch_bulk(self._context, if_none_match=etag, request_event_stream=wants_stream)
@@ -793,11 +811,19 @@ class FlagshipClientProvider(AbstractProvider):
                     (
                         hint is pending
                         and (
-                            pending.etag is None
-                            or (result is not None and confirms_version(pending.etag, result.version, result.etag))
+                            pending.pending_configuration_version is None
+                            or (
+                                result is not None
+                                and settles_change(
+                                    pending.pending_configuration_version,
+                                    result.version,
+                                    result.etag,
+                                    pending.superseded_configuration_version,
+                                )
+                            )
                         )
                     )
-                    or (current is not None and current.version == pending.etag)
+                    or (current is not None and current.configuration_version == pending.pending_configuration_version)
                 ):
                     pending = self._pending_hint = None
                 self._poll_failures = 0
@@ -818,6 +844,11 @@ class FlagshipClientProvider(AbstractProvider):
     def _discovered(self, kind: str, result: BulkEvaluation, epoch: int) -> None:
         """Connect to streams advertised by a response received while there was none."""
         if not stream_urls(result.event_streams, self._client.bulk_endpoint or ""):
+            with self._lock:
+                if epoch == self._epoch and self._lost_reason == _REASON_EVALUATION_FAILED:
+                    # The load that failed can now tell why there is no stream.
+                    self._lost_reason = None
+                    self._stream_lost(_REASON_NO_STREAM, epoch)
             return
         with self._lock:
             if epoch != self._epoch:
@@ -896,7 +927,10 @@ class FlagshipClientProvider(AbstractProvider):
         old = previous.flags if previous is not None else {}
         changed = sorted(key for key in set(old) | set(current.flags) if old.get(key) != current.flags.get(key))
         version_changed = (
-            version and previous is not None and current.version is not None and current.version != previous.version
+            version
+            and previous is not None
+            and current.configuration_version is not None
+            and current.configuration_version != previous.configuration_version
         )
         if force or changed or version_changed:
             self.emit_provider_configuration_changed(ProviderEventDetails(flags_changed=changed or None))
@@ -1143,7 +1177,11 @@ class _StreamSession:
                     if not self._active():
                         return outcome
                     # A newer event replaces a hint that is still waiting to be confirmed.
-                    self._provider._pending_hint = hint
+                    applied = self._provider._snapshot
+                    self._provider._pending_hint = replace(
+                        hint,
+                        superseded_configuration_version=applied.configuration_version if applied else None,
+                    )
                     self._attempt = 0
                     self._refresh_pending()
                 if closed is not None:
@@ -1164,8 +1202,8 @@ class _StreamSession:
 
         A refresh the server did not answer (5xx after the client's retries, a network
         error, a rate limit) keeps the hint and is retried with capped backoff for as
-        long as the session lives. A refresh that was answered with another version is
-        retried a bounded number of times, then the answer is accepted.
+        long as the session lives. A refresh that was answered with the version already
+        in use is retried a bounded number of times, then the answer is accepted.
         """
         provider = self._provider
         hint = provider._pending_hint
@@ -1204,7 +1242,7 @@ class _StreamSession:
                     etag = message.get("etag")
                     events.put(
                         _Hint(
-                            etag=etag if isinstance(etag, str) else None,
+                            pending_configuration_version=etag if isinstance(etag, str) else None,
                             last_modified=last_modified(message.get("lastModified")),
                         )
                     )
@@ -1241,4 +1279,9 @@ def _context_key(context: EvaluationContext | None) -> str:
 
 
 def _snapshot(context: EvaluationContext, result: BulkEvaluation) -> _Snapshot:
-    return _Snapshot(context_key=_context_key(context), flags=result.flags, etag=result.etag, version=result.version)
+    return _Snapshot(
+        context_key=_context_key(context),
+        flags=result.flags,
+        response_etag=result.etag,
+        configuration_version=result.version,
+    )

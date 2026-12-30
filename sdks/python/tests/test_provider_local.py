@@ -10,6 +10,7 @@ import httpx
 import pytest
 import respx
 from openfeature.evaluation_context import EvaluationContext
+from openfeature.event import ProviderEvent
 from openfeature.exception import (
     FlagNotFoundError,
     GeneralError,
@@ -76,6 +77,7 @@ def _local_provider(**overrides: Any) -> FlagshipServerProvider:
     opts: dict[str, Any] = {
         "app_id": "app-1",
         "account_id": "acct-1",
+        "auth_token": "test-token",
         "local_evaluation": True,
         "refresh_interval": 60.0,  # long so tests control refresh timing
     }
@@ -111,7 +113,7 @@ def test_definitions_url_rejects_non_evaluate() -> None:
 @respx.mock
 def test_fetch_definitions_returns_flags_and_etag() -> None:
     respx.get(url__regex=DEFINITIONS_REGEX).mock(return_value=_defs_response(etag='"abc"'))
-    client = FlagshipClient(app_id="app-1", account_id="acct-1")
+    client = FlagshipClient(app_id="app-1", account_id="acct-1", auth_token="test-token")
     result = client.fetch_definitions()
     assert result is not None
     flags, etag = result
@@ -123,7 +125,7 @@ def test_fetch_definitions_returns_flags_and_etag() -> None:
 @respx.mock
 def test_fetch_definitions_sends_if_none_match_and_304() -> None:
     route = respx.get(url__regex=DEFINITIONS_REGEX).mock(return_value=httpx.Response(304))
-    client = FlagshipClient(app_id="app-1", account_id="acct-1")
+    client = FlagshipClient(app_id="app-1", account_id="acct-1", auth_token="test-token")
     result = client.fetch_definitions('"abc"')
     assert result is None
     assert route.calls[0].request.headers["if-none-match"] == '"abc"'
@@ -133,7 +135,7 @@ def test_fetch_definitions_sends_if_none_match_and_304() -> None:
 @respx.mock
 def test_fetch_definitions_rejects_malformed_payload() -> None:
     respx.get(url__regex=DEFINITIONS_REGEX).mock(return_value=httpx.Response(200, json={"notFlags": True}))
-    client = FlagshipClient(app_id="app-1", account_id="acct-1")
+    client = FlagshipClient(app_id="app-1", account_id="acct-1", auth_token="test-token")
     with pytest.raises(ParseError):
         client.fetch_definitions()
     client.close()
@@ -352,6 +354,8 @@ def test_refresh_200_swaps_snapshot() -> None:
         ]
     )
     provider = _local_provider(refresh_interval=0.05)
+    events: list[tuple[ProviderEvent, list[str] | None]] = []
+    provider.attach(lambda _provider, event, details: events.append((event, details.flags_changed)))
     provider.initialize(EvaluationContext())
 
     # Before refresh: rule-based, plan=pro → on; no plan → off
@@ -370,6 +374,8 @@ def test_refresh_200_swaps_snapshot() -> None:
     assert after.reason == Reason.STATIC
     assert after.variant == "on"
     provider.shutdown()
+    changed = [keys for event, keys in events if event == ProviderEvent.PROVIDER_CONFIGURATION_CHANGED]
+    assert changed and changed[0] is not None and "bool_flag" in changed[0]
 
 
 @respx.mock

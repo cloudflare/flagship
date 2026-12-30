@@ -126,3 +126,32 @@ async def test_async_cache_hit() -> None:
     second = await provider.resolve_boolean_details_async("k", False, _ctx("u1"))
     assert route.call_count == 1
     assert second.reason == Reason.CACHED
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@respx.mock
+async def test_an_evaluation_that_started_before_an_invalidation_is_not_cached(mode: str) -> None:
+    provider = _provider(cache_ttl=60)
+    values = ["old", "new", "new"]
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        value = values.pop(0)
+        if value == "old":
+            # A configuration change is applied while this response is on its way.
+            provider._clear_cache()
+        return _resp(value)
+
+    route = respx.get(url__regex=ENDPOINT_REGEX).mock(side_effect=respond)
+
+    async def evaluate() -> tuple[object, object]:
+        details = (
+            provider.resolve_string_details("k", "", _ctx("u1"))
+            if mode == "sync"
+            else await provider.resolve_string_details_async("k", "", _ctx("u1"))
+        )
+        return details.value, details.reason
+
+    assert (await evaluate())[0] == "old"
+    assert await evaluate() == ("new", Reason.TARGETING_MATCH)
+    assert await evaluate() == ("new", Reason.CACHED)
+    assert route.call_count == 2

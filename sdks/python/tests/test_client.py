@@ -57,12 +57,12 @@ def test_constructor_rejects_invalid_endpoint() -> None:
 
 
 def test_constructor_builds_default_endpoint() -> None:
-    c = _client()
+    c = _client(auth_token="token")
     assert c.endpoint == (f"{FLAGSHIP_DEFAULT_BASE_URL}/client/v4/accounts/acct-456/flagship/apps/app-123/evaluate")
 
 
 def test_constructor_url_encodes_segments() -> None:
-    c = FlagshipClient(app_id="my app", account_id="a/b")
+    c = FlagshipClient(app_id="my app", account_id="a/b", auth_token="token")
     assert "accounts/a%2Fb/flagship/apps/my%20app/evaluate" in c.endpoint
 
 

@@ -1,17 +1,28 @@
 import type { Provider, ResolutionDetails, EvaluationContext, JsonValue, ProviderMetadata, Logger } from '@openfeature/server-sdk';
 import { ErrorCode, OpenFeatureEventEmitter, ProviderEvents, ProviderFatalError } from '@openfeature/server-sdk';
 import { LRUCache } from 'lru-cache';
-import { FlagshipClient, isAuthFailure, resolveDefinitionsEndpoint } from './client.js';
+import { formatSeconds, PUBLIC_FLAG_NOT_FOUND_MESSAGE, resolveAccessMode, toPublicOptions } from './access.js';
+import { FlagshipClient, httpStatus, isAuthFailure, resolveDefinitionsEndpoint } from './client.js';
+import { hasUsableStream, settlesChange, SseManager } from './sse-manager.js';
+import type { PendingChange, RefetchOutcome } from './sse-manager.js';
 import { normalizeEvaluationContext } from './context.js';
 import type { NormalizedContextValue } from './context.js';
 import { evaluateFlag, FlagConfigError } from './local/evaluate.js';
 import type { EvalFlag } from './local/evaluate.js';
 import { toFlagMetadata } from './metadata.js';
 import { FlagshipError, FlagshipErrorCode, isBindingOptions } from './types.js';
-import type { FlagshipBinding, FlagshipBindingEvaluationDetails, FlagshipServerProviderOptions } from './types.js';
+import type {
+	FlagshipAccessMode,
+	FlagshipBinding,
+	FlagshipBindingEvaluationDetails,
+	FlagshipChangeDetectionStatus,
+	FlagshipEventStream,
+	FlagshipServerProviderOptions,
+} from './types.js';
 
 const DEFAULT_CACHE_MAX_SIZE = 1000;
 const DEFAULT_REFRESH_INTERVAL_MS = 30_000;
+const DEFAULT_BINDING_VERSION_CHECK_INTERVAL_MS = 30_000;
 type ExpectedType = 'boolean' | 'string' | 'number' | 'object';
 
 // Shared no-op used to build a silent logger when logging is false.
@@ -31,6 +42,9 @@ const HTTP_ONLY_FIELDS = [
 	'retryDelay',
 	'localEvaluation',
 	'refreshInterval',
+	'configurationEvents',
+	'eventSource',
+	'inactivityDelaySec',
 ] as const;
 
 /**
@@ -105,15 +119,36 @@ export class FlagshipServerProvider implements Provider {
 	private readonly localEvaluation: boolean;
 	private readonly refreshInterval: number;
 	private readonly accountId: string | undefined;
+	/** Which endpoint evaluations use. A binding is authenticated by the platform. */
+	private readonly access: FlagshipAccessMode;
+	private readonly configurationEvents: boolean;
+	private readonly EventSourceImpl?: typeof EventSource;
+	private readonly inactivityDelaySec?: number;
+	private eventSse?: SseManager;
+	private detectionStatus: FlagshipChangeDetectionStatus;
+	/** Why configuration events have no working stream; `undefined` while one works or none was requested. */
+	private streamDownReason?: string;
+	private readonly bindingVersionCheckInterval: number;
+	private bindingVersion?: string;
+	private bindingVersionCheckedAt = 0;
+	private bindingVersionInFlight?: Promise<void>;
 
 	/** TTL + LRU response cache; `undefined` when caching is disabled. */
 	private readonly cache: LRUCache<string, ResolutionDetails<unknown>> | undefined;
+	/** Advances on every invalidation, so an evaluation that started before one is not cached after it. */
+	private cacheGeneration = 0;
 
 	/** Immutable definitions snapshot swapped atomically on refresh. */
 	private snapshot: Record<string, EvalFlag> | undefined;
-	private etag: string | undefined;
+	/** HTTP `ETag` of the definitions response, for `If-None-Match`. */
+	private responseEtag: string | undefined;
+	/** `metadata.version` of the last applied definitions or change-event response. */
+	private configurationVersion: string | undefined;
 	private lastFetch = 0;
 	private refreshInFlight: Promise<void> | undefined;
+	/** Order in which refreshes were sent, and the newest one whose response was applied. */
+	private refreshSeq = 0;
+	private appliedSeq = 0;
 	/**
 	 * Generation counter for the local-evaluation lifecycle. Bumped on every
 	 * `initialize()` and `onClose()` so in-flight fetches from a previous
@@ -137,15 +172,28 @@ export class FlagshipServerProvider implements Provider {
 	constructor(options: FlagshipServerProviderOptions) {
 		this.metadata = { name: 'Flagship Server Provider' };
 		this.logging = options.logging ?? false;
-		this.localEvaluation = options.localEvaluation === true;
+		this.access = isBindingOptions(options) ? 'authenticated' : resolveAccessMode(options);
+		// The public routes serve evaluations only: no flag definitions and no event streams.
+		const isPublic = this.access === 'public';
+		const localRequested = options.localEvaluation === true;
+		this.localEvaluation = localRequested && !isPublic;
 		this.refreshInterval = options.refreshInterval ?? DEFAULT_REFRESH_INTERVAL_MS;
+		this.configurationEvents = options.configurationEvents === true && !isPublic;
+		this.EventSourceImpl = options.eventSource ?? globalThis.EventSource;
+		this.inactivityDelaySec = options.inactivityDelaySec;
+		this.bindingVersionCheckInterval = isBindingOptions(options)
+			? (options.configurationVersionCheckInterval ?? DEFAULT_BINDING_VERSION_CHECK_INTERVAL_MS)
+			: 0;
 
-		if (this.localEvaluation && (!Number.isFinite(this.refreshInterval) || this.refreshInterval <= 0)) {
+		if (localRequested && (!Number.isFinite(this.refreshInterval) || this.refreshInterval <= 0)) {
 			throw new Error('Flagship: "refreshInterval" must be a finite number of milliseconds greater than 0');
+		}
+		if (this.configurationEvents && !this.EventSourceImpl) {
+			throw new Error('Flagship: configurationEvents requires an EventSource implementation');
 		}
 
 		if (options.cacheTtl !== undefined && options.cacheTtl > 0) {
-			if (this.localEvaluation) {
+			if (localRequested) {
 				throw new Error('Flagship: localEvaluation is incompatible with cacheTtl — local evaluation has nothing to cache');
 			}
 			this.cache = new LRUCache({ max: options.cacheMaxSize ?? DEFAULT_CACHE_MAX_SIZE, ttl: options.cacheTtl });
@@ -153,7 +201,7 @@ export class FlagshipServerProvider implements Provider {
 
 		if (isBindingOptions(options)) {
 			// Validate that no HTTP-specific fields are present alongside `binding`.
-			if (this.localEvaluation) {
+			if (localRequested) {
 				throw new Error('Flagship: localEvaluation is incompatible with binding mode');
 			}
 			const conflicts = HTTP_ONLY_FIELDS.filter((key) => key in options);
@@ -175,12 +223,99 @@ export class FlagshipServerProvider implements Provider {
 				// Fail fast if the definitions URL cannot be derived.
 				resolveDefinitionsEndpoint(options);
 			}
-			this.client = new FlagshipClient(options);
+			this.client = new FlagshipClient(isPublic ? toPublicOptions(options) : options);
 			this.binding = undefined;
 			this.accountId = options.accountId;
 			this.resolve = this.localEvaluation ? this.resolveViaLocal.bind(this) : this.resolveViaHttp.bind(this);
+			if (isPublic && this.logging) {
+				console.info(
+					'[Flagship] No credentials configured: evaluating public flags only, with one request per evaluation. ' +
+						'Pass authToken to evaluate every flag.',
+				);
+				if (localRequested) {
+					console.warn('[Flagship] localEvaluation needs credentials to download flag definitions; evaluating remotely instead');
+				}
+				if (options.configurationEvents === true) {
+					console.debug('[Flagship] configurationEvents is ignored without credentials: the public endpoint has no event streams');
+				}
+			}
+		}
+		this.detectionStatus = { ...this.currentDetection(), since: new Date() };
+	}
+
+	/**
+	 * How this provider learns about configuration changes, and which endpoint it
+	 * evaluates against. A remote provider asks the server on every evaluation, so
+	 * its mode is `'none'` unless `configurationEvents` holds a stream open. A local
+	 * provider refreshes its definitions every `refreshInterval`, which stands in for
+	 * the stream while `configurationEvents` has none.
+	 */
+	get changeDetection(): FlagshipChangeDetectionStatus {
+		return { ...this.detectionStatus, since: new Date(this.detectionStatus.since) };
+	}
+
+	private currentDetection(): Omit<FlagshipChangeDetectionStatus, 'since'> {
+		const access = this.access;
+		if (access === 'public') {
+			return { access, mode: 'none', fallback: false, reason: 'no credentials' };
+		}
+		if (this.eventSse?.active && this.streamDownReason === undefined) {
+			return { access, mode: 'stream', fallback: false };
+		}
+		const reason = this.streamDownReason === undefined ? {} : { reason: this.streamDownReason };
+		if (this.localEvaluation) {
+			return { access, mode: 'polling', fallback: this.streamDownReason !== undefined, ...reason };
+		}
+		return { access, mode: 'none', fallback: false, ...reason };
+	}
+
+	private updateDetection(): void {
+		const next = this.currentDetection();
+		const current = this.detectionStatus;
+		if (next.mode !== current.mode || next.fallback !== current.fallback || next.reason !== current.reason) {
+			this.detectionStatus = { ...next, since: new Date() };
 		}
 	}
+
+	/** Records that configuration events have no working stream. Logs once per outage. */
+	private streamDown(reason: string): void {
+		if (this.streamDownReason !== undefined) {
+			return;
+		}
+		this.streamDownReason = reason;
+		this.updateDetection();
+		if (this.logging) {
+			const next = this.localEvaluation
+				? `Definitions are refreshed every ${formatSeconds(this.refreshInterval)} until they resume.`
+				: 'Evaluations stay current; change events wait for them to resume.';
+			console.warn(`[Flagship] Real-time updates are unavailable (${reason}). ${next}`);
+		}
+	}
+
+	private streamUp(): void {
+		if (this.streamDownReason !== undefined) {
+			this.streamDownReason = undefined;
+			if (this.logging) {
+				console.info('[Flagship] Real-time updates resumed.');
+			}
+		}
+		this.updateDetection();
+	}
+
+	/** Shared by both stream consumers: a `429` or a second consecutive failure means no working stream. */
+	private readonly streamCallbacks = {
+		onDown: (failures: number, status: number | undefined): void => {
+			if (status === 429) {
+				this.streamDown('stream capacity reached');
+			} else if (failures >= 2) {
+				this.streamDown('stream unavailable');
+			}
+		},
+		onOpen: (): void => {
+			this.streamUp();
+			this.recover();
+		},
+	};
 
 	/**
 	 * Returns the provided logger when logging is enabled, or a no-op logger
@@ -199,7 +334,15 @@ export class FlagshipServerProvider implements Provider {
 	 * Failure puts the OpenFeature provider in ERROR.
 	 */
 	async initialize(): Promise<void> {
-		if (!this.localEvaluation || !this.client) {
+		if (!this.client) {
+			return;
+		}
+		// The stream callbacks belong to the session that created them, so a new session needs new ones.
+		this.resetEvents();
+		if (!this.localEvaluation) {
+			if (this.configurationEvents) {
+				await this.initializeRemoteEvents();
+			}
 			return;
 		}
 		// Bump the epoch so any refresh still in flight from a prior session is
@@ -208,7 +351,8 @@ export class FlagshipServerProvider implements Provider {
 		this.localReady = false;
 		this.stale = false;
 		this.snapshot = undefined;
-		this.etag = undefined;
+		this.responseEtag = undefined;
+		this.configurationVersion = undefined;
 		this.lastFetch = 0;
 		this.refreshInFlight = undefined;
 		const epoch = this.epoch;
@@ -216,6 +360,90 @@ export class FlagshipServerProvider implements Provider {
 		// Only mark ready if this initialize was not superseded by onClose/re-init.
 		if (epoch === this.epoch) {
 			this.localReady = true;
+		}
+	}
+
+	private resetEvents(): void {
+		this.eventSse?.disconnect();
+		this.eventSse = undefined;
+		this.streamDownReason = undefined;
+		this.updateDetection();
+	}
+
+	private invalidateCache(): void {
+		this.cacheGeneration += 1;
+		this.cache?.clear();
+	}
+
+	private async initializeRemoteEvents(): Promise<void> {
+		const epoch = ++this.epoch;
+		this.stale = false;
+		this.configurationVersion = undefined;
+		const response = await this.client!.evaluateAllResponse({}, undefined, undefined, true);
+		if (epoch !== this.epoch) {
+			return;
+		}
+		// Evaluations cached by a previous session can predate this response.
+		this.invalidateCache();
+		this.configurationVersion = response.metadata?.version;
+		this.connectRemoteSse(response.eventStreams, epoch);
+	}
+
+	private connectRemoteSse(streams: Array<FlagshipEventStream> | undefined, epoch: number): void {
+		if (!this.EventSourceImpl || this.eventSse?.active) {
+			return;
+		}
+		if (!hasUsableStream(streams)) {
+			if (!this.eventSse?.managing) {
+				this.streamDown('no event stream advertised');
+			}
+			return;
+		}
+		this.eventSse ??= new SseManager(
+			{
+				...this.streamCallbacks,
+				configurationVersion: () => this.configurationVersion,
+				onRefetch: (change, first) => this.refreshRemoteEvents(epoch, change, first),
+				onReconnect: (reason, message) => {
+					if (reason === 'error') {
+						this.markStale(message);
+					}
+					return this.refreshRemoteEvents(epoch);
+				},
+			},
+			this.EventSourceImpl,
+			this.inactivityDelaySec,
+		);
+		this.eventSse.connect(streams);
+		this.updateDetection();
+	}
+
+	private async refreshRemoteEvents(epoch: number, change: PendingChange = {}, configurationEvent = false): Promise<RefetchOutcome> {
+		const seq = ++this.refreshSeq;
+		try {
+			const response = await this.client!.evaluateAllResponse({}, change.pendingConfigurationVersion, undefined, !this.eventSse?.active);
+			if (epoch !== this.epoch) {
+				return 'unanswered';
+			}
+			const version = response.metadata?.version;
+			let versionChanged = false;
+			if (seq > this.appliedSeq) {
+				this.appliedSeq = seq;
+				versionChanged = version !== undefined && version !== this.configurationVersion;
+				this.configurationVersion = version ?? this.configurationVersion;
+			}
+			this.invalidateCache();
+			this.recover();
+			this.connectRemoteSse(response.eventStreams, epoch);
+			if (configurationEvent || versionChanged) {
+				this.events.emit(ProviderEvents.ConfigurationChanged);
+			}
+			return settlesChange(change, response);
+		} catch (error) {
+			if (epoch === this.epoch && seq > this.appliedSeq) {
+				this.markStale(error instanceof Error ? error.message : String(error));
+			}
+			return 'unanswered';
 		}
 	}
 
@@ -227,10 +455,15 @@ export class FlagshipServerProvider implements Provider {
 		this.localReady = false;
 		this.stale = false;
 		this.snapshot = undefined;
-		this.etag = undefined;
+		this.responseEtag = undefined;
+		this.configurationVersion = undefined;
 		this.lastFetch = 0;
 		this.refreshInFlight = undefined;
-		this.cache?.clear();
+		this.bindingVersion = undefined;
+		this.bindingVersionCheckedAt = 0;
+		this.bindingVersionInFlight = undefined;
+		this.resetEvents();
+		this.invalidateCache();
 	}
 
 	async resolveBooleanEvaluation(
@@ -280,6 +513,7 @@ export class FlagshipServerProvider implements Provider {
 		expectedType: ExpectedType,
 		logger: Logger,
 	): Promise<ResolutionDetails<T>> {
+		await this.maybeRefreshBindingVersion(this.logger(logger));
 		if (!this.cache) {
 			return this.resolve(flagKey, defaultValue, context, expectedType, logger);
 		}
@@ -295,11 +529,49 @@ export class FlagshipServerProvider implements Provider {
 			return { ...cached, reason: 'CACHED' };
 		}
 
+		const generation = this.cacheGeneration;
 		const result = await this.resolve(flagKey, defaultValue, context, expectedType, logger);
-		if (isCacheable(result)) {
+		if (generation === this.cacheGeneration && isCacheable(result)) {
 			this.cache.set(key, result);
 		}
 		return result;
+	}
+
+	private async maybeRefreshBindingVersion(log: Logger): Promise<void> {
+		const binding = this.binding;
+		if (!binding?.getConfigurationVersion || this.bindingVersionCheckInterval <= 0) {
+			return;
+		}
+		if (Date.now() - this.bindingVersionCheckedAt < this.bindingVersionCheckInterval) {
+			return;
+		}
+		if (this.bindingVersionInFlight) {
+			return this.bindingVersionInFlight;
+		}
+		this.bindingVersionCheckedAt = Date.now();
+		const pending = (async () => {
+			let version: string | undefined;
+			try {
+				version = (await binding.getConfigurationVersion?.()) ?? undefined;
+			} catch (error) {
+				// The version only invalidates the cache, so a failed check must not fail the evaluation.
+				log.warn(`[Flagship] Configuration version check failed: ${error instanceof Error ? error.message : String(error)}`);
+				return;
+			}
+			if (version && this.bindingVersion && version !== this.bindingVersion) {
+				this.invalidateCache();
+				this.events.emit(ProviderEvents.ConfigurationChanged);
+			}
+			this.bindingVersion = version;
+		})();
+		this.bindingVersionInFlight = pending;
+		try {
+			await pending;
+		} finally {
+			if (this.bindingVersionInFlight === pending) {
+				this.bindingVersionInFlight = undefined;
+			}
+		}
 	}
 
 	// ---------------------------------------------------------------------------
@@ -326,6 +598,12 @@ export class FlagshipServerProvider implements Provider {
 
 	private handleHttpError<T>(flagKey: string, defaultValue: T, error: unknown, logger: Logger): ResolutionDetails<T> {
 		if (error instanceof FlagshipError) {
+			// The public routes answer 401 for a flag that is private and for one that does not exist.
+			const status = httpStatus(error);
+			if (this.access === 'public' && error.code === FlagshipErrorCode.NETWORK_ERROR && (status === 401 || status === 404)) {
+				logger.error(`[Flagship] Flag "${flagKey}" evaluation failed (FLAG_NOT_FOUND): ${PUBLIC_FLAG_NOT_FOUND_MESSAGE}`);
+				return { value: defaultValue, errorCode: ErrorCode.FLAG_NOT_FOUND, errorMessage: PUBLIC_FLAG_NOT_FOUND_MESSAGE, reason: 'ERROR' };
+			}
 			let errorCode: ErrorCode;
 
 			switch (error.code) {
@@ -424,7 +702,7 @@ export class FlagshipServerProvider implements Provider {
 		}
 
 		const epoch = this.epoch;
-		const pending = this.fetchAndApplySnapshot(false, log, epoch);
+		const pending = this.fetchAndApplySnapshot(false, log, epoch).then(() => undefined);
 		this.refreshInFlight = pending;
 		void pending.finally(() => {
 			// Only clear the slot if we still own it — a later initialize/onClose
@@ -435,34 +713,65 @@ export class FlagshipServerProvider implements Provider {
 		});
 	}
 
-	private async fetchAndApplySnapshot(initial: boolean, log: Logger | undefined, epoch: number): Promise<void> {
+	private async fetchAndApplySnapshot(
+		initial: boolean,
+		log: Logger | undefined,
+		epoch: number,
+		change: PendingChange = {},
+		configurationEvent = false,
+	): Promise<RefetchOutcome> {
+		const seq = ++this.refreshSeq;
 		try {
-			const result = await this.client!.fetchDefinitions(this.etag);
+			const previous = this.snapshot;
+			const previousEtag = this.responseEtag;
+			// A 304 carries no stream descriptor, so skip the conditional request
+			// whenever a replacement stream is needed.
+			const requestStream = this.configurationEvents && !this.eventSse?.active;
+			const result = await this.client!.fetchDefinitionsResponse(
+				requestStream ? undefined : this.responseEtag,
+				change.pendingConfigurationVersion,
+				undefined,
+				requestStream,
+			);
 			// Stale session (closed or superseded by a newer initialize).
 			if (epoch !== this.epoch) {
-				return;
+				return 'unanswered';
 			}
 
 			if (result === 'not-modified') {
 				this.lastFetch = Date.now();
 				this.recover();
 				log?.debug('[Flagship] Definitions not modified (304)');
-				return;
+				return settlesChange(change, { metadata: { version: this.configurationVersion } });
 			}
+			if (seq < this.appliedSeq) {
+				// A later request was already applied, so these definitions may be older. Only the
+				// stream descriptors are still of use.
+				this.connectLocalSse(result.eventStreams, epoch);
+				return settlesChange(change, { metadata: { version: this.configurationVersion } });
+			}
+			this.appliedSeq = seq;
+			this.configurationVersion = result.metadata?.version;
 
 			// Only validate the top-level shape; individual malformed flags are
 			// left in the snapshot and surface PARSE_ERROR at evaluation time.
 			this.snapshot = result.flags as Record<string, EvalFlag>;
-			this.etag = result.etag || undefined;
+			this.responseEtag = result.etag || undefined;
 			if (!result.etag) {
 				log?.debug('[Flagship] Definitions response had no ETag; conditional refresh (304) is unavailable');
 			}
 			this.lastFetch = Date.now();
 			this.recover();
 			log?.debug(`[Flagship] Definitions snapshot updated (${Object.keys(this.snapshot).length} flags)`);
+			this.connectLocalSse(result.eventStreams, epoch);
+			if (!initial && (configurationEvent || this.responseEtag !== previousEtag)) {
+				const flagsChanged = changedDefinitionKeys(previous, this.snapshot);
+				this.events.emit(ProviderEvents.ConfigurationChanged, flagsChanged.length > 0 ? { flagsChanged } : undefined);
+			}
+			return settlesChange(change, result);
 		} catch (error) {
-			if (epoch !== this.epoch) {
-				return;
+			if (epoch !== this.epoch || seq < this.appliedSeq) {
+				return 'unanswered';
 			}
 			this.lastFetch = Date.now();
 			const message = error instanceof Error ? error.message : String(error);
@@ -471,7 +780,37 @@ export class FlagshipServerProvider implements Provider {
 			}
 			this.markStale(message);
 			log?.warn(`[Flagship] Definitions refresh failed; keeping last good snapshot: ${message}`);
+			return 'unanswered';
 		}
+	}
+
+	private connectLocalSse(streams: Array<FlagshipEventStream> | undefined, epoch: number): void {
+		if (!this.configurationEvents || !this.EventSourceImpl || this.eventSse?.active) {
+			return;
+		}
+		if (!hasUsableStream(streams)) {
+			if (!this.eventSse?.managing) {
+				this.streamDown('no event stream advertised');
+			}
+			return;
+		}
+		this.eventSse ??= new SseManager(
+			{
+				...this.streamCallbacks,
+				configurationVersion: () => this.configurationVersion,
+				onRefetch: (change, first) => this.fetchAndApplySnapshot(false, undefined, epoch, change, first),
+				onReconnect: (reason, message) => {
+					if (reason === 'error' && !this.refreshCoversStream) {
+						this.markStale(message);
+					}
+					return this.fetchAndApplySnapshot(false, undefined, epoch);
+				},
+			},
+			this.EventSourceImpl,
+			this.inactivityDelaySec,
+		);
+		this.eventSse.connect(streams);
+		this.updateDetection();
 	}
 
 	private markStale(message: string): void {
@@ -482,8 +821,17 @@ export class FlagshipServerProvider implements Provider {
 		this.events.emit(ProviderEvents.Stale, { message });
 	}
 
+	/** True while the periodic definitions refresh stands in for a stream that failed or was never advertised. */
+	private get refreshCoversStream(): boolean {
+		return this.localEvaluation && this.streamDownReason !== undefined;
+	}
+
+	/**
+	 * Returns to `READY` after a successful refresh. An interrupted stream keeps the provider
+	 * `STALE` until one opens again, unless the definitions refresh stands in for it.
+	 */
 	private recover(): void {
-		if (!this.stale) {
+		if (!this.stale || (this.eventSse?.interrupted && !this.refreshCoversStream)) {
 			return;
 		}
 		this.stale = false;
@@ -597,6 +945,16 @@ function finalizeEvaluation<T>(
 		reason: result.reason,
 		flagMetadata: toFlagMetadata(result.metadata),
 	};
+}
+
+/** Keys added, removed or changed between two definition snapshots. */
+function changedDefinitionKeys(previous: Record<string, EvalFlag> | undefined, next: Record<string, EvalFlag>): Array<string> {
+	if (!previous) {
+		return [];
+	}
+	return [...new Set([...Object.keys(previous), ...Object.keys(next)])].filter(
+		(key) => JSON.stringify(previous[key]) !== JSON.stringify(next[key]),
+	);
 }
 
 /**

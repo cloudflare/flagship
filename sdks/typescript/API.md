@@ -217,7 +217,7 @@ Each entry is keyed by flag key, expected type, and the **full evaluation contex
 
 ### Local evaluation
 
-When `localEvaluation: true`, the provider fetches flag definitions during `initialize()` (blocking), evaluates flags in-process, and refreshes definitions lazily on evaluate once `refreshInterval` has elapsed. Refresh uses `If-None-Match` / `304`. Failures keep the last good snapshot and emit `PROVIDER_STALE`; the next successful refresh emits `PROVIDER_READY`. An initial fetch that fails rejects `initialize()`, with `PROVIDER_FATAL` on a 401 or 403.
+When `localEvaluation: true`, the provider fetches flag definitions during `initialize()` (blocking), evaluates flags in-process, and refreshes definitions lazily on evaluate once `refreshInterval` has elapsed. Refresh uses `If-None-Match` / `304`. Failures keep the last good snapshot and emit `PROVIDER_STALE`; the next successful refresh emits `PROVIDER_READY`. An initial fetch that fails rejects `initialize()`, with `PROVIDER_FATAL` on a 401 or 403. Definitions need credentials: a provider configured with `appId` and `accountId` but no credentials evaluates public flags remotely instead.
 
 ```typescript
 new FlagshipServerProvider({
@@ -355,33 +355,58 @@ const uploads = client.getNumberValue('max-uploads', 5);
 | Flag missing from the response             | `ERROR`               | `FLAG_NOT_FOUND`        | Default value   |
 | Cached value's type doesn't match the call | `ERROR`               | `TYPE_MISMATCH`         | Default value   |
 
-When the context changes, the entire cache is **cleared before re-evaluating**. A failed request returns `FLAG_NOT_FOUND` rather than serving stale values from the previous context, and reports `PROVIDER_ERROR` (`PROVIDER_FATAL` on a 401 or 403).
+When the context changes, the entire cache is **cleared before re-evaluating**. A failed request returns `FLAG_NOT_FOUND` rather than serving stale values from the previous context, and reports `PROVIDER_ERROR` (`PROVIDER_FATAL` on a 401 or 403 when the provider has credentials or a custom endpoint; nothing is fatal without credentials).
 
 The bulk request requires an endpoint ending in `/evaluate`, or `appId` and `accountId`.
 
-### Polling for changes
+### Change detection
 
-Set `pollInterval` (milliseconds) to re-evaluate every flag for the current context in the background. When any result differs, the provider replaces the cache and emits `PROVIDER_CONFIGURATION_CHANGED` with the changed keys in `flagsChanged`. A failed refresh keeps serving the cached values, emits `PROVIDER_STALE` once, and is retried on the next interval; the next successful refresh emits `PROVIDER_READY`. Polling is off by default and stops when the provider is closed.
+The provider detects configuration changes through event streams, and polls while no stream works if you set `streamFallback: 'polling'` or a polling interval. Its access mode comes from its configuration: `accountId` + `appId` with `authToken` or an `Authorization` header is `'authenticated'`; `accountId` + `appId` without credentials is `'public'` (public flags only, no streams; polled every 30 seconds with the fallback on); `ofrepBaseUrl`, `endpoint` or a custom `fetch` is `'proxied'` and behaves as authenticated.
 
 ```typescript
-new FlagshipClientProvider({ ..., pollInterval: 30_000 });
+new FlagshipClientProvider({ accountId, appId, streamFallback: 'polling' }); // public flags, polling
+new FlagshipClientProvider({ accountId, appId, authToken }); // streams only
+new FlagshipClientProvider({ accountId, appId, authToken, streamFallback: 'polling' }); // streams, polling while there is none
+new FlagshipClientProvider({ accountId, appId, authToken, changeDetection: 'polling', pollInterval: 30_000 });
+new FlagshipClientProvider({ ofrepBaseUrl: '/api/flagship' }); // through your backend; relative to the page origin
 ```
+
+When a refresh finds changes, the provider replaces the cache and then emits `PROVIDER_CONFIGURATION_CHANGED` with the changed keys in `flagsChanged`. A failed refresh keeps serving the cached values and emits `PROVIDER_STALE` once; the next successful refresh emits `PROVIDER_READY`. After a stream drops without a polling fallback, the provider stays `STALE` until a stream opens again. Polls honor `Retry-After`, back off while they fail, pause while the page is hidden for longer than `inactivityDelaySec`, and stop when the provider is closed. With credentials or a proxy, a failed `initialize()` or context change that isn't a `401` or `403` is retried the same way by a provider that polls or falls back to polling.
+
+`provider.changeDetection` returns `{ access, mode, fallback, reason?, since }`: the access mode, whether changes arrive by `'stream'`, `'polling'` or not at all (`'none'`), and whether polling is standing in for a stream.
+
+See [Change detection](./README.md#change-detection) in the README for each setup, the failure handling, and the requirements for a backend proxy.
 
 ### Configuration options
 
-| Option         | Type          | Default                      | Description                                           |
-| -------------- | ------------- | ---------------------------- | ----------------------------------------------------- |
-| `appId`        | `string`      | —                            | Flagship app ID (mutually exclusive with `endpoint`)  |
-| `accountId`    | `string`      | —                            | Account ID (required with `appId`)                    |
-| `baseUrl`      | `string`      | `https://api.cloudflare.com` | Base URL override (only used with `appId`)            |
-| `endpoint`     | `string`      | —                            | Full evaluation URL (mutually exclusive with `appId`) |
-| `authToken`    | `string`      | —                            | Bearer token — adds `Authorization: Bearer` header    |
-| `logging`      | `boolean`     | `false`                      | Log fetch errors and cache misses to the console      |
-| `timeout`      | `number`      | `5000`                       | Request timeout in ms                                 |
-| `retries`      | `number`      | `1`                          | Retry attempts (max 10)                               |
-| `retryDelay`   | `number`      | `1000`                       | Delay between retries in ms (max 30 000)              |
-| `fetchOptions` | `RequestInit` | `{}`                         | Custom fetch options (headers, credentials, etc.)     |
-| `pollInterval` | `number`      | disabled                     | Background flag refresh interval in ms                |
+| Option         | Type          | Default                      | Description                                                     |
+| -------------- | ------------- | ---------------------------- | --------------------------------------------------------------- |
+| `appId`        | `string`      | —                            | Flagship app ID (mutually exclusive with `endpoint`)            |
+| `accountId`    | `string`      | —                            | Account ID (required with `appId`)                              |
+| `baseUrl`      | `string`      | `https://api.cloudflare.com` | Base URL override (only used with `appId`)                      |
+| `endpoint`     | `string`      | —                            | Full evaluation URL (mutually exclusive with `appId`)           |
+| `authToken`    | `string`      | —                            | Bearer token — adds `Authorization: Bearer` header              |
+| `logging`      | `boolean`     | `false`                      | Log fetch errors and cache misses to the console                |
+| `timeout`      | `number`      | `10000`                      | Request timeout in ms                                           |
+| `retries`      | `number`      | `1`                          | Retry attempts (max 10)                                         |
+| `retryDelay`   | `number`      | `1000`                       | Delay between retries in ms (max 30 000)                        |
+| `fetchOptions` | `RequestInit` | `{}`                         | Custom fetch options (headers, credentials, etc.)               |
+| `pollInterval` | `number`      | —                            | Poll interval in ms; with `'sse'`, turns the stream fallback on |
+
+`FlagshipClientProvider` also accepts:
+
+| Option                 | Type                           | Default                                       | Description                                                                                                              |
+| ---------------------- | ------------------------------ | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `ofrepBaseUrl`         | `string`                       | —                                             | Base URL of an OFREP server or backend proxy, up to but not including `/ofrep`                                           |
+| `public`               | `boolean`                      | `false`                                       | Set to `true` when `ofrepBaseUrl` or `endpoint` serves an app's public routes. Sends no credentials and opens no streams |
+| `headers`              | `Record<string, string>`       | —                                             | Headers sent with every request                                                                                          |
+| `changeDetection`      | `'sse' \| 'polling' \| 'none'` | `'sse'`                                       | How changes are detected after initialization                                                                            |
+| `streamFallback`       | `'polling' \| 'none'`          | `'none'`; `'polling'` when an interval is set | What an `'sse'` provider does while it has no working stream                                                             |
+| `fallbackPollInterval` | `number`                       | `60000`; `30000` in public                    | Poll interval in ms while the stream fallback is active; setting it turns the fallback on                                |
+| `eventSource`          | `typeof EventSource`           | `globalThis.EventSource`                      | `EventSource` implementation                                                                                             |
+| `inactivityDelaySec`   | `number`                       | `120`                                         | Seconds a hidden page keeps its stream or polling before pausing                                                         |
+
+Poll intervals under 5000 ms are raised to 5000 ms. Without credentials, configured request headers are not sent: the public endpoint accepts only `Content-Type` and `If-None-Match` from browsers.
 
 ## Evaluation context
 
@@ -405,6 +430,8 @@ new FlagshipServerProvider({ appId: 'your-app-id', accountId: 'your-account-id',
 ```
 
 If you also provide an `Authorization` header via `fetchOptions.headers`, the explicit header takes precedence and `authToken` is ignored for that slot.
+
+A provider configured with `appId` and `accountId` but no `authToken` and no `Authorization` header has no credentials. It evaluates through the public endpoint, which serves only flags marked public: any other flag resolves to the caller's default with `FLAG_NOT_FOUND`. `FlagshipServerProvider` sends one public request per evaluation; `FlagshipClientProvider` polls for changes when the fallback is on. A provider given an `endpoint`, an `ofrepBaseUrl` or a custom `fetch` uses that URL as given. `provider.changeDetection.access` reports which applies.
 
 ## Logging
 
@@ -517,11 +544,15 @@ OpenFeature.addHooks(
     // event.errorMessage
     // event.context     — evaluation context
     // event.hints       — hook hints from EvaluationOptions (optional)
+    // event.access      — 'authenticated' | 'public' | 'proxied' (with `{ provider }`)
+    // event.changeDetectionMode — 'stream' | 'polling' | 'none' (with `{ provider }`)
 
     analytics.track('flag_evaluated', event);
   }),
 );
 ```
+
+Pass the provider as `new TelemetryHook(onEvent, { provider })` to record its `access` and `changeDetectionMode` on every event, for example to graph how often clients run on the polling fallback.
 
 ## Provider events
 
@@ -544,7 +575,7 @@ await OpenFeature.setProviderAndWait(provider);
 
 **Server provider (binding mode):** Initialization does not call binding methods. Binding evaluation requests happen only when resolving flags.
 
-**Client provider:** During initialization, the provider evaluates every flag in one bulk request. If the request fails, `initialize()` rejects and the provider reports `PROVIDER_ERROR` (`PROVIDER_FATAL` on a 401 or 403). `onContextChange` behaves the same way.
+**Client provider:** During initialization, the provider evaluates every flag in one bulk request. If the request fails, `initialize()` rejects and the provider reports `PROVIDER_ERROR` (`PROVIDER_FATAL` on a 401 or 403 when the provider has credentials or a custom endpoint). Without credentials nothing is fatal: a provider that polls keeps polling and reports `PROVIDER_READY` once a request succeeds. `onContextChange` behaves the same way.
 
 To shut down providers and release resources:
 

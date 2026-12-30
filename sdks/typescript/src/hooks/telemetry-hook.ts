@@ -1,4 +1,5 @@
 import type { Hook, HookContext, EvaluationDetails, FlagValue, HookHints, BeforeHookContext, ErrorCode } from '@openfeature/server-sdk';
+import type { FlagshipAccessMode, FlagshipChangeDetectionStatus } from '../types.js';
 
 /**
  * Telemetry event data
@@ -21,6 +22,26 @@ export interface TelemetryEvent {
 	 * that the application author wants to associate with the evaluation.
 	 */
 	hints?: Readonly<Record<string, unknown>>;
+	/**
+	 * Which endpoint the provider evaluates against. Set when the hook was
+	 * created with a `provider`.
+	 */
+	access?: FlagshipAccessMode;
+	/**
+	 * How the provider was learning about configuration changes at the time of
+	 * the evaluation: `'stream'`, `'polling'` or `'none'`. Set when the hook was
+	 * created with a `provider`. Graph it to see how often clients run without a stream.
+	 */
+	changeDetectionMode?: FlagshipChangeDetectionStatus['mode'];
+}
+
+/** Options for `TelemetryHook`. */
+export interface TelemetryHookOptions {
+	/**
+	 * The Flagship provider whose `changeDetection` state is recorded on every
+	 * event as `access` and `changeDetectionMode`.
+	 */
+	provider?: { readonly changeDetection: FlagshipChangeDetectionStatus };
 }
 
 /**
@@ -38,6 +59,12 @@ export interface TelemetryEvent {
  *
  * OpenFeature.addHooks(telemetryHook);
  * ```
+ *
+ * @example Recording the provider's access and change detection mode
+ * ```typescript
+ * const provider = new FlagshipServerProvider({ appId, accountId, authToken });
+ * OpenFeature.addHooks(new TelemetryHook(onEvent, { provider }));
+ * ```
  */
 export class TelemetryHook implements Hook {
 	// Maps each evaluation's unique key to its start timestamp.
@@ -51,8 +78,16 @@ export class TelemetryHook implements Hook {
 
 	private readonly onEvent: (event: TelemetryEvent) => void;
 
-	constructor(onEvent: (event: TelemetryEvent) => void) {
+	private readonly provider: TelemetryHookOptions['provider'];
+
+	constructor(onEvent: (event: TelemetryEvent) => void, options: TelemetryHookOptions = {}) {
 		this.onEvent = onEvent;
+		this.provider = options.provider;
+	}
+
+	private detection(): Pick<TelemetryEvent, 'access' | 'changeDetectionMode'> {
+		const status = this.provider?.changeDetection;
+		return status ? { access: status.access, changeDetectionMode: status.mode } : {};
 	}
 
 	before(hookContext: BeforeHookContext, hookHints?: HookHints): void {
@@ -87,6 +122,7 @@ export class TelemetryHook implements Hook {
 			errorCode: evaluationDetails.errorCode,
 			context: hookContext.context,
 			hints: this.hints.get(hookContext),
+			...this.detection(),
 		});
 	}
 
@@ -109,6 +145,7 @@ export class TelemetryHook implements Hook {
 			errorMessage,
 			context: hookContext.context,
 			hints: this.hints.get(hookContext),
+			...this.detection(),
 		});
 	}
 

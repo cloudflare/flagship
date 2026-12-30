@@ -21,6 +21,7 @@ function mockResponse(value: unknown, reason = 'TARGETING_MATCH', variant = 'on'
 
 function createMockBinding(): FlagshipBinding {
 	return {
+		get: vi.fn((_flagKey: string, defaultValue: unknown) => Promise.resolve(defaultValue)),
 		getValue: vi.fn((_flagKey: string, defaultValue: unknown) => Promise.resolve(defaultValue)) as unknown as FlagshipBinding['getValue'],
 		getDetails: vi.fn((flagKey: string, defaultValue: unknown) =>
 			Promise.resolve({ flagKey, value: defaultValue, reason: 'DEFAULT' }),
@@ -28,7 +29,9 @@ function createMockBinding(): FlagshipBinding {
 		getBooleanValue: vi.fn((_flagKey: string, defaultValue: boolean) => Promise.resolve(defaultValue)),
 		getStringValue: vi.fn((_flagKey: string, defaultValue: string) => Promise.resolve(defaultValue)),
 		getNumberValue: vi.fn((_flagKey: string, defaultValue: number) => Promise.resolve(defaultValue)),
-		getObjectValue: vi.fn(<T extends object>(_flagKey: string, defaultValue: T) => Promise.resolve(defaultValue)),
+		getObjectValue: vi.fn(<T extends object>(_flagKey: string, defaultValue: T) =>
+			Promise.resolve(defaultValue),
+		) as unknown as FlagshipBinding['getObjectValue'],
 		getBooleanDetails: vi.fn((flagKey: string): Promise<FlagshipBindingEvaluationDetails<boolean>> =>
 			Promise.resolve({ flagKey, value: true, variant: 'on', reason: 'TARGETING_MATCH' }),
 		),
@@ -40,7 +43,7 @@ function createMockBinding(): FlagshipBinding {
 		),
 		getObjectDetails: vi.fn(<T extends object>(flagKey: string, defaultValue: T): Promise<FlagshipBindingEvaluationDetails<T>> =>
 			Promise.resolve({ flagKey, value: defaultValue, reason: 'DEFAULT' }),
-		),
+		) as unknown as FlagshipBinding['getObjectDetails'],
 	};
 }
 

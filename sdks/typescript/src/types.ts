@@ -66,6 +66,12 @@ export interface FlagshipProviderOptions {
 	 * the explicit header takes precedence and `authToken` is ignored for
 	 * that header slot.
 	 *
+	 * A provider given `appId` and `accountId` with neither `authToken` nor an
+	 * `Authorization` header has no credentials: it evaluates through the public
+	 * endpoint, which serves only flags marked public, and sends no configured
+	 * headers. This does not apply with `endpoint` or a custom `fetch`, which are
+	 * used as given.
+	 *
 	 * @example
 	 * { appId: 'app-abc123', accountId: 'my-account', authToken: 'my-secret-token' }
 	 */
@@ -143,6 +149,21 @@ export interface FlagshipRequestOptions {
 	signal?: AbortSignal;
 }
 
+/** Per-request options for a backend that brokers browser SSE stream URLs. */
+export interface FlagshipEventStreamRequestOptions extends FlagshipRequestOptions {
+	/**
+	 * Validated browser origin to bind a fresh SSE stream URL to.
+	 *
+	 * Backend use only: browsers set their own Origin header. Supplying this
+	 * option requests a stream descriptor and disables conditional revalidation
+	 * for this call, so an unchanged configuration can still yield a fresh stream URL.
+	 * Use a canonical HTTPS origin, or a loopback HTTP origin for local development.
+	 * Validate this against your application's origin policy; do not blindly
+	 * forward an untrusted value.
+	 */
+	browserOrigin?: string;
+}
+
 /**
  * Configuration options for `FlagshipClientProvider` (browser / static-context environments).
  */
@@ -153,11 +174,123 @@ export interface FlagshipClientProviderOptions extends FlagshipProviderOptions {
 	 */
 	prefetchFlags?: Array<string>;
 	/**
-	 * Milliseconds between background re-evaluations of every flag for the
-	 * current context. Emits `PROVIDER_CONFIGURATION_CHANGED` when results
-	 * change. Disabled by default.
+	 * Base URL of any OFREP-compatible flag management system, up to but not
+	 * including the `/ofrep` path segment. Mutually exclusive with `appId` and
+	 * `endpoint`.
+	 *
+	 * @example 'https://flags.example.com'
+	 */
+	ofrepBaseUrl?: string;
+	/**
+	 * Set to `true` when `ofrepBaseUrl` or `endpoint` serves an app's public routes. The provider then
+	 * behaves as it does with `appId` and `accountId` but no credentials: it sends no credentials or
+	 * custom headers, never asks for an event stream, and treats a `401` as an app without public
+	 * flags. Without it, a custom URL is treated as a proxy that may add credentials.
+	 *
+	 * @default false
+	 */
+	public?: boolean;
+	/**
+	 * Headers sent with every OFREP request, such as `Authorization`. Headers in
+	 * `fetchOptions.headers` take precedence.
+	 */
+	headers?: Record<string, string>;
+	/**
+	 * Milliseconds between polls with `changeDetection: 'polling'`. Each poll
+	 * re-evaluates every flag for the current context and emits
+	 * `PROVIDER_CONFIGURATION_CHANGED` when results change. Values under 5000 are
+	 * raised to 5000. When unset, `'polling'` uses `fallbackPollInterval`.
+	 *
+	 * With `changeDetection: 'sse'`, setting it turns the stream fallback on, and
+	 * it is the fallback's interval when `fallbackPollInterval` is unset.
 	 */
 	pollInterval?: number;
+	/**
+	 * How the provider detects configuration changes after initialization.
+	 *
+	 * - `'sse'` (default): connect to event streams advertised by the server and
+	 *   refresh when notified. While no stream is working, fall back as
+	 *   `streamFallback` says. Without credentials there is never a stream, so
+	 *   the fallback is always active.
+	 * - `'polling'`: never open a stream; poll every `pollInterval` milliseconds.
+	 * - `'none'`: refresh only on `initialize()` and context changes.
+	 *
+	 * With credentials every poll goes to the authenticated endpoint; without,
+	 * to the public endpoint, which returns public flags only.
+	 *
+	 * @default 'sse'
+	 */
+	changeDetection?: 'sse' | 'polling' | 'none';
+	/**
+	 * What a `changeDetection: 'sse'` provider does while it has no working
+	 * event stream: `'polling'` re-evaluates every `fallbackPollInterval`
+	 * milliseconds until a stream opens; `'none'` waits for a stream. Without
+	 * credentials there is never a stream, so `'none'` makes no background requests.
+	 *
+	 * @default 'polling' when `fallbackPollInterval` or `pollInterval` is set, otherwise 'none'
+	 */
+	streamFallback?: 'polling' | 'none';
+	/**
+	 * Milliseconds between polls while the stream fallback is active. Setting it
+	 * turns the fallback on, unless `streamFallback` is `'none'`. Values under
+	 * 5000 are raised to 5000.
+	 *
+	 * @default 60_000 with credentials or a custom endpoint, 30_000 without credentials
+	 */
+	fallbackPollInterval?: number;
+	/** `EventSource` implementation. Defaults to `globalThis.EventSource`. */
+	eventSource?: typeof EventSource;
+	/**
+	 * Seconds a hidden page keeps its event stream open before closing it.
+	 * Overrides the server's `inactivityDelaySec`; the default is 120.
+	 */
+	inactivityDelaySec?: number;
+}
+
+/**
+ * Which endpoint a provider talks to, derived once from its configuration.
+ *
+ * - `'authenticated'`: `appId` + `accountId` with `authToken` or an `Authorization` header. Every flag.
+ * - `'public'`: `appId` + `accountId` without credentials, or `public: true`. Public flags only, no event streams.
+ * - `'proxied'`: `endpoint`, `ofrepBaseUrl` or a custom `fetch`. The URL is used as given and the
+ *   provider behaves as authenticated, because a proxy may add credentials the SDK cannot see.
+ */
+export type FlagshipAccessMode = 'authenticated' | 'public' | 'proxied';
+
+/** How a provider currently learns about configuration changes. See `provider.changeDetection`. */
+export interface FlagshipChangeDetectionStatus {
+	access: FlagshipAccessMode;
+	/** `'stream'`: an event stream; `'polling'`: periodic refreshes; `'none'`: no background refresh. */
+	mode: 'stream' | 'polling' | 'none';
+	/** True while polling stands in for an event stream, including the always-on fallback without credentials. */
+	fallback: boolean;
+	/** Why there is no event stream, e.g. `'no credentials'` or `'no event stream advertised'`. */
+	reason?: string;
+	/** When the provider entered this state. */
+	since: Date;
+}
+
+export interface FlagshipEventStream {
+	type: string;
+	url?: string;
+	endpoint?: { origin?: string; requestUri: string };
+	inactivityDelaySec?: number;
+}
+
+export interface FlagshipBulkEvaluationResponse {
+	flags: Array<FlagshipBulkEvaluationResult>;
+	eventStreams?: Array<FlagshipEventStream>;
+	metadata?: { version?: string };
+	etag?: string;
+}
+
+export interface FlagshipDefinitionsResponse {
+	// Definitions are validated as EvalFlag objects at the local-evaluation boundary.
+	// oxlint-disable-next-line quality/no-unsafe-dictionary-type
+	flags: Record<string, unknown>;
+	etag: string;
+	eventStreams?: Array<FlagshipEventStream>;
+	metadata?: { version?: string };
 }
 
 /**
@@ -224,7 +357,9 @@ export interface FlagshipEvaluationResponse {
  * }
  * ```
  */
-export type FlagshipBinding = Flagship;
+export type FlagshipBinding = Flagship & {
+	getConfigurationVersion?(): Promise<string | null>;
+};
 
 /**
  * Evaluation details returned by the Flagship binding's `*Details` methods.
@@ -257,6 +392,8 @@ export interface FlagshipBindingProviderOptions {
 	 * @default false
 	 */
 	logging?: boolean;
+
+	configurationVersionCheckInterval?: number;
 }
 
 /**
@@ -306,6 +443,9 @@ export interface FlagshipLocalEvaluationOptions {
 	 * @default 30_000
 	 */
 	refreshInterval?: number;
+	configurationEvents?: boolean;
+	eventSource?: typeof EventSource;
+	inactivityDelaySec?: number;
 }
 
 /**

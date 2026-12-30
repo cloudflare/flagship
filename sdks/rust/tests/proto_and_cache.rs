@@ -6072,3 +6072,19 @@ fn sse_discovery_skips_disallowed_http_entry_and_selects_subsequent_https_entry(
         "http://insecure.example.com/events"
     );
 }
+
+#[test]
+fn requests_identify_the_sdk_and_its_version() {
+    let headers = merge_request_headers(&RequestOptions::default(), true, true, &[]).unwrap();
+    assert_eq!(
+        headers["flagship-sdk"],
+        concat!("rust/", env!("CARGO_PKG_VERSION"))
+    );
+
+    let options = RequestOptions {
+        static_headers: vec![("Flagship-SDK".to_owned(), "wrapper/1.0.0".to_owned())],
+        ..RequestOptions::default()
+    };
+    let headers = merge_request_headers(&options, true, true, &[]).unwrap();
+    assert_eq!(headers["flagship-sdk"], "wrapper/1.0.0");
+}

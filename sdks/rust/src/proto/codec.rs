@@ -59,6 +59,10 @@ pub const DEFAULT_BASE_URL: &str = "https://api.cloudflare.com";
 pub const DEFAULT_USER_AGENT: &str =
     concat!("cloudflare-flagship-rust/", env!("CARGO_PKG_VERSION"));
 
+/// Request header identifying the SDK and its version, e.g. `Flagship-SDK: rust/0.8.0`.
+const SDK_HEADER: &str = "flagship-sdk";
+const SDK_HEADER_VALUE: &str = concat!("rust/", env!("CARGO_PKG_VERSION"));
+
 /// Request header advertising Flagship SSE configuration-event capability.
 pub const EVENT_STREAM_CAPABILITY_HEADER: &str = "flagship-event-stream";
 
@@ -819,6 +823,7 @@ pub fn merge_request_headers(
     let ua_str = options.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT);
     let (_, ua_val) = validate_header_pair("user-agent", ua_str)?;
     headers.insert(USER_AGENT, ua_val);
+    headers.insert(SDK_HEADER, HeaderValue::from_static(SDK_HEADER_VALUE));
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
     if has_json_body {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));

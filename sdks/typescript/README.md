@@ -199,13 +199,14 @@ Return the evaluations and advertised `eventStreams` to the browser, preserving 
 
 Whenever the provider polls, its credentials decide the endpoint. The access mode is fixed when the provider is constructed:
 
-| Configuration                                                                                               | Access mode       | Requests go to                             | Flags        |
-| ----------------------------------------------------------------------------------------------------------- | ----------------- | ------------------------------------------ | ------------ |
-| `accountId` + `appId` with `authToken`, or an `Authorization` header in `headers` or `fetchOptions.headers` | `'authenticated'` | The authenticated endpoint                 | All          |
-| `accountId` + `appId` with none of those                                                                    | `'public'`        | The public endpoint, with no credentials   | Public only  |
-| `ofrepBaseUrl`, `endpoint`, or a custom `fetch`                                                             | `'proxied'`       | The URL as given; behaves as authenticated | As the proxy |
+| Configuration                                                                                               | Access mode       | Requests go to                             | Flags             |
+| ----------------------------------------------------------------------------------------------------------- | ----------------- | ------------------------------------------ | ----------------- |
+| `accountId` + `appId` with `authToken`, or an `Authorization` header in `headers` or `fetchOptions.headers` | `'authenticated'` | The authenticated endpoint                 | All               |
+| `accountId` + `appId` with none of those                                                                    | `'public'`        | The public endpoint, with no credentials   | Public only       |
+| `public: true` on the client provider, with any URL                                                         | `'public'`        | The URL as given, or the public endpoint   | Public flags only |
+| `ofrepBaseUrl`, `endpoint`, or a custom `fetch`                                                             | `'proxied'`       | The URL as given; behaves as authenticated | As the proxy      |
 
-No option selects the endpoint, and no combination of options is rejected because of the access mode.
+Only `public: true` overrides this, and no combination of options is rejected because of the access mode.
 
 | Option                 | Values                         | Default                                                     | Meaning                                                                                                                                                                         |
 | ---------------------- | ------------------------------ | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -326,7 +327,21 @@ export async function flagshipProxy(request: Request): Promise<Response> {
 | Not cache responses that contain `eventStreams`, which carry a short-lived token    | Clients get expired stream URLs                        |
 | Keep the token server-side, and authorize the browser user before forwarding        | Anyone who can reach the proxy can evaluate every flag |
 
-If no response advertises a stream, the provider polls if the fallback is on and, with `logging: true`, warns once. Pointing `ofrepBaseUrl` at a public base URL (`.../apps/{appId}/public`) works too: no stream is advertised, so turn the fallback on to see changes; it polls every 60 seconds unless you set `fallbackPollInterval`.
+If no response advertises a stream, the provider polls if the fallback is on and, with `logging: true`, warns once.
+
+#### Use a custom public URL
+
+If `ofrepBaseUrl` or `endpoint` serves an app's public routes, set `public: true`:
+
+```typescript
+new FlagshipClientProvider({
+  ofrepBaseUrl: 'https://flags.example.com/apps/app-abc123/public',
+  public: true,
+  fallbackPollInterval: 30_000,
+});
+```
+
+The provider keeps your URL and otherwise behaves as it does without credentials: it sends no credentials or custom headers, doesn't ask for an event stream, and treats a `401` as an app without public flags instead of a fatal error.
 
 To use any other OFREP-compatible server, pass its `ofrepBaseUrl` and `headers`. The client provider's default request timeout is 10 seconds. Instead of forwarding `Origin`, a backend can also broker stream URLs itself, as described in [Broker browser SSE stream URLs](#broker-browser-sse-stream-urls).
 
@@ -351,6 +366,8 @@ const { access, mode, fallback, reason, since } = provider.changeDetection;
 `access` is `'authenticated'`, `'public'` or `'proxied'`; `mode` is `'stream'`, `'polling'` or `'none'`. `mode` is `'stream'` from the moment the provider connects to an advertised stream, and `'none'` after the server rejects its credentials. `fallback` is true while polling stands in for a stream, including without credentials (`reason: 'no credentials'`). Use it to show "live" or "refreshing every 60 s", or to spot a provider that is in public mode by mistake. `TelemetryHook` records `access` and `changeDetectionMode` on its events when it is created with `{ provider }`.
 
 With `logging: true`, the provider logs once when it starts in public mode, once when real-time updates are lost and once when they resume. Polls are logged only when they fail.
+
+After a change event, the provider refetches until the server answers, waiting up to 30 seconds between attempts. If the change was already replaced, it applies the later version. If the server still returns the version from before the change, the provider retries up to five times and then waits for the next event.
 
 Event stream URLs can carry credentials such as short-lived tokens. Don't log or store them.
 

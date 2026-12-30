@@ -182,6 +182,15 @@ export interface FlagshipClientProviderOptions extends FlagshipProviderOptions {
 	 */
 	ofrepBaseUrl?: string;
 	/**
+	 * Set to `true` when `ofrepBaseUrl` or `endpoint` serves an app's public routes. The provider then
+	 * behaves as it does with `appId` and `accountId` but no credentials: it sends no credentials or
+	 * custom headers, never asks for an event stream, and treats a `401` as an app without public
+	 * flags. Without it, a custom URL is treated as a proxy that may add credentials.
+	 *
+	 * @default false
+	 */
+	public?: boolean;
+	/**
 	 * Headers sent with every OFREP request, such as `Authorization`. Headers in
 	 * `fetchOptions.headers` take precedence.
 	 */
@@ -242,7 +251,7 @@ export interface FlagshipClientProviderOptions extends FlagshipProviderOptions {
  * Which endpoint a provider talks to, derived once from its configuration.
  *
  * - `'authenticated'`: `appId` + `accountId` with `authToken` or an `Authorization` header. Every flag.
- * - `'public'`: `appId` + `accountId` without credentials. Public flags only, no event streams.
+ * - `'public'`: `appId` + `accountId` without credentials, or `public: true`. Public flags only, no event streams.
  * - `'proxied'`: `endpoint`, `ofrepBaseUrl` or a custom `fetch`. The URL is used as given and the
  *   provider behaves as authenticated, because a proxy may add credentials the SDK cannot see.
  */

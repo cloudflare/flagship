@@ -3,7 +3,8 @@ import { ErrorCode, OpenFeatureEventEmitter, ProviderEvents, ProviderFatalError 
 import { LRUCache } from 'lru-cache';
 import { formatSeconds, PUBLIC_FLAG_NOT_FOUND_MESSAGE, resolveAccessMode, toPublicOptions } from './access.js';
 import { FlagshipClient, httpStatus, isAuthFailure, resolveDefinitionsEndpoint } from './client.js';
-import { hasUsableStream, observedVersion, SseManager } from './sse-manager.js';
+import { hasUsableStream, settlesChange, SseManager } from './sse-manager.js';
+import type { PendingChange, RefetchOutcome } from './sse-manager.js';
 import { normalizeEvaluationContext } from './context.js';
 import type { NormalizedContextValue } from './context.js';
 import { evaluateFlag, FlagConfigError } from './local/evaluate.js';
@@ -134,14 +135,20 @@ export class FlagshipServerProvider implements Provider {
 
 	/** TTL + LRU response cache; `undefined` when caching is disabled. */
 	private readonly cache: LRUCache<string, ResolutionDetails<unknown>> | undefined;
+	/** Advances on every invalidation, so an evaluation that started before one is not cached after it. */
+	private cacheGeneration = 0;
 
 	/** Immutable definitions snapshot swapped atomically on refresh. */
 	private snapshot: Record<string, EvalFlag> | undefined;
-	private etag: string | undefined;
-	/** Configuration version of the current snapshot, compared against event versions. */
-	private version: string | undefined;
+	/** HTTP `ETag` of the definitions response, for `If-None-Match`. */
+	private responseEtag: string | undefined;
+	/** `metadata.version` of the last applied definitions or change-event response. */
+	private configurationVersion: string | undefined;
 	private lastFetch = 0;
 	private refreshInFlight: Promise<void> | undefined;
+	/** Order in which refreshes were sent, and the newest one whose response was applied. */
+	private refreshSeq = 0;
+	private appliedSeq = 0;
 	/**
 	 * Generation counter for the local-evaluation lifecycle. Bumped on every
 	 * `initialize()` and `onClose()` so in-flight fetches from a previous
@@ -330,6 +337,8 @@ export class FlagshipServerProvider implements Provider {
 		if (!this.client) {
 			return;
 		}
+		// The stream callbacks belong to the session that created them, so a new session needs new ones.
+		this.resetEvents();
 		if (!this.localEvaluation) {
 			if (this.configurationEvents) {
 				await this.initializeRemoteEvents();
@@ -342,8 +351,8 @@ export class FlagshipServerProvider implements Provider {
 		this.localReady = false;
 		this.stale = false;
 		this.snapshot = undefined;
-		this.etag = undefined;
-		this.version = undefined;
+		this.responseEtag = undefined;
+		this.configurationVersion = undefined;
 		this.lastFetch = 0;
 		this.refreshInFlight = undefined;
 		const epoch = this.epoch;
@@ -354,12 +363,29 @@ export class FlagshipServerProvider implements Provider {
 		}
 	}
 
+	private resetEvents(): void {
+		this.eventSse?.disconnect();
+		this.eventSse = undefined;
+		this.streamDownReason = undefined;
+		this.updateDetection();
+	}
+
+	private invalidateCache(): void {
+		this.cacheGeneration += 1;
+		this.cache?.clear();
+	}
+
 	private async initializeRemoteEvents(): Promise<void> {
 		const epoch = ++this.epoch;
+		this.stale = false;
+		this.configurationVersion = undefined;
 		const response = await this.client!.evaluateAllResponse({}, undefined, undefined, true);
 		if (epoch !== this.epoch) {
 			return;
 		}
+		// Evaluations cached by a previous session can predate this response.
+		this.invalidateCache();
+		this.configurationVersion = response.metadata?.version;
 		this.connectRemoteSse(response.eventStreams, epoch);
 	}
 
@@ -376,12 +402,13 @@ export class FlagshipServerProvider implements Provider {
 		this.eventSse ??= new SseManager(
 			{
 				...this.streamCallbacks,
-				onRefetch: (metadata, attempt) => this.refreshRemoteEvents(epoch, metadata?.etag, attempt === 0),
+				configurationVersion: () => this.configurationVersion,
+				onRefetch: (change, first) => this.refreshRemoteEvents(epoch, change, first),
 				onReconnect: (reason, message) => {
 					if (reason === 'error') {
 						this.markStale(message);
 					}
-					return this.refreshRemoteEvents(epoch, undefined, false);
+					return this.refreshRemoteEvents(epoch);
 				},
 			},
 			this.EventSourceImpl,
@@ -391,25 +418,32 @@ export class FlagshipServerProvider implements Provider {
 		this.updateDetection();
 	}
 
-	private async refreshRemoteEvents(epoch: number, expectedVersion?: string, configurationEvent = true): Promise<string | undefined> {
+	private async refreshRemoteEvents(epoch: number, change: PendingChange = {}, configurationEvent = false): Promise<RefetchOutcome> {
+		const seq = ++this.refreshSeq;
 		try {
-			const response = await this.client!.evaluateAllResponse({}, expectedVersion, undefined, !this.eventSse?.active);
+			const response = await this.client!.evaluateAllResponse({}, change.pendingConfigurationVersion, undefined, !this.eventSse?.active);
 			if (epoch !== this.epoch) {
-				return undefined;
+				return 'unanswered';
 			}
-			this.cache?.clear();
+			const version = response.metadata?.version;
+			let versionChanged = false;
+			if (seq > this.appliedSeq) {
+				this.appliedSeq = seq;
+				versionChanged = version !== undefined && version !== this.configurationVersion;
+				this.configurationVersion = version ?? this.configurationVersion;
+			}
+			this.invalidateCache();
 			this.recover();
 			this.connectRemoteSse(response.eventStreams, epoch);
-			if (configurationEvent) {
+			if (configurationEvent || versionChanged) {
 				this.events.emit(ProviderEvents.ConfigurationChanged);
 			}
-			return observedVersion(expectedVersion, response);
+			return settlesChange(change, response);
 		} catch (error) {
-			if (epoch !== this.epoch) {
-				return undefined;
+			if (epoch === this.epoch && seq > this.appliedSeq) {
+				this.markStale(error instanceof Error ? error.message : String(error));
 			}
-			this.markStale(error instanceof Error ? error.message : String(error));
-			return undefined;
+			return 'unanswered';
 		}
 	}
 
@@ -421,18 +455,15 @@ export class FlagshipServerProvider implements Provider {
 		this.localReady = false;
 		this.stale = false;
 		this.snapshot = undefined;
-		this.etag = undefined;
-		this.version = undefined;
+		this.responseEtag = undefined;
+		this.configurationVersion = undefined;
 		this.lastFetch = 0;
 		this.refreshInFlight = undefined;
 		this.bindingVersion = undefined;
 		this.bindingVersionCheckedAt = 0;
 		this.bindingVersionInFlight = undefined;
-		this.eventSse?.disconnect();
-		this.eventSse = undefined;
-		this.streamDownReason = undefined;
-		this.updateDetection();
-		this.cache?.clear();
+		this.resetEvents();
+		this.invalidateCache();
 	}
 
 	async resolveBooleanEvaluation(
@@ -498,8 +529,9 @@ export class FlagshipServerProvider implements Provider {
 			return { ...cached, reason: 'CACHED' };
 		}
 
+		const generation = this.cacheGeneration;
 		const result = await this.resolve(flagKey, defaultValue, context, expectedType, logger);
-		if (isCacheable(result)) {
+		if (generation === this.cacheGeneration && isCacheable(result)) {
 			this.cache.set(key, result);
 		}
 		return result;
@@ -527,7 +559,7 @@ export class FlagshipServerProvider implements Provider {
 				return;
 			}
 			if (version && this.bindingVersion && version !== this.bindingVersion) {
-				this.cache?.clear();
+				this.invalidateCache();
 				this.events.emit(ProviderEvents.ConfigurationChanged);
 			}
 			this.bindingVersion = version;
@@ -685,38 +717,46 @@ export class FlagshipServerProvider implements Provider {
 		initial: boolean,
 		log: Logger | undefined,
 		epoch: number,
-		expectedVersion?: string,
+		change: PendingChange = {},
 		configurationEvent = false,
-	): Promise<string | undefined> {
+	): Promise<RefetchOutcome> {
+		const seq = ++this.refreshSeq;
 		try {
 			const previous = this.snapshot;
-			const previousEtag = this.etag;
+			const previousEtag = this.responseEtag;
 			// A 304 carries no stream descriptor, so skip the conditional request
 			// whenever a replacement stream is needed.
 			const requestStream = this.configurationEvents && !this.eventSse?.active;
 			const result = await this.client!.fetchDefinitionsResponse(
-				requestStream ? undefined : this.etag,
-				expectedVersion,
+				requestStream ? undefined : this.responseEtag,
+				change.pendingConfigurationVersion,
 				undefined,
 				requestStream,
 			);
 			// Stale session (closed or superseded by a newer initialize).
 			if (epoch !== this.epoch) {
-				return undefined;
+				return 'unanswered';
 			}
 
 			if (result === 'not-modified') {
 				this.lastFetch = Date.now();
 				this.recover();
 				log?.debug('[Flagship] Definitions not modified (304)');
-				return this.version;
+				return settlesChange(change, { metadata: { version: this.configurationVersion } });
 			}
-			this.version = result.metadata?.version;
+			if (seq < this.appliedSeq) {
+				// A later request was already applied, so these definitions may be older. Only the
+				// stream descriptors are still of use.
+				this.connectLocalSse(result.eventStreams, epoch);
+				return settlesChange(change, { metadata: { version: this.configurationVersion } });
+			}
+			this.appliedSeq = seq;
+			this.configurationVersion = result.metadata?.version;
 
 			// Only validate the top-level shape; individual malformed flags are
 			// left in the snapshot and surface PARSE_ERROR at evaluation time.
 			this.snapshot = result.flags as Record<string, EvalFlag>;
-			this.etag = result.etag || undefined;
+			this.responseEtag = result.etag || undefined;
 			if (!result.etag) {
 				log?.debug('[Flagship] Definitions response had no ETag; conditional refresh (304) is unavailable');
 			}
@@ -724,14 +764,14 @@ export class FlagshipServerProvider implements Provider {
 			this.recover();
 			log?.debug(`[Flagship] Definitions snapshot updated (${Object.keys(this.snapshot).length} flags)`);
 			this.connectLocalSse(result.eventStreams, epoch);
-			if (!initial && (configurationEvent || this.etag !== previousEtag)) {
+			if (!initial && (configurationEvent || this.responseEtag !== previousEtag)) {
 				const flagsChanged = changedDefinitionKeys(previous, this.snapshot);
 				this.events.emit(ProviderEvents.ConfigurationChanged, flagsChanged.length > 0 ? { flagsChanged } : undefined);
 			}
-			return observedVersion(expectedVersion, result);
+			return settlesChange(change, result);
 		} catch (error) {
-			if (epoch !== this.epoch) {
-				return undefined;
+			if (epoch !== this.epoch || seq < this.appliedSeq) {
+				return 'unanswered';
 			}
 			this.lastFetch = Date.now();
 			const message = error instanceof Error ? error.message : String(error);
@@ -740,7 +780,7 @@ export class FlagshipServerProvider implements Provider {
 			}
 			this.markStale(message);
 			log?.warn(`[Flagship] Definitions refresh failed; keeping last good snapshot: ${message}`);
-			return undefined;
+			return 'unanswered';
 		}
 	}
 
@@ -757,7 +797,8 @@ export class FlagshipServerProvider implements Provider {
 		this.eventSse ??= new SseManager(
 			{
 				...this.streamCallbacks,
-				onRefetch: (metadata, attempt) => this.fetchAndApplySnapshot(false, undefined, epoch, metadata?.etag, attempt === 0),
+				configurationVersion: () => this.configurationVersion,
+				onRefetch: (change, first) => this.fetchAndApplySnapshot(false, undefined, epoch, change, first),
 				onReconnect: (reason, message) => {
 					if (reason === 'error' && !this.refreshCoversStream) {
 						this.markStale(message);

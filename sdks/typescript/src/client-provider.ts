@@ -16,8 +16,8 @@ import {
 import { FlagshipClient, httpStatus, isAuthFailure, retryAfterMs } from './client.js';
 import type { BulkFetchOptions } from './client.js';
 import { toFlagMetadata } from './metadata.js';
-import { hasUsableStream, observedVersion, SseManager } from './sse-manager.js';
-import type { RefetchMetadata } from './sse-manager.js';
+import { hasUsableStream, settlesChange, SseManager } from './sse-manager.js';
+import type { PendingChange, RefetchOutcome } from './sse-manager.js';
 import { FlagshipError, FlagshipErrorCode } from './types.js';
 import type {
 	FlagshipAccessMode,
@@ -97,13 +97,14 @@ export class FlagshipClientProvider implements Provider {
 	private sse?: SseManager;
 	private visibility?: () => void;
 	private currentStatus: ProviderStatus = ProviderStatus.NOT_READY;
-	private currentVersion?: string;
+	/** `metadata.version` of the applied bulk response. */
+	private configurationVersion?: string;
 	private context: EvaluationContext = {};
-	/** HTTP `ETag` of the cached bulk response, for `If-None-Match`. Distinct from the configuration version. */
-	private etag?: string;
+	/** HTTP `ETag` of the cached bulk response, for `If-None-Match`. It validates one context's results, not the configuration. */
+	private responseEtag?: string;
 	/** No bulk request is sent before this time, per the server's `Retry-After`. */
 	private blockedUntil = 0;
-	private revalidating?: Promise<string | undefined>;
+	private revalidating?: Promise<RefetchOutcome>;
 	private epoch = 0;
 	private detectionStatus: FlagshipChangeDetectionStatus;
 	/** Why there is no working event stream. Set only in `'sse'` mode with credentials or a proxy. */
@@ -131,7 +132,8 @@ export class FlagshipClientProvider implements Provider {
 		this.access = resolveAccessMode(options);
 		this.urlSource = options.ofrepBaseUrl !== undefined ? 'ofrepBaseUrl' : options.endpoint ? 'endpoint' : 'the custom fetch';
 		const merged = resolveOfrepOptions(options);
-		const resolved = this.access === 'public' ? toPublicOptions(merged) : resolveRelativeEndpoint(merged);
+		const absolute = resolveRelativeEndpoint(merged);
+		const resolved = this.access === 'public' ? toPublicOptions(absolute) : absolute;
 		this.client = new FlagshipClient({ ...resolved, timeout: options.timeout ?? DEFAULT_TIMEOUT_MS });
 		this.detection = options.changeDetection ?? 'sse';
 		this.pollInterval = this.interval('pollInterval', options.pollInterval);
@@ -155,7 +157,9 @@ export class FlagshipClientProvider implements Provider {
 					: `polling for changes every ${formatSeconds(interval)} instead of streaming`;
 			this.log(
 				'info',
-				`No credentials configured: evaluating public flags only, and ${changes}. Pass authToken to evaluate every flag and stream changes.`,
+				options.public
+					? `Evaluating public flags only, and ${changes}.`
+					: `No credentials configured: evaluating public flags only, and ${changes}. Pass authToken to evaluate every flag and stream changes.`,
 			);
 			if (hasCustomHeaders(options)) {
 				this.log('debug', 'Configured request headers are not sent to the public endpoint');
@@ -200,8 +204,8 @@ export class FlagshipClientProvider implements Provider {
 		}
 		this.visibility = undefined;
 		this.cache.clear();
-		this.currentVersion = undefined;
-		this.etag = undefined;
+		this.configurationVersion = undefined;
+		this.responseEtag = undefined;
 		this.revalidating = undefined;
 		this.streamDownReason = undefined;
 		this.pollFailures = 0;
@@ -269,7 +273,7 @@ export class FlagshipClientProvider implements Provider {
 		const epoch = ++this.epoch;
 		clearTimeout(this.timer);
 		this.context = context;
-		this.etag = undefined;
+		this.responseEtag = undefined;
 		this.revalidating = undefined;
 		this.pollFailures = 0;
 		this.noPublicFlags = false;
@@ -370,7 +374,8 @@ export class FlagshipClientProvider implements Provider {
 		}
 		this.sse ??= new SseManager(
 			{
-				onRefetch: (metadata, attempt) => this.refresh('hint', metadata, attempt === 0),
+				configurationVersion: () => this.configurationVersion,
+				onRefetch: (change, first) => this.applyRefresh('hint', change, first),
 				// Both reasons need a fresh stream URL, which a 304 cannot carry, and
 				// a resume after inactivity must refetch unconditionally.
 				onReconnect: (reason, message) => {
@@ -485,9 +490,13 @@ export class FlagshipClientProvider implements Provider {
 	}
 
 	private schedulePoll(epoch: number): void {
+		// A poll for a previous context must not cancel the current context's timer.
+		if (epoch !== this.epoch) {
+			return;
+		}
 		clearTimeout(this.timer);
 		const delay = this.pollDelay();
-		if (delay === undefined || epoch !== this.epoch || this.paused || this.contextRejected || this.currentStatus === ProviderStatus.FATAL) {
+		if (delay === undefined || this.paused || this.contextRejected || this.currentStatus === ProviderStatus.FATAL) {
 			return;
 		}
 		const poll = async () => {
@@ -572,36 +581,40 @@ export class FlagshipClientProvider implements Provider {
 		}
 	}
 
-	private refresh(kind: RefreshKind, metadata?: RefetchMetadata, configurationEvent = false): Promise<string | undefined> {
+	private refresh(kind: 'discover' | 'revalidate'): Promise<RefetchOutcome> {
 		if (kind !== 'revalidate') {
-			return this.applyRefresh(kind, metadata, configurationEvent);
+			return this.applyRefresh(kind);
 		}
 		// Coalesce overlapping poll and foreground refreshes.
-		this.revalidating ??= this.applyRefresh(kind, undefined, false).finally(() => (this.revalidating = undefined));
+		if (!this.revalidating) {
+			const pending = this.applyRefresh(kind).finally(() => {
+				if (this.revalidating === pending) {
+					this.revalidating = undefined;
+				}
+			});
+			this.revalidating = pending;
+		}
 		return this.revalidating;
 	}
 
-	private async applyRefresh(
-		kind: RefreshKind,
-		metadata: RefetchMetadata | undefined,
-		configurationEvent: boolean,
-	): Promise<string | undefined> {
+	/** Refreshes the cache and reports whether the response covers `change`, if one was given. */
+	private async applyRefresh(kind: RefreshKind, change: PendingChange = {}, configurationEvent = false): Promise<RefetchOutcome> {
 		if (this.currentStatus === ProviderStatus.FATAL || this.contextRejected) {
-			return undefined;
+			return 'unanswered';
 		}
 		const epoch = this.epoch;
 		const seq = ++this.requestSeq;
 		try {
-			const response = await this.fetchAll(kind, 'refresh', metadata);
+			const response = await this.fetchAll(kind, 'refresh', change);
 			if (epoch !== this.epoch) {
-				return undefined;
+				return 'unanswered';
 			}
 			this.pollFailures = 0;
 			this.noPublicFlags = false;
 			this.retrying = false;
 			this.recover();
 			if (response === 'not-modified') {
-				return this.currentVersion;
+				return settlesChange(change, { metadata: { version: this.configurationVersion } });
 			}
 			if (seq < this.appliedSeq) {
 				// A request sent after this one has already been applied, so these evaluations
@@ -610,11 +623,11 @@ export class FlagshipClientProvider implements Provider {
 				if (configurationEvent) {
 					this.events.emit(ProviderEvents.ConfigurationChanged);
 				}
-				return this.currentVersion;
+				return settlesChange(change, { metadata: { version: this.configurationVersion } });
 			}
 			this.appliedSeq = seq;
 			const previous = this.cache;
-			const previousVersion = this.currentVersion;
+			const previousVersion = this.configurationVersion;
 			this.apply(response);
 			const flagsChanged = changedKeys(previous, this.cache);
 			const versionChanged = Boolean(response.metadata?.version && response.metadata.version !== previousVersion);
@@ -623,12 +636,13 @@ export class FlagshipClientProvider implements Provider {
 			if (flagsChanged.length > 0 || (kind !== 'revalidate' && (configurationEvent || versionChanged))) {
 				this.events.emit(ProviderEvents.ConfigurationChanged, flagsChanged.length > 0 ? { flagsChanged } : undefined);
 			}
-			return observedVersion(metadata?.etag, response);
+			return settlesChange(change, response);
 		} catch (error) {
-			if (epoch === this.epoch) {
+			// Once a later request was applied, this failure says nothing about the current state.
+			if (epoch === this.epoch && seq > this.appliedSeq) {
 				this.refreshFailed(error, kind);
 			}
-			return undefined;
+			return 'unanswered';
 		}
 	}
 
@@ -649,8 +663,8 @@ export class FlagshipClientProvider implements Provider {
 			const serving = this.currentStatus === ProviderStatus.READY || this.currentStatus === ProviderStatus.STALE;
 			const announced = this.noPublicFlags;
 			this.cache = new Map();
-			this.etag = undefined;
-			this.currentVersion = undefined;
+			this.responseEtag = undefined;
+			this.configurationVersion = undefined;
 			this.noPublicFlags = true;
 			this.pollFailures = 0;
 			this.currentStatus = ProviderStatus.ERROR;
@@ -701,8 +715,8 @@ export class FlagshipClientProvider implements Provider {
 
 	private apply(response: FlagshipBulkEvaluationResponse): void {
 		this.cache = toCache(response);
-		this.etag = response.etag;
-		this.currentVersion = response.metadata?.version ?? this.currentVersion;
+		this.responseEtag = response.etag;
+		this.configurationVersion = response.metadata?.version ?? this.configurationVersion;
 	}
 
 	private markStale(message: string): void {
@@ -751,7 +765,7 @@ export class FlagshipClientProvider implements Provider {
 	private async fetchAll(
 		kind: RefreshKind,
 		phase: string,
-		metadata?: RefetchMetadata,
+		change?: PendingChange,
 	): Promise<FlagshipBulkEvaluationResponse | 'not-modified'> {
 		if (Date.now() < this.blockedUntil) {
 			throw new Error(RATE_LIMIT_BLOCK_MESSAGE);
@@ -762,8 +776,12 @@ export class FlagshipClientProvider implements Provider {
 			kind === 'discover'
 				? { requestEventStream: supportsStream }
 				: kind === 'hint'
-					? { ifNoneMatch: this.etag, flagConfigEtag: metadata?.etag, flagConfigLastModified: metadata?.lastModified }
-					: { ifNoneMatch: this.etag, requestEventStream: supportsStream && !this.sse?.active };
+					? {
+							ifNoneMatch: this.responseEtag,
+							flagConfigEtag: change?.pendingConfigurationVersion,
+							flagConfigLastModified: change?.lastModified,
+						}
+					: { ifNoneMatch: this.responseEtag, requestEventStream: supportsStream && !this.sse?.active };
 		try {
 			return await this.client.fetchBulk(this.context, request);
 		} catch (error) {

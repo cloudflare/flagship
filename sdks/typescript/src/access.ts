@@ -14,14 +14,18 @@ export const PUBLIC_FLAG_NOT_FOUND_MESSAGE =
 /**
  * Derives the access mode from configuration. It is fixed for the lifetime of a provider.
  *
+ * - `public: true`: `'public'`, whichever URL is configured.
  * - `endpoint`, `ofrepBaseUrl` or a custom `fetch`: `'proxied'`. The URL is used as given,
  *   because a backend proxy or service binding may add credentials the SDK cannot see.
  * - `appId` + `accountId` with `authToken` or an `Authorization` header: `'authenticated'`.
  * - `appId` + `accountId` with neither: `'public'`.
  */
 export function resolveAccessMode(
-	options: FlagshipProviderOptions & { ofrepBaseUrl?: string; headers?: Record<string, string> },
+	options: FlagshipProviderOptions & { ofrepBaseUrl?: string; headers?: Record<string, string>; public?: boolean },
 ): FlagshipAccessMode {
+	if (options.public) {
+		return 'public';
+	}
 	if (options.endpoint || options.ofrepBaseUrl !== undefined || options.fetch) {
 		return 'proxied';
 	}
@@ -42,21 +46,28 @@ function hasAuthorization(headers: HeadersInit | undefined): boolean {
  * Public routes take no credentials and, in browsers, allow only the `Content-Type` and
  * `If-None-Match` request headers. Configured headers are therefore dropped, request bodies
  * are sent as `text/plain` so they need no CORS preflight, and cookies are omitted by default.
- * Options without both `appId` and `accountId` are returned unchanged, so the client reports
- * the missing field.
+ * An explicit `endpoint` is kept, with the same request settings. Options without an `endpoint` or
+ * both `appId` and `accountId` are returned unchanged, so the client reports the missing field.
  */
 export function toPublicOptions<T extends FlagshipProviderOptions>(options: T): T {
 	const { appId, accountId, baseUrl } = options;
-	if (!appId || !accountId) {
+	let endpoint = options.endpoint;
+	if (appId) {
+		if (!accountId || endpoint) {
+			return options;
+		}
+		const base = (baseUrl || FLAGSHIP_DEFAULT_BASE_URL).replace(/\/+$/, '');
+		endpoint = `${base}/client/v4/accounts/${encodeURIComponent(accountId)}/flagship/apps/${encodeURIComponent(appId)}/public/evaluate`;
+	}
+	if (!endpoint) {
 		return options;
 	}
-	const base = (baseUrl || FLAGSHIP_DEFAULT_BASE_URL).replace(/\/+$/, '');
 	return {
 		...options,
 		appId: undefined,
 		baseUrl: undefined,
 		authToken: undefined,
-		endpoint: `${base}/client/v4/accounts/${encodeURIComponent(accountId)}/flagship/apps/${encodeURIComponent(appId)}/public/evaluate`,
+		endpoint,
 		fetchOptions: {
 			...options.fetchOptions,
 			credentials: options.fetchOptions?.credentials ?? 'omit',

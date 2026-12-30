@@ -3,8 +3,28 @@ import type { FlagshipEventStream } from './types.js';
 
 type EventSourceConstructor = new (url: string | URL, eventSourceInitDict?: EventSourceInit) => EventSource;
 
-/** Change-event metadata to forward as `flagConfigEtag` and `flagConfigLastModified`. */
-export type RefetchMetadata = { etag?: string; lastModified?: number | string };
+/**
+ * A change announced by an event stream that no response has settled yet.
+ *
+ * `pendingConfigurationVersion` is the event's `etag`, which is sent back as `flagConfigEtag`.
+ * It names an announced configuration, unlike the applied `metadata.version`, and is unrelated
+ * to the HTTP `ETag` of a response, which only validates that response.
+ */
+export type PendingChange = {
+	readonly pendingConfigurationVersion?: string;
+	readonly lastModified?: number | string;
+	/** The configuration version that was applied when the event arrived. */
+	readonly baselineVersion?: string;
+};
+
+/**
+ * How a refetch for a change ended:
+ *
+ * - `'settled'`: the response covers the change.
+ * - `'unchanged'`: the server still serves the configuration from before the change.
+ * - `'unanswered'`: the request failed, so nothing is known about the change.
+ */
+export type RefetchOutcome = 'settled' | 'unchanged' | 'unanswered';
 
 /**
  * Why the manager needs a fresh stream: `'error'` after a dropped or failed
@@ -15,16 +35,16 @@ export type ReconnectReason = 'error' | 'resume';
 
 type Callbacks = {
 	/**
-	 * Refetches after a change. `attempt` is 0 for the event itself and increases for
-	 * retries. Resolves to the configuration version that was actually observed; see
-	 * `observedVersion`.
+	 * Refetches after a change. `first` is true until a refetch for this change was answered.
 	 */
-	onRefetch: (metadata: RefetchMetadata | undefined, attempt: number) => Promise<string | undefined> | void;
+	onRefetch: (change: PendingChange, first: boolean) => Promise<RefetchOutcome>;
+	/** The configuration version that is applied now. */
+	configurationVersion: () => string | undefined;
 	/**
 	 * Refetches and requests fresh stream descriptors. Stream URLs can carry short-lived
 	 * credentials, so the provider must call `connect()` with the new descriptors.
 	 */
-	onReconnect: (reason: ReconnectReason, message: string) => Promise<string | undefined> | void;
+	onReconnect: (reason: ReconnectReason, message: string) => Promise<RefetchOutcome>;
 	/**
 	 * A stream failed or could not be re-established. `failures` counts consecutive
 	 * failures since a stream last opened, so 1 is a single drop. `status` is the HTTP
@@ -41,11 +61,14 @@ const DEBOUNCE_MS = 50;
 /** How long a stream must stay open, unless it delivers an event, before a drop counts as a fresh outage. */
 const HEALTHY_STREAM_MS = 10_000;
 const MAX_METADATA_LENGTH = 256;
+/** Retry delays for a change that no response has settled. The last one repeats. */
+const REFETCH_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16_000, 30_000];
 /**
- * Retry delays when a refetch still observes an older version, e.g. while an edge
- * cache catches up. Bounded so a missed or superseded version cannot loop forever.
+ * Retries while the server still answers with the configuration from before the change, e.g.
+ * until an edge cache catches up. Bounded because a change can also be undone. A request that
+ * fails has no such limit: it says nothing about the change.
  */
-const STALE_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16_000];
+const MAX_UNCHANGED_RETRIES = 5;
 
 export class SseManager {
 	private sources: Array<EventSource> = [];
@@ -59,10 +82,12 @@ export class SseManager {
 	/** Consecutive stream failures since a stream last opened. */
 	private failures = 0;
 	private generation = 0;
-	private pending?: RefetchMetadata;
 	private visibility?: () => void;
-	/** The change event still being fetched or retried, with its next attempt number. */
-	private unconfirmed?: { metadata: RefetchMetadata | undefined; attempt: number };
+	/**
+	 * The newest change that is not settled. Every event creates its own, so a refetch for
+	 * an older event can tell that it was superseded and must not retry or settle anything.
+	 */
+	private pending?: { change: PendingChange; answered: boolean; attempts: number; unchanged: number };
 	private down = false;
 	private stale = false;
 	private idle = false;
@@ -102,8 +127,8 @@ export class SseManager {
 	}
 
 	connect(streams: Array<FlagshipEventStream>): boolean {
-		// Replacing an open stream must not drop a change it announced that is not confirmed yet.
-		const unconfirmed = this.active ? this.unconfirmed : undefined;
+		// Replacing a stream must not drop a change it announced that is not settled yet.
+		const pending = this.pending;
 		const down = this.down;
 		this.disconnect();
 		this.down = down;
@@ -157,8 +182,9 @@ export class SseManager {
 			return false;
 		}
 		this.stale = false;
-		if (unconfirmed) {
-			this.refetch(unconfirmed.metadata, unconfirmed.attempt);
+		if (pending) {
+			this.pending = pending;
+			this.refetch();
 		}
 		return true;
 	}
@@ -182,7 +208,6 @@ export class SseManager {
 		this.retry = undefined;
 		this.reconnect = undefined;
 		this.pending = undefined;
-		this.unconfirmed = undefined;
 		this.down = false;
 		this.idle = false;
 		for (const source of this.sources) {
@@ -202,14 +227,16 @@ export class SseManager {
 		if (data?.type !== 'refetchEvaluation') {
 			return;
 		}
-		this.pending = {};
-		if (isMetadataString(data.etag)) {
-			this.pending.etag = data.etag;
-		}
-		if (isLastModified(data.lastModified)) {
-			this.pending.lastModified = data.lastModified;
-		}
-		this.unconfirmed = { metadata: this.pending, attempt: 0 };
+		this.pending = {
+			change: {
+				pendingConfigurationVersion: isMetadataString(data.etag) ? data.etag : undefined,
+				lastModified: isLastModified(data.lastModified) ? data.lastModified : undefined,
+				baselineVersion: this.callbacks.configurationVersion(),
+			},
+			answered: false,
+			attempts: 0,
+			unchanged: 0,
+		};
 		if (this.debounce) {
 			clearTimeout(this.debounce);
 		}
@@ -219,41 +246,39 @@ export class SseManager {
 		this.retry = undefined;
 		// Coalesce bursts, including the same change arriving on several streams.
 		this.debounce = setTimeout(() => {
-			const metadata = this.pending;
-			this.pending = undefined;
-			this.refetch(metadata, 0);
+			this.debounce = undefined;
+			this.refetch();
 		}, DEBOUNCE_MS);
 	}
 
-	private refetch(metadata: RefetchMetadata | undefined, attempt: number): void {
+	/** Refetches for the pending change, and again with backoff until it is settled or superseded. */
+	private refetch(): void {
+		const pending = this.pending;
+		if (!pending) {
+			return;
+		}
 		const generation = this.generation;
+		const current = () => this.generation === generation && this.pending === pending;
 		void Promise.resolve()
-			.then(async () => {
-				if (this.generation !== generation) {
-					return undefined;
-				}
-				return this.callbacks.onRefetch(metadata, attempt);
-			})
-			.then((observed) => {
-				if (this.generation !== generation) {
+			.then(() => (current() ? this.callbacks.onRefetch(pending.change, !pending.answered) : undefined))
+			.catch((): RefetchOutcome => 'unanswered')
+			.then((outcome) => {
+				if (outcome === undefined || !current()) {
 					return;
 				}
-				const delay = STALE_RETRY_DELAYS_MS[attempt];
-				if (!metadata?.etag || observed === metadata.etag || delay === undefined) {
-					if (this.unconfirmed?.metadata === metadata) {
-						this.unconfirmed = undefined;
-					}
+				if (outcome !== 'unanswered') {
+					pending.answered = true;
+				}
+				if (outcome === 'settled' || (outcome === 'unchanged' && ++pending.unchanged > MAX_UNCHANGED_RETRIES)) {
+					this.pending = undefined;
 					return;
 				}
-				if (this.unconfirmed?.metadata === metadata) {
-					this.unconfirmed = { metadata, attempt: attempt + 1 };
+				// Without an open stream the change stays pending, and the next connection refetches it.
+				if (!this.active) {
+					return;
 				}
-				this.retry = setTimeout(() => this.refetch(metadata, attempt + 1), delay);
-			})
-			.catch(() => {
-				if (this.generation === generation) {
-					this.recoverConnection('error', 'SSE refresh failed');
-				}
+				const delay = REFETCH_RETRY_DELAYS_MS[Math.min(pending.attempts++, REFETCH_RETRY_DELAYS_MS.length - 1)];
+				this.retry = setTimeout(() => this.refetch(), delay);
 			});
 	}
 
@@ -327,6 +352,10 @@ export class SseManager {
 							clearTimeout(this.reconnect);
 						}
 						this.reconnect = undefined;
+						if (this.retry) {
+							clearTimeout(this.retry);
+						}
+						this.retry = undefined;
 						for (const source of this.sources) {
 							source.close();
 						}
@@ -358,19 +387,25 @@ function reconnectDelay(attempt: number): number {
 }
 
 /**
- * The configuration version to report for a change event's refetch. OFREP does not say that
- * `metadata.version` equals the event's `etag`, so the event also counts as observed when the
- * response's `ETag` header matches it, or when there is no version to compare.
+ * Whether a successful response covers an announced change. It does when it names the announced
+ * version, or when it has no version to compare. OFREP doesn't say that `metadata.version` equals
+ * the event's `etag`, so a matching HTTP `ETag` counts too.
+ *
+ * Any version other than the one applied before the event also covers it: the announced version can
+ * be replaced before the first refetch, and Flagship answers a refetch that names a version with that
+ * version or a later one, or else fails it. Versions are opaque, so they can't show which is newer.
+ * An unchanged version can come from a cache that has not caught up.
  */
-export function observedVersion(
-	eventEtag: string | undefined,
+export function settlesChange(
+	change: PendingChange,
 	response: { etag?: string; metadata?: { version?: string } },
-): string | undefined {
+): Exclude<RefetchOutcome, 'unanswered'> {
+	const announced = change.pendingConfigurationVersion;
 	const version = response.metadata?.version;
-	if (eventEtag !== undefined && (version === undefined || (response.etag && opaqueTag(response.etag) === opaqueTag(eventEtag)))) {
-		return eventEtag;
+	if (announced === undefined || version === undefined || version === announced || version !== change.baselineVersion) {
+		return 'settled';
 	}
-	return version;
+	return response.etag && opaqueTag(response.etag) === opaqueTag(announced) ? 'settled' : 'unchanged';
 }
 
 /** An entity tag without its weak prefix and quotes. */

@@ -395,15 +395,16 @@ See [Change detection](./README.md#change-detection) in the README for each setu
 
 `FlagshipClientProvider` also accepts:
 
-| Option                 | Type                           | Default                                       | Description                                                                               |
-| ---------------------- | ------------------------------ | --------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `ofrepBaseUrl`         | `string`                       | —                                             | Base URL of an OFREP server or backend proxy, up to but not including `/ofrep`            |
-| `headers`              | `Record<string, string>`       | —                                             | Headers sent with every request                                                           |
-| `changeDetection`      | `'sse' \| 'polling' \| 'none'` | `'sse'`                                       | How changes are detected after initialization                                             |
-| `streamFallback`       | `'polling' \| 'none'`          | `'none'`; `'polling'` when an interval is set | What an `'sse'` provider does while it has no working stream                              |
-| `fallbackPollInterval` | `number`                       | `60000`; `30000` in public                    | Poll interval in ms while the stream fallback is active; setting it turns the fallback on |
-| `eventSource`          | `typeof EventSource`           | `globalThis.EventSource`                      | `EventSource` implementation                                                              |
-| `inactivityDelaySec`   | `number`                       | `120`                                         | Seconds a hidden page keeps its stream or polling before pausing                          |
+| Option                 | Type                           | Default                                       | Description                                                                                                              |
+| ---------------------- | ------------------------------ | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `ofrepBaseUrl`         | `string`                       | —                                             | Base URL of an OFREP server or backend proxy, up to but not including `/ofrep`                                           |
+| `public`               | `boolean`                      | `false`                                       | Set to `true` when `ofrepBaseUrl` or `endpoint` serves an app's public routes. Sends no credentials and opens no streams |
+| `headers`              | `Record<string, string>`       | —                                             | Headers sent with every request                                                                                          |
+| `changeDetection`      | `'sse' \| 'polling' \| 'none'` | `'sse'`                                       | How changes are detected after initialization                                                                            |
+| `streamFallback`       | `'polling' \| 'none'`          | `'none'`; `'polling'` when an interval is set | What an `'sse'` provider does while it has no working stream                                                             |
+| `fallbackPollInterval` | `number`                       | `60000`; `30000` in public                    | Poll interval in ms while the stream fallback is active; setting it turns the fallback on                                |
+| `eventSource`          | `typeof EventSource`           | `globalThis.EventSource`                      | `EventSource` implementation                                                                                             |
+| `inactivityDelaySec`   | `number`                       | `120`                                         | Seconds a hidden page keeps its stream or polling before pausing                                                         |
 
 Poll intervals under 5000 ms are raised to 5000 ms. Without credentials, configured request headers are not sent: the public endpoint accepts only `Content-Type` and `If-None-Match` from browsers.
 

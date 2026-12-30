@@ -101,7 +101,7 @@ func TestPublicCustomURL(t *testing.T) {
 func TestPublicCustomURLDefaultPollInterval(t *testing.T) {
 	for _, public := range []bool{true, false} {
 		provider := newTestClientProvider(t, ClientProviderOptions{OFREPBaseURL: "https://flags.example.com", Public: public, ChangeDetection: ChangeDetectionPolling, Logger: &recordingLogger{}})
-		access, interval, fallback := AccessProxied, time.Duration(0), 60*time.Second
+		access, interval, fallback := AccessProxied, 60*time.Second, 60*time.Second
 		if public {
 			access, interval, fallback = AccessPublic, 30*time.Second, 30*time.Second
 		}

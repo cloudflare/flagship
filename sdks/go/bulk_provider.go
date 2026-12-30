@@ -97,10 +97,9 @@ type ClientProviderOptions struct {
 	// ChangeDetection defaults to ChangeDetectionSSE.
 	ChangeDetection ChangeDetection
 	// PollInterval is the interval for ChangeDetectionPolling. Values below 5
-	// seconds are raised to 5 seconds. It defaults to 0, which disables timer
-	// polling, except without credentials, where it defaults to
-	// FallbackPollInterval. With ChangeDetectionSSE it is used as
-	// FallbackPollInterval when that is unset, and ignored otherwise.
+	// seconds are raised to 5 seconds. Defaults to FallbackPollInterval. With
+	// ChangeDetectionSSE it is used as FallbackPollInterval when that is unset,
+	// and ignored otherwise.
 	PollInterval time.Duration
 	// StreamFallback selects what ChangeDetectionSSE does while there is no
 	// working stream. Defaults to StreamFallbackPolling when
@@ -339,12 +338,16 @@ func NewClientProvider(options ClientProviderOptions) (*ClientProvider, error) {
 	} else if changeDetection == ChangeDetectionSSE && pollInterval > 0 {
 		debug("PollInterval is ignored with ChangeDetectionSSE; FallbackPollInterval sets the fallback interval")
 	}
-	if changeDetection == ChangeDetectionPolling && pollInterval == 0 && access == AccessPublic {
-		// Without credentials polling is the only way to see changes.
-		pollInterval = fallbackInterval
+	fallbackIntervalUsed := changeDetection == ChangeDetectionSSE
+	if changeDetection == ChangeDetectionPolling && pollInterval == 0 {
+		// Choosing polling is the opt-in, so it needs no interval.
+		pollInterval, fallbackIntervalUsed = fallbackInterval, true
 	}
-	if changeDetection != ChangeDetectionSSE && (options.StreamFallback != "" || options.FallbackPollInterval > 0) {
-		debug("StreamFallback and FallbackPollInterval apply only to ChangeDetectionSSE and are ignored")
+	if options.FallbackPollInterval > 0 && !fallbackIntervalUsed {
+		debug("FallbackPollInterval is ignored: the stream fallback applies only to ChangeDetectionSSE")
+	}
+	if options.StreamFallback != "" && changeDetection != ChangeDetectionSSE {
+		debug("StreamFallback applies only to ChangeDetectionSSE and is ignored")
 	}
 	if changeDetection == ChangeDetectionNone && options.PollInterval > 0 {
 		debug("PollInterval is ignored with ChangeDetectionNone")

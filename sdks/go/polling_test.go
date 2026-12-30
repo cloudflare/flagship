@@ -325,15 +325,14 @@ func TestPollIntervalsHaveMinimumAndDefaults(t *testing.T) {
 	if got := build(ClientProviderOptions{}).fallbackInterval; got != 30*time.Second {
 		t.Fatalf("public fallback interval = %s", got)
 	}
-	// Without credentials, polling without an interval uses the fallback interval.
+	// Polling without an interval uses the fallback interval.
 	if got := build(ClientProviderOptions{ChangeDetection: ChangeDetectionPolling}).pollInterval; got != 30*time.Second {
 		t.Fatalf("public polling interval = %s", got)
 	}
 	if got := build(ClientProviderOptions{ChangeDetection: ChangeDetectionPolling, FallbackPollInterval: 45 * time.Second}).pollInterval; got != 45*time.Second {
 		t.Fatalf("public polling interval = %s", got)
 	}
-	// With credentials, PollInterval keeps its default of no timer polling.
-	if got := build(ClientProviderOptions{AuthToken: "t", ChangeDetection: ChangeDetectionPolling}).pollInterval; got != 0 {
+	if got := build(ClientProviderOptions{AuthToken: "t", ChangeDetection: ChangeDetectionPolling}).pollInterval; got != 60*time.Second {
 		t.Fatalf("authenticated polling interval = %s", got)
 	}
 	// A PollInterval set for SSE keeps working as the fallback interval.
@@ -342,6 +341,33 @@ func TestPollIntervalsHaveMinimumAndDefaults(t *testing.T) {
 	}
 	if got := build(ClientProviderOptions{AuthToken: "t", PollInterval: 20 * time.Second, FallbackPollInterval: 90 * time.Second}).fallbackInterval; got != 90*time.Second {
 		t.Fatalf("explicit fallback interval = %s", got)
+	}
+}
+
+// Choosing polling is enough to poll, with or without credentials.
+func TestPollingWithoutAnIntervalPolls(t *testing.T) {
+	setPollTimings(t, func() {
+		minPollInterval, defaultFallbackPollInterval, defaultPublicPollInterval, pollJitter = 0, 10*time.Millisecond, 10*time.Millisecond, noJitter
+	})
+	for _, token := range []string{"token", ""} {
+		t.Run(fmt.Sprintf("credentials=%v", token != ""), func(t *testing.T) {
+			var calls atomic.Int32
+			server := newAPIServer(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				writeBulk(w, `"e"`, "v", []map[string]any{boolFlag("f", true)}, nil)
+			})
+			provider := newTestClientProvider(t, ClientProviderOptions{
+				AppID: "app", AccountID: "acct", BaseURL: server.URL, AuthToken: token,
+				ChangeDetection: ChangeDetectionPolling, Logger: &recordingLogger{},
+			})
+			if err := provider.Init(openfeature.EvaluationContext{}); err != nil {
+				t.Fatal(err)
+			}
+			if got := provider.ChangeDetection(); got.Mode != ChangeDetectionModePolling || got.Fallback || got.Reason != "" {
+				t.Fatalf("status = %#v", got)
+			}
+			waitFor(t, func() bool { return calls.Load() >= 3 })
+		})
 	}
 }
 

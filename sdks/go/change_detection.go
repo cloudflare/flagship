@@ -74,7 +74,6 @@ const (
 	reasonStreamCapacity = "stream capacity reached"
 	reasonStreamDown     = "stream unavailable"
 	reasonNotInitialized = "not initialized"
-	reasonNoPollInterval = "PollInterval is not set"
 	reasonFatal          = "authorization failed"
 	reasonLoadFailed     = "evaluation failed"
 	reasonBadContext     = "evaluation context rejected"
@@ -202,10 +201,8 @@ func (p *ClientProvider) syncStatusLocked() {
 		p.setStatusLocked(ChangeDetectionModeNone, false, reasonNotInitialized)
 	case p.changeDetection == ChangeDetectionNone:
 		p.setStatusLocked(ChangeDetectionModeNone, false, "")
-	case p.changeDetection == ChangeDetectionPolling && p.pollInterval > 0:
-		p.setStatusLocked(ChangeDetectionModePolling, false, "")
 	case p.changeDetection == ChangeDetectionPolling:
-		p.setStatusLocked(ChangeDetectionModeNone, false, reasonNoPollInterval)
+		p.setStatusLocked(ChangeDetectionModePolling, false, "")
 	case p.fallbackReason == "":
 		p.setStatusLocked(ChangeDetectionModeStream, false, "")
 	case p.streamFallback == StreamFallbackPolling:
@@ -230,11 +227,8 @@ func (p *ClientProvider) startBackgroundLocked(ctx context.Context, epoch uint64
 	case p.changeDetection == ChangeDetectionNone:
 		p.setStatusLocked(ChangeDetectionModeNone, false, "")
 	case p.changeDetection == ChangeDetectionPolling:
-		if poll = p.pollInterval > 0; poll {
-			p.setStatusLocked(ChangeDetectionModePolling, false, "")
-		} else {
-			p.setStatusLocked(ChangeDetectionModeNone, false, reasonNoPollInterval)
-		}
+		poll = true
+		p.setStatusLocked(ChangeDetectionModePolling, false, "")
 	case p.access == AccessPublic:
 		// No stream is possible without credentials, so the fallback is permanent.
 		p.fallbackReason = reasonNoCredentials
@@ -373,7 +367,7 @@ func (p *ClientProvider) pollPlan() (active bool, interval time.Duration) {
 	defer p.mu.Unlock()
 	switch p.changeDetection {
 	case ChangeDetectionPolling:
-		active, interval = p.pollInterval > 0, p.pollInterval
+		active, interval = true, p.pollInterval
 	case ChangeDetectionSSE:
 		active, interval = p.fallbackReason != "" && p.streamFallback == StreamFallbackPolling, p.fallbackInterval
 	}

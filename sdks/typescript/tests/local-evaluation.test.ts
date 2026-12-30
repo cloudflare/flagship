@@ -53,7 +53,7 @@ describe('local evaluation engine — condition case_sensitive', () => {
 			default_variation: 'none',
 			variations: { none: 'none', hit: 'hit' },
 			rules: [{ conditions, serve_variation: 'hit', ...rule }],
-		}) as EvalFlag;
+		}) as unknown as EvalFlag;
 	const cond = (operator: string, value: unknown, caseSensitive?: unknown, attribute = 'v') =>
 		caseSensitive === undefined ? { attribute, operator, value } : { attribute, operator, value, case_sensitive: caseSensitive };
 	const run = (flagDef: EvalFlag, context: unknown) => evaluateFlag(flagDef, context as EvaluationContext, 'acct').variant;

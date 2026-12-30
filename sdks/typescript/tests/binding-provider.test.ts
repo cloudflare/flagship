@@ -11,6 +11,7 @@ import type { FlagshipBinding, FlagshipBindingEvaluationDetails } from '../src/t
  */
 function createMockBinding(): FlagshipBinding {
 	return {
+		get: vi.fn((_flagKey: string, defaultValue: unknown) => Promise.resolve(defaultValue)),
 		getValue: vi.fn((_flagKey: string, defaultValue: unknown) => Promise.resolve(defaultValue)) as unknown as FlagshipBinding['getValue'],
 		getDetails: vi.fn((flagKey: string, defaultValue: unknown) =>
 			Promise.resolve({ flagKey, value: defaultValue, reason: 'DEFAULT' }),
@@ -228,6 +229,34 @@ describe('FlagshipServerProvider (binding mode)', () => {
 
 			expect(binding.getBooleanDetails).toHaveBeenCalledTimes(2);
 			expect(changed).toHaveBeenCalledTimes(1);
+			vi.useRealTimers();
+		});
+
+		it('keeps evaluating, and keeps the cache, when the version check rejects', async () => {
+			vi.useFakeTimers();
+			const binding = createMockBinding();
+			binding.getConfigurationVersion = vi
+				.fn()
+				.mockResolvedValueOnce('v1')
+				.mockRejectedValueOnce(new Error('boom'))
+				.mockResolvedValue('v2');
+			(binding.getBooleanDetails as any).mockResolvedValue({ flagKey: 'flag', value: true, reason: 'DEFAULT' });
+			const provider = new FlagshipServerProvider({ binding, cacheTtl: 60_000, configurationVersionCheckInterval: 1000 });
+			const evaluate = () => provider.resolveBooleanEvaluation('flag', false, {}, noopLogger);
+
+			await evaluate();
+			await vi.advanceTimersByTimeAsync(1000);
+			const results = await Promise.all([evaluate(), evaluate()]);
+			expect(results.map((result) => [result.value, result.reason])).toEqual([
+				[true, 'CACHED'],
+				[true, 'CACHED'],
+			]);
+			expect(binding.getBooleanDetails).toHaveBeenCalledTimes(1);
+
+			// The version seen before the failure is remembered, so the next check still finds the change.
+			await vi.advanceTimersByTimeAsync(1000);
+			await evaluate();
+			expect(binding.getBooleanDetails).toHaveBeenCalledTimes(2);
 			vi.useRealTimers();
 		});
 	});

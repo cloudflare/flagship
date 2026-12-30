@@ -371,7 +371,7 @@ new FlagshipClientProvider({ accountId, appId, authToken, changeDetection: 'poll
 new FlagshipClientProvider({ ofrepBaseUrl: '/api/flagship' }); // through your backend; relative to the page origin
 ```
 
-When a refresh finds changes, the provider replaces the cache and then emits `PROVIDER_CONFIGURATION_CHANGED` with the changed keys in `flagsChanged`. A failed refresh keeps serving the cached values and emits `PROVIDER_STALE` once; the next successful refresh emits `PROVIDER_READY`. Polls honor `Retry-After`, back off while they fail, pause while the page is hidden for longer than `inactivityDelaySec`, and stop when the provider is closed. With credentials or a proxy, a failed `initialize()` or context change that isn't a `401` or `403` is retried the same way by a provider that polls or falls back to polling.
+When a refresh finds changes, the provider replaces the cache and then emits `PROVIDER_CONFIGURATION_CHANGED` with the changed keys in `flagsChanged`. A failed refresh keeps serving the cached values and emits `PROVIDER_STALE` once; the next successful refresh emits `PROVIDER_READY`. After a stream drops without a polling fallback, the provider stays `STALE` until a stream opens again. Polls honor `Retry-After`, back off while they fail, pause while the page is hidden for longer than `inactivityDelaySec`, and stop when the provider is closed. With credentials or a proxy, a failed `initialize()` or context change that isn't a `401` or `403` is retried the same way by a provider that polls or falls back to polling.
 
 `provider.changeDetection` returns `{ access, mode, fallback, reason?, since }`: the access mode, whether changes arrive by `'stream'`, `'polling'` or not at all (`'none'`), and whether polling is standing in for a stream.
 
@@ -387,7 +387,7 @@ See [Change detection](./README.md#change-detection) in the README for each setu
 | `endpoint`     | `string`      | —                            | Full evaluation URL (mutually exclusive with `appId`)           |
 | `authToken`    | `string`      | —                            | Bearer token — adds `Authorization: Bearer` header              |
 | `logging`      | `boolean`     | `false`                      | Log fetch errors and cache misses to the console                |
-| `timeout`      | `number`      | `5000`                       | Request timeout in ms                                           |
+| `timeout`      | `number`      | `10000`                      | Request timeout in ms                                           |
 | `retries`      | `number`      | `1`                          | Retry attempts (max 10)                                         |
 | `retryDelay`   | `number`      | `1000`                       | Delay between retries in ms (max 30 000)                        |
 | `fetchOptions` | `RequestInit` | `{}`                         | Custom fetch options (headers, credentials, etc.)               |

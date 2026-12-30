@@ -34,8 +34,8 @@ class FakeEventSource {
 	}
 }
 
-vi.mock(import('../src/client.js'), async (importOriginal) => ({
-	...(await importOriginal()),
+vi.mock('../src/client.js', async (importOriginal) => ({
+	...(await importOriginal<object>()),
 	FlagshipClient: vi.fn(
 		class {
 			fetchBulk = vi.fn().mockResolvedValue({ flags: [] });
@@ -651,7 +651,7 @@ describe('FlagshipClientProvider', () => {
 
 			await provider.onContextChange({ targetingKey: 'a' }, { targetingKey: 'b' });
 
-			expect(fetchBulk).toHaveBeenLastCalledWith({ targetingKey: 'b' }, { requestEventStream: false });
+			expect(fetchBulk).toHaveBeenLastCalledWith({ targetingKey: 'b' }, { requestEventStream: true });
 			expect(FakeEventSource.instances[0].closed).toBe(true);
 			await provider.onClose();
 		});

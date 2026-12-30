@@ -16,7 +16,8 @@ export type ReconnectReason = 'error' | 'resume';
 type Callbacks = {
 	/**
 	 * Refetches after a change. `attempt` is 0 for the event itself and increases for
-	 * retries. Resolves to the configuration version that was actually observed.
+	 * retries. Resolves to the configuration version that was actually observed; see
+	 * `observedVersion`.
 	 */
 	onRefetch: (metadata: RefetchMetadata | undefined, attempt: number) => Promise<string | undefined> | void;
 	/**
@@ -37,6 +38,8 @@ type Callbacks = {
 
 const DEFAULT_INACTIVITY_SECONDS = 120;
 const DEBOUNCE_MS = 50;
+/** How long a stream must stay open, unless it delivers an event, before a drop counts as a fresh outage. */
+const HEALTHY_STREAM_MS = 10_000;
 const MAX_METADATA_LENGTH = 256;
 /**
  * Retry delays when a refetch still observes an older version, e.g. while an edge
@@ -58,6 +61,9 @@ export class SseManager {
 	private generation = 0;
 	private pending?: RefetchMetadata;
 	private visibility?: () => void;
+	/** The change event still being fetched or retried, with its next attempt number. */
+	private unconfirmed?: { metadata: RefetchMetadata | undefined; attempt: number };
+	private down = false;
 	private stale = false;
 	private idle = false;
 
@@ -84,6 +90,11 @@ export class SseManager {
 		return this.streams.length > 0;
 	}
 
+	/** True from a stream failure until a stream opens again. A refetch in between does not restore change detection. */
+	get interrupted(): boolean {
+		return this.down;
+	}
+
 	/** True when `streams` resolves to exactly the URLs this manager is connected to. */
 	matches(streams: Array<FlagshipEventStream>): boolean {
 		const next = usableStreams(streams).map(resolveUrl);
@@ -91,7 +102,11 @@ export class SseManager {
 	}
 
 	connect(streams: Array<FlagshipEventStream>): boolean {
+		// Replacing an open stream must not drop a change it announced that is not confirmed yet.
+		const unconfirmed = this.active ? this.unconfirmed : undefined;
+		const down = this.down;
 		this.disconnect();
+		this.down = down;
 		this.streams = usableStreams(streams);
 		this.urls = this.streams.map(resolveUrl).filter((url): url is string => url !== undefined);
 		if (this.streams.length === 0) {
@@ -99,6 +114,7 @@ export class SseManager {
 		}
 		for (const url of this.urls) {
 			let source: EventSource;
+			let openedAt: number | undefined;
 			try {
 				source = new this.EventSourceImpl(url);
 			} catch {
@@ -106,13 +122,14 @@ export class SseManager {
 			}
 			source.addEventListener('message', (event) => {
 				if (this.sources.includes(source)) {
+					this.reconnectAttempt = 0;
 					this.message(event);
 				}
 			});
-			// Only an opened stream ends the backoff: one that fails before opening is still an outage.
 			source.addEventListener('open', () => {
 				if (this.sources.includes(source)) {
-					this.reconnectAttempt = 0;
+					openedAt = Date.now();
+					this.down = false;
 					this.failures = 0;
 					this.callbacks.onOpen?.();
 				}
@@ -125,6 +142,11 @@ export class SseManager {
 					item.close();
 				}
 				this.sources = [];
+				// Only a stream that proved healthy ends the backoff. A proxy that accepts a stream
+				// and closes it at once would otherwise cause a refetch-and-reconnect loop.
+				if (openedAt !== undefined && Date.now() - openedAt >= HEALTHY_STREAM_MS) {
+					this.reconnectAttempt = 0;
+				}
 				this.recoverConnection('error', 'SSE connection interrupted', errorStatus(event));
 			});
 			this.sources.push(source);
@@ -135,6 +157,9 @@ export class SseManager {
 			return false;
 		}
 		this.stale = false;
+		if (unconfirmed) {
+			this.refetch(unconfirmed.metadata, unconfirmed.attempt);
+		}
 		return true;
 	}
 
@@ -157,6 +182,8 @@ export class SseManager {
 		this.retry = undefined;
 		this.reconnect = undefined;
 		this.pending = undefined;
+		this.unconfirmed = undefined;
+		this.down = false;
 		this.idle = false;
 		for (const source of this.sources) {
 			source.close();
@@ -182,6 +209,7 @@ export class SseManager {
 		if (isLastModified(data.lastModified)) {
 			this.pending.lastModified = data.lastModified;
 		}
+		this.unconfirmed = { metadata: this.pending, attempt: 0 };
 		if (this.debounce) {
 			clearTimeout(this.debounce);
 		}
@@ -212,7 +240,13 @@ export class SseManager {
 				}
 				const delay = STALE_RETRY_DELAYS_MS[attempt];
 				if (!metadata?.etag || observed === metadata.etag || delay === undefined) {
+					if (this.unconfirmed?.metadata === metadata) {
+						this.unconfirmed = undefined;
+					}
 					return;
+				}
+				if (this.unconfirmed?.metadata === metadata) {
+					this.unconfirmed = { metadata, attempt: attempt + 1 };
 				}
 				this.retry = setTimeout(() => this.refetch(metadata, attempt + 1), delay);
 			})
@@ -228,6 +262,7 @@ export class SseManager {
 			return;
 		}
 		if (reason === 'error') {
+			this.down = true;
 			this.callbacks.onDown?.(++this.failures, status);
 		}
 		if (this.retry) {
@@ -320,6 +355,27 @@ export class SseManager {
 /** Exponential backoff from about 0.5 s to 30 s, with jitter. */
 function reconnectDelay(attempt: number): number {
 	return Math.min(30_000, 500 * 2 ** Math.min(attempt, 6)) * (0.75 + Math.random() * 0.5);
+}
+
+/**
+ * The configuration version to report for a change event's refetch. OFREP does not say that
+ * `metadata.version` equals the event's `etag`, so the event also counts as observed when the
+ * response's `ETag` header matches it, or when there is no version to compare.
+ */
+export function observedVersion(
+	eventEtag: string | undefined,
+	response: { etag?: string; metadata?: { version?: string } },
+): string | undefined {
+	const version = response.metadata?.version;
+	if (eventEtag !== undefined && (version === undefined || (response.etag && opaqueTag(response.etag) === opaqueTag(eventEtag)))) {
+		return eventEtag;
+	}
+	return version;
+}
+
+/** An entity tag without its weak prefix and quotes. */
+function opaqueTag(etag: string): string {
+	return etag.replace(/^W\//, '').replace(/^"(.*)"$/, '$1');
 }
 
 /** True when `streams` holds at least one stream this manager can connect to. */

@@ -16,7 +16,7 @@ import {
 import { FlagshipClient, httpStatus, isAuthFailure, retryAfterMs } from './client.js';
 import type { BulkFetchOptions } from './client.js';
 import { toFlagMetadata } from './metadata.js';
-import { hasUsableStream, SseManager } from './sse-manager.js';
+import { hasUsableStream, observedVersion, SseManager } from './sse-manager.js';
 import type { RefetchMetadata } from './sse-manager.js';
 import { FlagshipError, FlagshipErrorCode } from './types.js';
 import type {
@@ -389,7 +389,11 @@ export class FlagshipClientProvider implements Provider {
 						this.streamDown('stream unavailable');
 					}
 				},
-				onOpen: () => this.streamUp(),
+				onOpen: () => {
+					this.streamUp();
+					// The refetch that led here succeeded, so the cache is current as well.
+					this.recover();
+				},
 			},
 			this.EventSourceImpl,
 			this.inactivityDelaySec,
@@ -619,7 +623,7 @@ export class FlagshipClientProvider implements Provider {
 			if (flagsChanged.length > 0 || (kind !== 'revalidate' && (configurationEvent || versionChanged))) {
 				this.events.emit(ProviderEvents.ConfigurationChanged, flagsChanged.length > 0 ? { flagsChanged } : undefined);
 			}
-			return this.currentVersion;
+			return observedVersion(metadata?.etag, response);
 		} catch (error) {
 			if (epoch === this.epoch) {
 				this.refreshFailed(error, kind);
@@ -711,9 +715,14 @@ export class FlagshipClientProvider implements Provider {
 
 	/**
 	 * Returns to `READY` after a successful refresh. That includes leaving `ERROR`, which
-	 * a failed load or an app without public flags sets; only `FATAL` is final.
+	 * a failed load or an app without public flags sets; only `FATAL` is final. While a
+	 * stream is interrupted and nothing polls in its place, a refetch says nothing about
+	 * later changes, so the provider stays `STALE` until a stream opens.
 	 */
 	private recover(): void {
+		if (this.currentStatus === ProviderStatus.STALE && this.sse?.interrupted && !this.fallbackPolling) {
+			return;
+		}
 		if (this.currentStatus !== ProviderStatus.STALE && this.currentStatus !== ProviderStatus.ERROR) {
 			return;
 		}
@@ -734,9 +743,10 @@ export class FlagshipClientProvider implements Provider {
 
 	/**
 	 * Evaluates every flag for the current context. `discover` is unconditional and
-	 * requests an event stream when none is open; `hint` forwards change-event
-	 * metadata; `revalidate` sends the stored `ETag`. Throws when the request fails,
-	 * with `PROVIDER_FATAL` on a 401 or 403 unless the provider has no credentials.
+	 * always requests an event stream, because a new context can need a different one;
+	 * `hint` forwards change-event metadata; `revalidate` sends the stored `ETag`. Throws
+	 * when the request fails, with `PROVIDER_FATAL` on a 401 or 403 unless the provider
+	 * has no credentials.
 	 */
 	private async fetchAll(
 		kind: RefreshKind,
@@ -747,13 +757,13 @@ export class FlagshipClientProvider implements Provider {
 			throw new Error(RATE_LIMIT_BLOCK_MESSAGE);
 		}
 		// The public endpoint has no streams and accepts no stream-discovery header.
-		const wantsStream = this.detection === 'sse' && this.access !== 'public' && this.EventSourceImpl !== undefined && !this.sse?.active;
+		const supportsStream = this.detection === 'sse' && this.access !== 'public' && this.EventSourceImpl !== undefined;
 		const request: BulkFetchOptions =
 			kind === 'discover'
-				? { requestEventStream: wantsStream }
+				? { requestEventStream: supportsStream }
 				: kind === 'hint'
 					? { ifNoneMatch: this.etag, flagConfigEtag: metadata?.etag, flagConfigLastModified: metadata?.lastModified }
-					: { ifNoneMatch: this.etag, requestEventStream: wantsStream };
+					: { ifNoneMatch: this.etag, requestEventStream: supportsStream && !this.sse?.active };
 		try {
 			return await this.client.fetchBulk(this.context, request);
 		} catch (error) {

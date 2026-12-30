@@ -34,9 +34,9 @@ class FakeApi {
 	requests: Array<RecordedRequest> = [];
 	reply: (request: RecordedRequest) => Response = () => ok([]);
 
-	readonly fetch = vi.fn(async (input: string | URL, init?: RequestInit): Promise<Response> => {
+	readonly fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 		const request: RecordedRequest = {
-			url: String(input),
+			url: typeof input === 'object' && 'url' in input ? input.url : String(input),
 			headers: new Headers(init?.headers),
 			body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
 			credentials: init?.credentials,
@@ -986,6 +986,7 @@ describe('change detection', () => {
 			await provider.initialize({});
 			for (let round = 0; round < 5; round++) {
 				FakeEventSource.instances[round].emit('open');
+				await vi.advanceTimersByTimeAsync(10 * SECOND);
 				FakeEventSource.instances[round].emit('error');
 				await vi.advanceTimersByTimeAsync(0);
 			}
@@ -1011,14 +1012,104 @@ describe('change detection', () => {
 			api.reply = () => withStream();
 			streamBehaviour = 'fail';
 			const provider = authenticatedProvider({ eventSource: scripted, streamFallback: 'none' });
-			const { stale } = events(provider);
 			await provider.initialize({});
+			const { stale, ready } = events(provider);
 			await vi.advanceTimersByTimeAsync(5 * MINUTE);
 
 			expect(api.polls).toHaveLength(0);
 			expect(FakeEventSource.instances.length).toBeGreaterThan(5);
-			expect(stale.mock.calls.length).toBeGreaterThan(1);
+			// Rediscovery succeeds on every attempt, but only an open stream ends the outage.
+			expect(stale).toHaveBeenCalledTimes(1);
+			expect(ready).not.toHaveBeenCalled();
+			expect(provider.status).toBe(ProviderStatus.STALE);
 			expect(provider.changeDetection).toMatchObject({ mode: 'none', fallback: false, reason: 'stream unavailable' });
+
+			streamBehaviour = 'open';
+			await vi.advanceTimersByTimeAsync(MINUTE);
+			expect(ready).toHaveBeenCalledTimes(1);
+			expect(provider.status).toBe(ProviderStatus.READY);
+			expect(provider.changeDetection).toMatchObject({ mode: 'stream' });
+		});
+
+		it('backs off when streams open and close at once', async () => {
+			api.reply = () => withStream();
+			const provider = authenticatedProvider({ eventSource: es });
+			await provider.initialize({});
+			for (let elapsed = 0; elapsed < MINUTE; elapsed += 100) {
+				const source = FakeEventSource.open.at(-1);
+				source?.emit('open');
+				source?.emit('error');
+				await vi.advanceTimersByTimeAsync(100);
+			}
+
+			// 0.5 s doubling to 30 s, give or take jitter: about eight attempts, not hundreds.
+			expect(api.requests.length).toBeGreaterThan(4);
+			expect(api.requests.length).toBeLessThan(12);
+		});
+
+		describe('context changes with an open stream', () => {
+			/** Like the real API: a stream is advertised only to a request that asks for one. */
+			const advertise =
+				(ticket: () => string, version = () => 'v1') =>
+				(request: RecordedRequest) =>
+					ok([], {
+						version: version(),
+						eventStreams: request.headers.get('Flagship-Event-Stream') === 'sse' ? stream(ticket()) : undefined,
+					});
+
+			it('keeps the stream when the new context is given the same one', async () => {
+				api.reply = advertise(() => 'shared');
+				const provider = authenticatedProvider({ eventSource: es });
+				await provider.initialize({ targetingKey: 'a' });
+				FakeEventSource.instances[0].emit('open');
+
+				await provider.onContextChange({ targetingKey: 'a' }, { targetingKey: 'b' });
+
+				expect(api.last.headers.get('Flagship-Event-Stream')).toBe('sse');
+				expect(FakeEventSource.instances).toHaveLength(1);
+				expect(FakeEventSource.open).toHaveLength(1);
+				expect(provider.changeDetection).toMatchObject({ mode: 'stream', fallback: false });
+			});
+
+			it('moves to a new ticket and still confirms a change the old stream announced', async () => {
+				let ticket = 0;
+				let version = 'v1';
+				api.reply = advertise(
+					() => `t${++ticket}`,
+					() => version,
+				);
+				const provider = authenticatedProvider({ eventSource: es });
+				await provider.initialize({ targetingKey: 'a' });
+				FakeEventSource.instances[0].emit('open');
+				FakeEventSource.instances[0].emit('message', JSON.stringify({ type: 'refetchEvaluation', etag: 'v2' }));
+				await vi.advanceTimersByTimeAsync(100);
+
+				await provider.onContextChange({ targetingKey: 'a' }, { targetingKey: 'b' });
+				expect(FakeEventSource.instances.map((source) => source.closed)).toEqual([true, false]);
+				FakeEventSource.instances[1].emit('open');
+				expect(provider.changeDetection).toMatchObject({ mode: 'stream', fallback: false });
+
+				version = 'v2';
+				const before = api.requests.length;
+				await vi.advanceTimersByTimeAsync(MINUTE);
+				expect(api.requests.length).toBeGreaterThan(before);
+				expect(api.last.url).toContain('flagConfigEtag=v2');
+			});
+		});
+
+		it.each([
+			['a response without metadata.version', () => new Response(JSON.stringify({ flags: [] }), { headers: { ETag: '"other"' } })],
+			['a response whose ETag matches the event', () => ok([], { version: 'v12', etag: 'W/"abc123"' })],
+		])('refetches once for an event confirmed by %s', async (_name, reply) => {
+			api.reply = () => withStream();
+			const provider = authenticatedProvider({ eventSource: es });
+			await provider.initialize({});
+			FakeEventSource.instances[0].emit('open');
+			api.reply = reply;
+			FakeEventSource.instances[0].emit('message', JSON.stringify({ type: 'refetchEvaluation', etag: '"abc123"' }));
+			await vi.advanceTimersByTimeAsync(MINUTE);
+
+			expect(api.requests).toHaveLength(2);
 		});
 
 		it('polls at fallbackPollInterval', async () => {
@@ -1474,7 +1565,7 @@ describe('change detection', () => {
 
 		describe('timer bounds', () => {
 			const MAX_TIMER_DELAY = 2 ** 31 - 1;
-			const longestTimer = (spy: ReturnType<typeof vi.spyOn>): number =>
+			const longestTimer = (spy: { mock: { calls: Array<Array<unknown>> } }): number =>
 				Math.max(...spy.mock.calls.map(([, delay]) => (typeof delay === 'number' ? delay : 0)));
 
 			it.each([Number.MAX_SAFE_INTEGER, 2 ** 31, 3_000_000_000])(

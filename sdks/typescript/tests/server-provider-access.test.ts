@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { HookContext, Logger } from '@openfeature/server-sdk';
-import { ErrorCode } from '@openfeature/server-sdk';
+import { ErrorCode, ProviderEvents } from '@openfeature/server-sdk';
 import { TelemetryHook } from '../src/hooks/telemetry-hook.js';
 import type { TelemetryEvent } from '../src/hooks/telemetry-hook.js';
 import { FlagshipClientProvider } from '../src/client-provider.js';
@@ -282,6 +282,32 @@ describe('FlagshipServerProvider access mode', () => {
 
 			expect(provider.changeDetection).toMatchObject({ mode: 'none', reason: 'stream capacity reached' });
 			await provider.onClose();
+		});
+
+		it.each([
+			['remote evaluation stays STALE until a stream opens', {}, () => bulk(streams), 0, 1],
+			['local evaluation is READY again once refreshes stand in', { localEvaluation: true }, () => definitions(streams), 1, 1],
+		])('does not flap during a stream outage: %s', async (_name, options, response, readyDuring, readyAfter) => {
+			vi.useFakeTimers();
+			reply = response;
+			const provider = create({ accountId, appId, authToken, configurationEvents: true, eventSource: es, ...options });
+			const stale = vi.fn();
+			const ready = vi.fn();
+			provider.events.addHandler(ProviderEvents.Stale, stale);
+			provider.events.addHandler(ProviderEvents.Ready, ready);
+			await provider.initialize();
+			for (let failures = 0; failures < 4; failures++) {
+				FakeEventSource.instances.at(-1)!.emit('error');
+				await vi.advanceTimersByTimeAsync(40_000);
+			}
+			expect(FakeEventSource.instances).toHaveLength(5);
+			expect(stale).toHaveBeenCalledTimes(1);
+			expect(ready).toHaveBeenCalledTimes(readyDuring);
+
+			FakeEventSource.instances.at(-1)!.emit('open');
+			expect(ready).toHaveBeenCalledTimes(readyAfter);
+			await provider.onClose();
+			vi.useRealTimers();
 		});
 
 		it('reports that the periodic definitions refresh stands in for a stream that is not advertised', async () => {

@@ -49,7 +49,7 @@
 		"examples:browser": "tsx examples/browser.ts",
 		"examples:server": "tsx examples/server.ts",
 		"examples:worker": "tsx examples/cloudflare-worker.ts",
-		"typecheck": "tsc --noEmit",
+		"typecheck": "tsc --noEmit && tsc -p tests/tsconfig.json",
 		"lint": "oxlint src",
 		"lint:fix": "oxlint --fix src",
 		"clean": "rm -rf dist"

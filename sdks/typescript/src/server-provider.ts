@@ -3,7 +3,7 @@ import { ErrorCode, OpenFeatureEventEmitter, ProviderEvents, ProviderFatalError 
 import { LRUCache } from 'lru-cache';
 import { formatSeconds, PUBLIC_FLAG_NOT_FOUND_MESSAGE, resolveAccessMode, toPublicOptions } from './access.js';
 import { FlagshipClient, httpStatus, isAuthFailure, resolveDefinitionsEndpoint } from './client.js';
-import { hasUsableStream, SseManager } from './sse-manager.js';
+import { hasUsableStream, observedVersion, SseManager } from './sse-manager.js';
 import { normalizeEvaluationContext } from './context.js';
 import type { NormalizedContextValue } from './context.js';
 import { evaluateFlag, FlagConfigError } from './local/evaluate.js';
@@ -304,7 +304,10 @@ export class FlagshipServerProvider implements Provider {
 				this.streamDown('stream unavailable');
 			}
 		},
-		onOpen: (): void => this.streamUp(),
+		onOpen: (): void => {
+			this.streamUp();
+			this.recover();
+		},
 	};
 
 	/**
@@ -400,7 +403,7 @@ export class FlagshipServerProvider implements Provider {
 			if (configurationEvent) {
 				this.events.emit(ProviderEvents.ConfigurationChanged);
 			}
-			return response.metadata?.version;
+			return observedVersion(expectedVersion, response);
 		} catch (error) {
 			if (epoch !== this.epoch) {
 				return undefined;
@@ -479,7 +482,7 @@ export class FlagshipServerProvider implements Provider {
 		expectedType: ExpectedType,
 		logger: Logger,
 	): Promise<ResolutionDetails<T>> {
-		await this.maybeRefreshBindingVersion();
+		await this.maybeRefreshBindingVersion(this.logger(logger));
 		if (!this.cache) {
 			return this.resolve(flagKey, defaultValue, context, expectedType, logger);
 		}
@@ -502,7 +505,7 @@ export class FlagshipServerProvider implements Provider {
 		return result;
 	}
 
-	private async maybeRefreshBindingVersion(): Promise<void> {
+	private async maybeRefreshBindingVersion(log: Logger): Promise<void> {
 		const binding = this.binding;
 		if (!binding?.getConfigurationVersion || this.bindingVersionCheckInterval <= 0) {
 			return;
@@ -515,12 +518,19 @@ export class FlagshipServerProvider implements Provider {
 		}
 		this.bindingVersionCheckedAt = Date.now();
 		const pending = (async () => {
-			const version = await binding.getConfigurationVersion?.();
+			let version: string | undefined;
+			try {
+				version = (await binding.getConfigurationVersion?.()) ?? undefined;
+			} catch (error) {
+				// The version only invalidates the cache, so a failed check must not fail the evaluation.
+				log.warn(`[Flagship] Configuration version check failed: ${error instanceof Error ? error.message : String(error)}`);
+				return;
+			}
 			if (version && this.bindingVersion && version !== this.bindingVersion) {
 				this.cache?.clear();
 				this.events.emit(ProviderEvents.ConfigurationChanged);
 			}
-			this.bindingVersion = version ?? undefined;
+			this.bindingVersion = version;
 		})();
 		this.bindingVersionInFlight = pending;
 		try {
@@ -718,7 +728,7 @@ export class FlagshipServerProvider implements Provider {
 				const flagsChanged = changedDefinitionKeys(previous, this.snapshot);
 				this.events.emit(ProviderEvents.ConfigurationChanged, flagsChanged.length > 0 ? { flagsChanged } : undefined);
 			}
-			return this.version;
+			return observedVersion(expectedVersion, result);
 		} catch (error) {
 			if (epoch !== this.epoch) {
 				return undefined;
@@ -749,7 +759,7 @@ export class FlagshipServerProvider implements Provider {
 				...this.streamCallbacks,
 				onRefetch: (metadata, attempt) => this.fetchAndApplySnapshot(false, undefined, epoch, metadata?.etag, attempt === 0),
 				onReconnect: (reason, message) => {
-					if (reason === 'error') {
+					if (reason === 'error' && !this.refreshCoversStream) {
 						this.markStale(message);
 					}
 					return this.fetchAndApplySnapshot(false, undefined, epoch);
@@ -770,8 +780,17 @@ export class FlagshipServerProvider implements Provider {
 		this.events.emit(ProviderEvents.Stale, { message });
 	}
 
+	/** True while the periodic definitions refresh stands in for a stream that failed or was never advertised. */
+	private get refreshCoversStream(): boolean {
+		return this.localEvaluation && this.streamDownReason !== undefined;
+	}
+
+	/**
+	 * Returns to `READY` after a successful refresh. An interrupted stream keeps the provider
+	 * `STALE` until one opens again, unless the definitions refresh stands in for it.
+	 */
 	private recover(): void {
-		if (!this.stale) {
+		if (!this.stale || (this.eventSse?.interrupted && !this.refreshCoversStream)) {
 			return;
 		}
 		this.stale = false;
@@ -887,11 +906,7 @@ function finalizeEvaluation<T>(
 	};
 }
 
-/**
- * Maps a runtime value to one of the four OpenFeature flag types.
- * `null` maps to `'object'` (typeof null === 'object'), treating it as a
- * JSON null which belongs to the object/structure category.
- */
+/** Keys added, removed or changed between two definition snapshots. */
 function changedDefinitionKeys(previous: Record<string, EvalFlag> | undefined, next: Record<string, EvalFlag>): Array<string> {
 	if (!previous) {
 		return [];
@@ -901,6 +916,11 @@ function changedDefinitionKeys(previous: Record<string, EvalFlag> | undefined, n
 	);
 }
 
+/**
+ * Maps a runtime value to one of the four OpenFeature flag types.
+ * `null` maps to `'object'` (typeof null === 'object'), treating it as a
+ * JSON null which belongs to the object/structure category.
+ */
 function getValueType(value: unknown): ExpectedType {
 	if (typeof value === 'boolean') {
 		return 'boolean';

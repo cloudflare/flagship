@@ -50,19 +50,21 @@ func TestLocalConfigurationEventsRefreshBeforeNotification(t *testing.T) {
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/definitions":
-			if current.Load() == 3 {
+			// Read once: the test can move on while a response is being built.
+			state := current.Load()
+			if state == 3 {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
 			version := versionOne
-			if current.Load() == 2 {
+			if state == 2 {
 				version = versionTwo
 			}
 			w.Header().Set("ETag", version)
 			payload := map[string]any{
 				"flags": map[string]any{"enabled": map[string]any{
 					"key": "enabled", "enabled": true, "default_variation": "on",
-					"variations": map[string]any{"on": current.Load() == 2}, "rules": []any{},
+					"variations": map[string]any{"on": state == 2}, "rules": []any{},
 				}},
 				"metadata": map[string]any{"version": version},
 			}

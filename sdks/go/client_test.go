@@ -47,7 +47,7 @@ func TestNewClientRejectsInvalidEndpoint(t *testing.T) {
 }
 
 func TestNewClientBuildsDefaultEndpoint(t *testing.T) {
-	c, err := NewClient(Options{AppID: "app-123", AccountID: "acct-456"})
+	c, err := NewClient(Options{AppID: "app-123", AccountID: "acct-456", AuthToken: "token"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestNewClientBuildsDefaultEndpoint(t *testing.T) {
 }
 
 func TestNewClientURLEncodesPathSegments(t *testing.T) {
-	c, err := NewClient(Options{AppID: "my app", AccountID: "a/b"})
+	c, err := NewClient(Options{AppID: "my app", AccountID: "a/b", AuthToken: "token"})
 	if err != nil {
 		t.Fatal(err)
 	}

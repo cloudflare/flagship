@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/open-feature/go-sdk/openfeature"
@@ -18,6 +19,7 @@ import (
 type FlagshipClient struct {
 	endpoint            string
 	definitionsEndpoint string
+	access              AccessMode
 	httpClient          *http.Client
 	timeout             time.Duration
 	retries             int
@@ -25,17 +27,32 @@ type FlagshipClient struct {
 	authToken           string
 	headers             http.Header
 	headersFactory      HeaderFactory
+	// publicBlockedUntil (Unix nanoseconds) and publicBlockedStatus record a
+	// Retry-After from the public single-flag endpoint.
+	publicBlockedUntil  atomic.Int64
+	publicBlockedStatus atomic.Int32
 }
 
+// terminalError marks a response that must not be retried within the same
+// evaluation. fetchWithRetry returns the wrapped error.
+type terminalError struct{ error }
+
+func (e terminalError) Unwrap() error { return e.error }
+
 type evaluationRequest struct {
-	method string
-	url    string
-	body   []byte
+	method       string
+	url          string
+	body         []byte
+	extraHeaders http.Header
 }
 
 // NewClient constructs a Flagship HTTP client.
 func NewClient(options Options) (*FlagshipClient, error) {
-	endpoint, err := resolveEndpoint(options)
+	return newClient(options, resolveAccess(options))
+}
+
+func newClient(options Options, access AccessMode) (*FlagshipClient, error) {
+	endpoint, err := resolveEndpoint(options, access)
 	if err != nil {
 		return nil, err
 	}
@@ -76,9 +93,16 @@ func NewClient(options Options) (*FlagshipClient, error) {
 		httpClient = http.DefaultClient
 	}
 
+	definitionsEndpoint := tryResolveDefinitionsEndpoint(options)
+	if access == AccessPublic {
+		// Flag definitions are never public.
+		definitionsEndpoint = ""
+	}
+
 	return &FlagshipClient{
 		endpoint:            endpoint,
-		definitionsEndpoint: tryResolveDefinitionsEndpoint(options),
+		definitionsEndpoint: definitionsEndpoint,
+		access:              access,
 		httpClient:          httpClient,
 		timeout:             timeout,
 		retries:             retries,
@@ -87,6 +111,13 @@ func NewClient(options Options) (*FlagshipClient, error) {
 		headers:             cloneHeader(options.Headers),
 		headersFactory:      options.HeadersFactory,
 	}, nil
+}
+
+// Access returns the client's access mode. Without credentials, a client built
+// from AppID and AccountID is public: it calls the public endpoint, which only
+// evaluates flags marked public.
+func (c *FlagshipClient) Access() AccessMode {
+	return c.access
 }
 
 // Endpoint returns the resolved evaluation endpoint.
@@ -123,7 +154,35 @@ func (c *FlagshipClient) EvaluateFlat(ctx context.Context, flagKey string, flatC
 	if err != nil {
 		return EvaluationResponse{}, err
 	}
-	return c.fetchWithRetry(ctx, request)
+	if c.access != AccessPublic {
+		return c.fetchWithRetry(ctx, request)
+	}
+	if wait := time.Until(time.Unix(0, c.publicBlockedUntil.Load())); wait > 0 {
+		status := int(c.publicBlockedStatus.Load())
+		return EvaluationResponse{}, newError(ErrorCodeGeneral, fmt.Sprintf("HTTP %d: public evaluation is unavailable; retrying in %d s", status, retryAfterSeconds(wait)), status, nil)
+	}
+	return fetchWithRetry(ctx, c, request, "", c.parsePublicResponse)
+}
+
+// parsePublicResponse reads a response from the public single-flag endpoint.
+// It answers 401 for a flag that is private or missing as well as for an app
+// with no public flags, so that callers cannot probe for flags: all of those
+// are FLAG_NOT_FOUND. The endpoint is rate limited per address and can be
+// switched off, so a 429 or 503 is not retried within the evaluation, and
+// while a Retry-After lasts (capped at five minutes) evaluations fail without
+// sending a request.
+func (c *FlagshipClient) parsePublicResponse(resp *http.Response) (EvaluationResponse, error) {
+	switch resp.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return EvaluationResponse{}, newError(ErrorCodeFlagNotFound, publicFlagNotFoundMessage, resp.StatusCode, nil)
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		if wait := min(parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), maxPollBackoff); wait > 0 {
+			c.publicBlockedStatus.Store(int32(resp.StatusCode))
+			c.publicBlockedUntil.Store(time.Now().Add(wait).UnixNano())
+		}
+		return EvaluationResponse{}, terminalError{newError(ErrorCodeGeneral, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, resp.Status), resp.StatusCode, nil)}
+	}
+	return parseResponse(resp)
 }
 
 func (c *FlagshipClient) buildRequest(flagKey string, flatCtx openfeature.FlattenedContext) (evaluationRequest, error) {
@@ -161,7 +220,7 @@ func (c *FlagshipClient) fetchWithRetry(ctx context.Context, request evaluationR
 
 func (c *FlagshipClient) requestHeaders(ctx context.Context) (http.Header, error) {
 	headers := cloneHeader(c.headers)
-	if c.authToken != "" && headers.Get("Authorization") == "" {
+	if c.access != AccessPublic && c.authToken != "" && headers.Get("Authorization") == "" {
 		headers.Set("Authorization", "Bearer "+c.authToken)
 	}
 
@@ -176,6 +235,10 @@ func (c *FlagshipClient) requestHeaders(ctx context.Context) (http.Header, error
 				headers.Add(key, value)
 			}
 		}
+	}
+	if c.access == AccessPublic {
+		// Public access never sends credentials, whatever was configured.
+		headers.Del("Authorization")
 	}
 
 	return headers, nil
@@ -260,7 +323,7 @@ func parseResponse(resp *http.Response) (EvaluationResponse, error) {
 	}, nil
 }
 
-func resolveEndpoint(options Options) (string, error) {
+func resolveEndpoint(options Options, access AccessMode) (string, error) {
 	if options.AppID != "" && options.Endpoint != "" {
 		return "", fmt.Errorf(`Flagship: provide either "appID" or "endpoint", not both`)
 	}
@@ -286,11 +349,17 @@ func resolveEndpoint(options Options) (string, error) {
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
 
+	// Without credentials only the public routes answer.
+	route := "evaluate"
+	if access == AccessPublic {
+		route = "public/evaluate"
+	}
 	resolved := fmt.Sprintf(
-		"%s/client/v4/accounts/%s/flagship/apps/%s/evaluate",
+		"%s/client/v4/accounts/%s/flagship/apps/%s/%s",
 		baseURL,
 		url.PathEscape(options.AccountID),
 		url.PathEscape(options.AppID),
+		route,
 	)
 
 	u, err := url.Parse(resolved)

@@ -17,8 +17,8 @@ import (
 // fetch. Flag entries stay as raw JSON and are decoded lazily on first use so a
 // single malformed flag yields PARSE_ERROR without invalidating the snapshot.
 type definitionsSnapshot struct {
-	etag  string
-	flags map[string]json.RawMessage
+	responseETag string
+	flags        map[string]json.RawMessage
 
 	mu    sync.Mutex
 	cache map[string]cachedFlag
@@ -29,11 +29,11 @@ type cachedFlag struct {
 	err  error
 }
 
-func newDefinitionsSnapshot(etag string, flags map[string]json.RawMessage) *definitionsSnapshot {
+func newDefinitionsSnapshot(responseETag string, flags map[string]json.RawMessage) *definitionsSnapshot {
 	return &definitionsSnapshot{
-		etag:  etag,
-		flags: flags,
-		cache: make(map[string]cachedFlag, len(flags)),
+		responseETag: responseETag,
+		flags:        flags,
+		cache:        make(map[string]cachedFlag, len(flags)),
 	}
 }
 
@@ -57,27 +57,47 @@ func (s *definitionsSnapshot) get(flagKey string) (evalFlag, bool, error) {
 // definitionsFetchResult is the outcome of a definitions HTTP request.
 type definitionsFetchResult struct {
 	NotModified bool
-	ETag        string
-	Flags       map[string]json.RawMessage
+	// ResponseETag is the HTTP ETag, sent back as If-None-Match.
+	ResponseETag string
+	Flags        map[string]json.RawMessage
+	// ConfigurationVersion is metadata.version.
+	ConfigurationVersion string
+	EventStreams         []eventStreamDescriptor
 }
 
 // fetchDefinitions downloads the app's flag definitions for local evaluation.
 //
-// Sends If-None-Match when etag is non-empty. A 304 yields NotModified; a 200
+// Sends If-None-Match when responseETag is non-empty. A 304 yields NotModified; a 200
 // yields the parsed flags map and the new ETag. Reuses the client's retry,
 // timeout, and header logic.
-func (c *FlagshipClient) fetchDefinitions(ctx context.Context, etag string) (definitionsFetchResult, error) {
+func (c *FlagshipClient) fetchDefinitions(ctx context.Context, responseETag string) (definitionsFetchResult, error) {
+	return c.fetchDefinitionsHint(ctx, responseETag, "", false)
+}
+
+func (c *FlagshipClient) fetchDefinitionsHint(ctx context.Context, responseETag, pendingConfigurationVersion string, discover bool) (definitionsFetchResult, error) {
 	if c.definitionsEndpoint == "" {
 		return definitionsFetchResult{}, fmt.Errorf(
 			"Flagship: definitions endpoint is not configured. Provide appID+accountID, or an endpoint ending in /evaluate",
 		)
 	}
 
+	u, err := url.Parse(c.definitionsEndpoint)
+	if err != nil {
+		return definitionsFetchResult{}, err
+	}
+	if pendingConfigurationVersion != "" {
+		query := u.Query()
+		query.Set("flagConfigEtag", pendingConfigurationVersion)
+		u.RawQuery = query.Encode()
+	}
 	request := evaluationRequest{
 		method: http.MethodGet,
-		url:    c.definitionsEndpoint,
+		url:    u.String(),
 	}
-	return fetchWithRetry(ctx, c, request, etag, parseDefinitionsResponse)
+	if discover {
+		request.extraHeaders = http.Header{"Flagship-Event-Stream": []string{"sse"}}
+	}
+	return fetchWithRetry(ctx, c, request, responseETag, parseDefinitionsResponse)
 }
 
 func parseDefinitionsResponse(resp *http.Response) (definitionsFetchResult, error) {
@@ -85,14 +105,16 @@ func parseDefinitionsResponse(resp *http.Response) (definitionsFetchResult, erro
 		return definitionsFetchResult{NotModified: true}, nil
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readBody(resp, resp.Body)
 	if err != nil {
-		return definitionsFetchResult{}, newError(ErrorCodeNetwork, fmt.Sprintf("failed to read response body: %v", err), resp.StatusCode, err)
+		return definitionsFetchResult{}, err
 	}
 
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
 		return definitionsFetchResult{}, newError(ErrorCodeFlagNotFound, errorDetail(body, resp.Status), resp.StatusCode, nil)
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		return definitionsFetchResult{}, newError(ErrorCodeBadRequest, "configuration authorization failed", resp.StatusCode, nil)
 	case resp.StatusCode == http.StatusBadRequest:
 		return definitionsFetchResult{}, newError(ErrorCodeBadRequest, errorDetail(body, resp.Status), resp.StatusCode, nil)
 	case resp.StatusCode >= http.StatusBadRequest:
@@ -103,7 +125,11 @@ func parseDefinitionsResponse(resp *http.Response) (definitionsFetchResult, erro
 	decoder.UseNumber()
 
 	var payload struct {
-		Flags map[string]json.RawMessage `json:"flags"`
+		Flags    map[string]json.RawMessage `json:"flags"`
+		Metadata struct {
+			Version string `json:"version"`
+		} `json:"metadata"`
+		EventStreams []eventStreamDescriptor `json:"eventStreams"`
 	}
 	if err := decoder.Decode(&payload); err != nil {
 		return definitionsFetchResult{}, newError(ErrorCodeParse, fmt.Sprintf("invalid definitions JSON response: %v", err), resp.StatusCode, err)
@@ -114,9 +140,31 @@ func parseDefinitionsResponse(resp *http.Response) (definitionsFetchResult, erro
 	}
 
 	return definitionsFetchResult{
-		ETag:  resp.Header.Get("ETag"),
-		Flags: payload.Flags,
+		ResponseETag:         resp.Header.Get("ETag"),
+		Flags:                payload.Flags,
+		ConfigurationVersion: payload.Metadata.Version,
+		EventStreams:         payload.EventStreams,
 	}, nil
+}
+
+// readBody reads a response body. A success response cut off part-way, by a
+// timeout or a reset, is reported like a request that got no response, with
+// status 0, so callers treat it as transient rather than as an invalid body.
+func readBody(resp *http.Response, reader io.Reader) ([]byte, error) {
+	body, err := io.ReadAll(reader)
+	if err == nil {
+		return body, nil
+	}
+	status := 0
+	if resp.StatusCode >= http.StatusBadRequest {
+		status = resp.StatusCode
+	}
+	code := ErrorCodeNetwork
+	var timeout interface{ Timeout() bool }
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()) {
+		code = ErrorCodeTimeout
+	}
+	return nil, newError(code, fmt.Sprintf("failed to read response body: %v", err), status, err)
 }
 
 // resolveDefinitionsEndpoint derives the definitions URL from provider options.
@@ -200,6 +248,10 @@ func fetchWithRetry[T any](
 			return result, nil
 		}
 		lastErr = err
+		var terminal terminalError
+		if errors.As(err, &terminal) {
+			return zero, terminal.error
+		}
 		if !isRetryable(err) || attempt == c.retries {
 			return zero, err
 		}
@@ -239,6 +291,12 @@ func fetchOnce[T any](
 		return zero, err
 	}
 	req.Header = headers
+	for key, values := range request.extraHeaders {
+		req.Header.Del(key)
+		for _, value := range values {
+			req.Header.Add(key, value)
+		}
+	}
 	if request.method == http.MethodPost && req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}

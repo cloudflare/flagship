@@ -1,9 +1,12 @@
 package flagship
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -15,6 +18,7 @@ import (
 var (
 	_ openfeature.FeatureProvider          = (*ServerProvider)(nil)
 	_ openfeature.ContextAwareStateHandler = (*ServerProvider)(nil)
+	_ openfeature.EventHandler             = (*ServerProvider)(nil)
 )
 
 // FlagshipServerProvider is an alias for ServerProvider kept for parity with
@@ -23,14 +27,18 @@ type FlagshipServerProvider = ServerProvider
 
 // ServerProvider is the OpenFeature provider for Cloudflare Flagship.
 type ServerProvider struct {
-	client          *FlagshipClient
-	hooks           []openfeature.Hook
-	cache           *responseCache
-	accountID       string
-	localEvaluation bool
-	refreshInterval time.Duration
-	logging         bool
-	logger          Logger
+	client              *FlagshipClient
+	hooks               []openfeature.Hook
+	cache               *responseCache
+	accountID           string
+	localEvaluation     bool
+	configurationEvents bool
+	refreshInterval     time.Duration
+	logging             bool
+	logger              Logger
+	access              AccessMode
+	statusMu            sync.Mutex
+	status              ChangeDetectionStatus
 
 	// Local-evaluation lifecycle state.
 	//
@@ -38,13 +46,29 @@ type ServerProvider struct {
 	// epoch is bumped on every Init and Shutdown so in-flight refreshes from a
 	// previous session cannot apply their result after close or re-init. A
 	// boolean "closed" flag is not enough (see overview §7).
-	snapshot atomic.Pointer[definitionsSnapshot]
-	etag     atomic.Value // string
-	epoch    atomic.Uint64
+	//
+	// lifecycleMu guards every change to this state. Applying a response checks
+	// the epoch and stores the result, with its events, under one lock, so
+	// Shutdown or a new Init cannot fall between the check and the store. It is
+	// never held during a request.
+	lifecycleMu sync.Mutex
+	snapshot    atomic.Pointer[definitionsSnapshot]
+	epoch       atomic.Uint64
+	// responseETag is the HTTP ETag of the snapshot, sent as If-None-Match.
+	responseETag string
+	// appliedConfigurationVersion identifies the configuration in use: the
+	// metadata.version of the last applied response, or in HTTP mode its ETag
+	// when the server sends no version.
+	appliedConfigurationVersion string
 
-	refreshMu     sync.Mutex
 	refreshCancel context.CancelFunc
 	refreshWG     sync.WaitGroup
+	events        chan openfeature.Event
+	stale         atomic.Bool
+	// hintPending is set while a change event still needs a refetch.
+	hintPending atomic.Bool
+	// refreshMu serializes definitions refreshes, requests included.
+	refreshMu sync.Mutex
 }
 
 const (
@@ -83,6 +107,29 @@ func NewProvider(options Options) (*ServerProvider, error) {
 	if err != nil {
 		return nil, err
 	}
+	logger := resolveLogger(options.Logger)
+	configurationEvents := options.ConfigurationEvents
+	if client.access == AccessPublic {
+		// The context arrives with each evaluation, so there is nothing to poll:
+		// every evaluation calls the public single-flag endpoint and is current.
+		logger.InfoContext(context.Background(), "Flagship: No credentials configured: evaluating public flags only. Pass AuthToken to evaluate every flag.")
+		if localEvaluation {
+			// Flag definitions are never public, so there is nothing to evaluate
+			// locally. Rejecting the options would make the access mode a
+			// configuration error, so evaluate public flags over HTTP instead.
+			logger.WarnContext(context.Background(), "Flagship: LocalEvaluation needs credentials to download flag definitions. Without them, each evaluation calls the public endpoint instead.")
+			localEvaluation = false
+		}
+		if configurationEvents {
+			logger.WarnContext(context.Background(), "Flagship: ConfigurationEvents needs credentials, because event streams are not public. It is ignored.")
+			configurationEvents = false
+		}
+	}
+	if configurationEvents && !localEvaluation {
+		if _, err := client.bulkEndpoint(); err != nil {
+			return nil, err
+		}
+	}
 
 	var cache *responseCache
 	if options.CacheTTL > 0 {
@@ -90,16 +137,19 @@ func NewProvider(options Options) (*ServerProvider, error) {
 	}
 
 	provider := &ServerProvider{
-		client:          client,
-		hooks:           append([]openfeature.Hook(nil), options.Hooks...),
-		cache:           cache,
-		accountID:       options.AccountID,
-		localEvaluation: localEvaluation,
-		refreshInterval: refreshInterval,
-		logging:         options.Logging,
-		logger:          resolveLogger(options.Logger),
+		client:              client,
+		hooks:               append([]openfeature.Hook(nil), options.Hooks...),
+		cache:               cache,
+		accountID:           options.AccountID,
+		localEvaluation:     localEvaluation,
+		configurationEvents: configurationEvents,
+		refreshInterval:     refreshInterval,
+		logging:             options.Logging,
+		logger:              logger,
+		access:              client.access,
+		events:              make(chan openfeature.Event, 16),
 	}
-	provider.etag.Store("")
+	provider.setStreamStatus(false)
 	return provider, nil
 }
 
@@ -118,6 +168,48 @@ func (p *ServerProvider) Hooks() []openfeature.Hook {
 	return append([]openfeature.Hook(nil), p.hooks...)
 }
 
+func (p *ServerProvider) EventChannel() <-chan openfeature.Event {
+	return p.events
+}
+
+// ChangeDetection reports the access mode and how the provider currently sees
+// changes. HTTP evaluation asks the server on every evaluation, so its mode is
+// "none" unless ConfigurationEvents holds a stream open. Local evaluation polls
+// definitions every RefreshInterval, with or without a stream; while a
+// requested stream is down, that polling is reported as the fallback. Without
+// credentials every evaluation calls the public endpoint and no change
+// detection applies.
+func (p *ServerProvider) ChangeDetection() ChangeDetectionStatus {
+	p.statusMu.Lock()
+	defer p.statusMu.Unlock()
+	return p.status
+}
+
+// setStreamStatus records whether the configuration stream is connected.
+func (p *ServerProvider) setStreamStatus(connected bool) {
+	status := ChangeDetectionStatus{Access: p.access, Mode: ChangeDetectionModeNone}
+	switch {
+	case p.access == AccessPublic:
+		status.Reason = reasonNoCredentials
+	case p.configurationEvents && connected:
+		status.Mode = ChangeDetectionModeStream
+	case p.localEvaluation:
+		status.Mode = ChangeDetectionModePolling
+		if p.configurationEvents {
+			status.Fallback, status.Reason = true, reasonStreamDown
+		}
+	case p.configurationEvents:
+		status.Reason = reasonStreamDown
+	}
+	p.statusMu.Lock()
+	defer p.statusMu.Unlock()
+	if !p.status.Since.IsZero() && p.status.Mode == status.Mode && p.status.Fallback == status.Fallback && p.status.Reason == status.Reason {
+		return
+	}
+	status.Since = time.Now()
+	p.status = status
+}
+
 // Init initializes the provider without a cancellation-aware context.
 func (p *ServerProvider) Init(openfeature.EvaluationContext) error {
 	return p.InitWithContext(context.Background(), openfeature.NewTargetlessEvaluationContext(nil))
@@ -130,37 +222,44 @@ func (p *ServerProvider) Init(openfeature.EvaluationContext) error {
 // OpenFeature provider in ERROR. In HTTP mode this is a no-op: connectivity
 // and authentication errors are reported by individual flag evaluations.
 func (p *ServerProvider) InitWithContext(ctx context.Context, _ openfeature.EvaluationContext) error {
-	if !p.localEvaluation {
+	if !p.localEvaluation && !p.configurationEvents {
 		return nil
 	}
 
 	// Stop any prior refresh session before starting a new one. Wait for the
-	// previous loop to exit so WaitGroup accounting stays balanced, then bump
-	// the epoch so in-flight fetches from the previous session cannot apply.
-	p.stopRefreshLocked()
+	// previous loop to exit so WaitGroup accounting stays balanced.
+	epoch := p.supersede()
 	p.refreshWG.Wait()
 
-	epoch := p.epoch.Add(1)
-	p.snapshot.Store(nil)
-	p.etag.Store("")
-
-	if err := p.fetchAndApplySnapshot(ctx, true, epoch); err != nil {
-		return err
+	if p.localEvaluation {
+		if err := p.fetchAndApplySnapshot(ctx, true, epoch); err != nil {
+			return err
+		}
 	}
 
 	// Only start the refresh loop if this initialize was not superseded by
 	// Shutdown/re-Init while the blocking fetch ran.
+	p.lifecycleMu.Lock()
 	if p.epoch.Load() != epoch {
+		p.lifecycleMu.Unlock()
 		return nil
 	}
-
 	refreshCtx, cancel := context.WithCancel(context.Background())
-	p.refreshMu.Lock()
 	p.refreshCancel = cancel
-	p.refreshWG.Add(1)
-	p.refreshMu.Unlock()
+	if p.localEvaluation {
+		p.refreshWG.Add(1)
+	}
+	if p.configurationEvents {
+		p.refreshWG.Add(1)
+	}
+	p.lifecycleMu.Unlock()
 
-	go p.refreshLoop(refreshCtx, epoch)
+	if p.localEvaluation {
+		go p.refreshLoop(refreshCtx, epoch)
+	}
+	if p.configurationEvents {
+		go p.configurationEventsLoop(refreshCtx, epoch)
+	}
 	return nil
 }
 
@@ -172,13 +271,8 @@ func (p *ServerProvider) Shutdown() {
 // ShutdownWithContext releases provider resources, cancelling the local
 // evaluation refresh goroutine and waiting for it to exit (respecting ctx).
 func (p *ServerProvider) ShutdownWithContext(ctx context.Context) error {
-	if p.localEvaluation {
-		p.stopRefreshLocked()
-		// Bump the epoch so in-flight fetches observe a stale generation and
-		// refuse to write.
-		p.epoch.Add(1)
-		p.snapshot.Store(nil)
-		p.etag.Store("")
+	if p.localEvaluation || p.configurationEvents {
+		p.supersede()
 
 		done := make(chan struct{})
 		go func() {
@@ -198,13 +292,36 @@ func (p *ServerProvider) ShutdownWithContext(ctx context.Context) error {
 	return nil
 }
 
-func (p *ServerProvider) stopRefreshLocked() {
-	p.refreshMu.Lock()
-	cancel := p.refreshCancel
-	p.refreshCancel = nil
-	p.refreshMu.Unlock()
-	if cancel != nil {
-		cancel()
+// supersede ends the current session: it cancels background work, clears the
+// state, and starts a new epoch, so that a request still in flight cannot apply
+// its result.
+func (p *ServerProvider) supersede() (epoch uint64) {
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
+	if p.refreshCancel != nil {
+		p.refreshCancel()
+		p.refreshCancel = nil
+	}
+	p.snapshot.Store(nil)
+	p.responseETag, p.appliedConfigurationVersion = "", ""
+	p.stale.Store(false)
+	p.hintPending.Store(false)
+	return p.epoch.Add(1)
+}
+
+// markStale reports PROVIDER_STALE once, unless the session has ended.
+func (p *ServerProvider) markStale(epoch uint64, message string) {
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
+	if p.epoch.Load() == epoch && p.stale.CompareAndSwap(false, true) {
+		p.emit(openfeature.ProviderStale, openfeature.ProviderEventDetails{Message: message})
+	}
+}
+
+// markReadyLocked reports PROVIDER_READY if the provider was stale.
+func (p *ServerProvider) markReadyLocked() {
+	if p.stale.CompareAndSwap(true, false) {
+		p.emit(openfeature.ProviderReady, openfeature.ProviderEventDetails{})
 	}
 }
 
@@ -229,43 +346,123 @@ func (p *ServerProvider) refreshLoop(ctx context.Context, epoch uint64) {
 }
 
 func (p *ServerProvider) fetchAndApplySnapshot(ctx context.Context, initial bool, epoch uint64) error {
-	currentETag, _ := p.etag.Load().(string)
-	result, err := p.client.fetchDefinitions(ctx, currentETag)
-	// Stale session (closed or superseded by a newer initialize).
-	if p.epoch.Load() != epoch {
-		return nil
+	return p.refreshSnapshot(ctx, initial, epoch, pendingChange{}, false, false)
+}
+
+// refreshSnapshot downloads the definitions and applies them. pending is the
+// change event the refresh is for, if any.
+func (p *ServerProvider) refreshSnapshot(ctx context.Context, initial bool, epoch uint64, pending pendingChange, unconditional, notification bool) error {
+	p.refreshMu.Lock()
+	defer p.refreshMu.Unlock()
+	requestETag := ""
+	if !unconditional {
+		p.lifecycleMu.Lock()
+		requestETag = p.responseETag
+		p.lifecycleMu.Unlock()
+	}
+	result, err := p.client.fetchDefinitionsHint(ctx, requestETag, pending.pendingConfigurationVersion(), false)
+	if err == nil && pending.pendingConfigurationVersion() != "" &&
+		(result.NotModified || !pending.settledBy(result.ConfigurationVersion, result.ResponseETag)) {
+		// The response is the configuration from before the event, so there is
+		// nothing to apply and the event stays pending.
+		err = errVersionNotPropagated
 	}
 	if err != nil {
+		if p.epoch.Load() != epoch {
+			return nil
+		}
 		if initial {
 			return err
 		}
+		// Every failure keeps the last good snapshot. A 401, 403, or 404 is
+		// often passing, such as a token rotation, and dropping the definitions
+		// would revert every flag to its default.
+		p.markStale(epoch, err.Error())
 		if p.logging {
 			p.logger.WarnContext(ctx, "Flagship definitions refresh failed; keeping last good snapshot", "error", err)
 		}
-		return nil
-	}
-	if result.NotModified {
-		if p.logging {
-			p.logger.DebugContext(ctx, "Flagship definitions not modified (304)")
-		}
-		return nil
+		return err
 	}
 
 	// Only validate top-level shape at parse time; individual malformed flags
 	// are left in the snapshot and surface PARSE_ERROR at evaluation time.
-	snap := newDefinitionsSnapshot(result.ETag, result.Flags)
-	if p.epoch.Load() != epoch {
+	var snap *definitionsSnapshot
+	if !result.NotModified {
+		snap = newDefinitionsSnapshot(result.ResponseETag, result.Flags)
+	}
+	if !p.applyDefinitions(epoch, snap, result, initial, unconditional, notification) {
+		// Stale session (closed or superseded by a newer initialize).
 		return nil
 	}
-	p.snapshot.Store(snap)
-	p.etag.Store(result.ETag)
-	if result.ETag == "" && p.logging {
-		p.logger.DebugContext(ctx, "Flagship definitions response had no ETag; conditional refresh (304) is unavailable")
-	}
 	if p.logging {
-		p.logger.DebugContext(ctx, "Flagship definitions snapshot updated", "flags", len(result.Flags))
+		if result.NotModified {
+			p.logger.DebugContext(ctx, "Flagship definitions not modified (304)")
+		} else {
+			if result.ResponseETag == "" {
+				p.logger.DebugContext(ctx, "Flagship definitions response had no ETag; conditional refresh (304) is unavailable")
+			}
+			p.logger.DebugContext(ctx, "Flagship definitions snapshot updated", "flags", len(result.Flags))
+		}
 	}
 	return nil
+}
+
+// applyDefinitions stores a snapshot, or nil for a 304, and emits its events.
+// It reports false, changing nothing, if the session has ended.
+func (p *ServerProvider) applyDefinitions(epoch uint64, snap *definitionsSnapshot, result definitionsFetchResult, initial, unconditional, notification bool) bool {
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
+	if p.epoch.Load() != epoch {
+		return false
+	}
+	// A timer refresh can still see the version from before a pending change
+	// event, so only the refetch for that event ends the stale state.
+	canRecover := unconditional || !p.hintPending.Load()
+	if snap == nil {
+		if canRecover {
+			p.markReadyLocked()
+		}
+		return true
+	}
+	previous, previousETag, previousVersion := p.snapshot.Load(), p.responseETag, p.appliedConfigurationVersion
+	p.snapshot.Store(snap)
+	p.responseETag, p.appliedConfigurationVersion = result.ResponseETag, result.ConfigurationVersion
+	if canRecover {
+		p.markReadyLocked()
+	}
+	if !initial && (result.ResponseETag != previousETag || (notification && result.ConfigurationVersion != previousVersion)) {
+		p.emit(openfeature.ProviderConfigChange, openfeature.ProviderEventDetails{FlagChanges: changedDefinitionKeys(previous, snap)})
+	}
+	return true
+}
+
+func (p *ServerProvider) emit(eventType openfeature.EventType, details openfeature.ProviderEventDetails) {
+	event := openfeature.Event{ProviderName: p.Metadata().Name, EventType: eventType, ProviderEventDetails: details}
+	select {
+	case p.events <- event:
+	default:
+	}
+}
+
+func changedDefinitionKeys(previous, next *definitionsSnapshot) []string {
+	if previous == nil {
+		return nil
+	}
+	keys := make(map[string]struct{}, len(previous.flags)+len(next.flags))
+	for key := range previous.flags {
+		keys[key] = struct{}{}
+	}
+	for key := range next.flags {
+		keys[key] = struct{}{}
+	}
+	changed := make([]string, 0, len(keys))
+	for key := range keys {
+		if !bytes.Equal(previous.flags[key], next.flags[key]) {
+			changed = append(changed, key)
+		}
+	}
+	sort.Strings(changed)
+	return changed
 }
 
 // BooleanEvaluation evaluates a boolean flag.
@@ -312,7 +509,9 @@ func resolveTyped[T any](
 	}
 
 	var cacheKey string
+	var cacheGeneration uint64
 	if p.cache != nil {
+		cacheGeneration = p.cache.currentGeneration()
 		key, err := buildCacheKey(flag, expectedType, flatCtx)
 		if err == nil {
 			if cached, ok := p.cache.get(key); ok {
@@ -340,9 +539,21 @@ func resolveTyped[T any](
 		if p.logging {
 			p.logger.ErrorContext(ctx, "Flagship flag evaluation failed", "flag", flag, "error", err)
 		}
+		resolution := resolutionError(err)
+		if p.access == AccessPublic {
+			// The public endpoint gives the same answer for a flag that is
+			// private, a flag that does not exist, and an app with no public
+			// flags, so one message covers all three.
+			if flagshipErr, ok := asFlagshipError(err); ok {
+				switch flagshipErr.StatusCode {
+				case http.StatusNotFound, http.StatusUnauthorized, http.StatusForbidden:
+					resolution = openfeature.NewFlagNotFoundResolutionError(publicFlagNotFoundMessage)
+				}
+			}
+		}
 		return defaultValue, openfeature.ProviderResolutionDetail{
 			Reason:          openfeature.ErrorReason,
-			ResolutionError: resolutionError(err),
+			ResolutionError: resolution,
 			FlagMetadata:    openfeature.FlagMetadata{},
 		}
 	}
@@ -370,7 +581,7 @@ func resolveTyped[T any](
 		p.logger.DebugContext(ctx, "Flagship flag resolved", "flag", flag, "value", value, "reason", result.Reason, "variant", result.Variant)
 	}
 	if p.cache != nil && cacheKey != "" {
-		p.cache.set(cacheKey, result)
+		p.cache.set(cacheKey, result, cacheGeneration)
 	}
 
 	return value, openfeature.ProviderResolutionDetail{

@@ -154,7 +154,7 @@ func TestFetchDefinitions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if result.ETag != `"abc"` || result.Flags["f1"] == nil {
+		if result.ResponseETag != `"abc"` || result.Flags["f1"] == nil {
 			t.Fatalf("result = %#v", result)
 		}
 		if !strings.HasSuffix(gotPath, "/definitions") {
@@ -461,6 +461,20 @@ func TestLocalProviderRefresh(t *testing.T) {
 		d := provider.BooleanEvaluation(context.Background(), "bool_flag", false, openfeature.FlattenedContext{"plan": "pro"})
 		if d.Value != false || d.Reason != openfeature.DefaultReason {
 			t.Fatalf("detail = %#v", d)
+		}
+		select {
+		case event := <-provider.EventChannel():
+			found := false
+			for _, key := range event.FlagChanges {
+				if key == "bool_flag" {
+					found = true
+				}
+			}
+			if event.EventType != openfeature.ProviderConfigChange || !found {
+				t.Fatalf("event = %#v", event)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("configuration change event was not emitted")
 		}
 	})
 

@@ -11,9 +11,10 @@ import math
 import random
 import re
 from datetime import datetime, timezone
-from typing import Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
-from .context import JsonValue
+if TYPE_CHECKING:
+    from .context import JsonValue
 
 __all__ = ["FlagConfigError", "EvaluationResult", "evaluate_flag", "js_number", "js_str", "murmurhash3"]
 

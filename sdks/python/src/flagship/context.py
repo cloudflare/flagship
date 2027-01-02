@@ -7,6 +7,8 @@ from typing import Any, TypeAlias
 from openfeature.evaluation_context import EvaluationContext
 from openfeature.exception import InvalidContextError
 
+from ._evaluate import js_str
+
 __all__ = ["NormalizedContext", "context_to_query_params", "normalize_context"]
 
 JsonValue: TypeAlias = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
@@ -42,13 +44,8 @@ def context_to_query_params(context: EvaluationContext | None) -> dict[str, str]
     if normalized.requires_post:
         raise InvalidContextError("Structured evaluation context requires a JSON request body")
 
-    params: dict[str, str] = {}
-    for key, value in normalized.values.items():
-        if isinstance(value, bool):
-            params[key] = "true" if value else "false"
-        else:
-            params[key] = str(value)
-    return params
+    # The server only reads a query value as a number if it uses JavaScript formatting.
+    return {key: js_str(value) for key, value in normalized.values.items()}
 
 
 def _normalize_value(value: Any, path: str, ancestors: set[int]) -> tuple[JsonValue, bool]:
@@ -56,13 +53,14 @@ def _normalize_value(value: Any, path: str, ancestors: set[int]) -> tuple[JsonVa
         return None, True
     if isinstance(value, bool):
         return value, False
+    # Reduce subclasses such as enum members to the plain value that JSON would encode.
     if isinstance(value, str):
-        return value, False
+        return str.__str__(value), False
     if isinstance(value, int):
-        return value, False
+        return int(value), False
     if isinstance(value, float):
         if math.isfinite(value):
-            return value, False
+            return float(value), False
         raise _invalid(path, "numbers must be finite")
     if isinstance(value, datetime):
         return value.isoformat(), False

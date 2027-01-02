@@ -137,8 +137,8 @@ class FlagshipClient:
                 self.endpoint,
                 body={"flagKey": flag_key, "context": normalized.values},
             )
-        params: dict[str, str] = {"flagKey": flag_key}
-        params.update(context_to_query_params(context))
+        # The requested flag key wins over a context attribute with the same name.
+        params = {**context_to_query_params(context), "flagKey": flag_key}
         return _HttpRequest("GET", self.endpoint, params=params)
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str] | None:

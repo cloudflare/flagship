@@ -164,6 +164,11 @@ function toSearchParams(context: EvaluationContext, droppedKeys?: Array<string>,
 			continue;
 		}
 
+		// The requested flag key wins over a context attribute with the same name.
+		if (flagKey !== undefined && key === 'flagKey') {
+			continue;
+		}
+
 		if (value instanceof Date) {
 			params.set(key, value.toISOString());
 			continue;

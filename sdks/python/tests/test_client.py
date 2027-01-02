@@ -88,6 +88,14 @@ def test_evaluate_serialises_context_into_query() -> None:
 
 
 @respx.mock
+def test_evaluate_keeps_requested_flag_when_context_has_flag_key_attribute() -> None:
+    route = respx.get(url__regex=ENDPOINT_REGEX).mock(return_value=_ok())
+    _client().evaluate("dark-mode", EvaluationContext(attributes={"flagKey": "other-flag", "plan": "premium"}))
+    q = parse_qs(urlsplit(str(route.calls[0].request.url)).query)
+    assert q == {"flagKey": ["dark-mode"], "plan": ["premium"]}
+
+
+@respx.mock
 def test_evaluate_returns_response_dataclass() -> None:
     respx.get(url__regex=ENDPOINT_REGEX).mock(return_value=_ok(True))
     result = _client().evaluate("k")

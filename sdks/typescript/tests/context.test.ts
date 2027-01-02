@@ -172,6 +172,18 @@ describe('ContextTransformer', () => {
 			expect(result).toBe('https://api.example.com/evaluate?source=context&flagKey=my-flag#result');
 		});
 
+		it('keeps the requested flag when context has a flagKey attribute', () => {
+			const context = { flagKey: 'other-flag', plan: 'pro' };
+
+			expect(ContextTransformer.buildUrl('https://api.example.com/evaluate', 'my-flag', context)).toBe(
+				'https://api.example.com/evaluate?flagKey=my-flag&plan=pro',
+			);
+			expect(ContextTransformer.buildUrl('https://api.example.com/evaluate?source=sdk', 'my-flag', context)).toBe(
+				'https://api.example.com/evaluate?source=sdk&flagKey=my-flag&plan=pro',
+			);
+			expect(ContextTransformer.toQueryParams(context)).toEqual(context);
+		});
+
 		it('should handle special characters in values', () => {
 			const baseUrl = 'https://api.example.com/evaluate';
 			const flagKey = 'my-flag';

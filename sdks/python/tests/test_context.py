@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from enum import Enum, IntEnum
 
 import pytest
 from openfeature.evaluation_context import EvaluationContext
@@ -27,6 +28,52 @@ def test_primitives_are_serialised() -> None:
         "premium": "true",
         "trial": "false",
     }
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (10.0, "10"),
+        (-3.0, "-3"),
+        (-0.0, "0"),
+        (1.5, "1.5"),
+        (1e16, "10000000000000000"),
+        (1e21, "1e+21"),
+        (1e-5, "0.00001"),
+        (1e-7, "1e-7"),
+    ],
+)
+def test_floats_use_javascript_formatting_in_queries(value: float, expected: str) -> None:
+    ctx = EvaluationContext(attributes={"score": value})
+    assert context_to_query_params(ctx) == {"score": expected}
+
+
+class _Plan(str, Enum):
+    PRO = "pro"
+
+
+class _Level(IntEnum):
+    GOLD = 3
+
+
+class _Tier(int, Enum):
+    TOP = 1
+
+
+class _Score(float):
+    def __repr__(self) -> str:
+        return f"Score({float(self)})"
+
+
+def test_scalar_subclasses_are_sent_as_their_underlying_value() -> None:
+    ctx = EvaluationContext(
+        attributes={"plan": _Plan.PRO, "level": _Level.GOLD, "tier": _Tier.TOP, "score": _Score(10.0)}
+    )
+    assert context_to_query_params(ctx) == {"plan": "pro", "level": "3", "tier": "1", "score": "10"}
+
+    values = normalize_context(ctx).values
+    assert values == {"plan": "pro", "level": 3, "tier": 1, "score": 10.0}
+    assert [type(value) for value in values.values()] == [str, int, int, float]
 
 
 def test_none_values_require_post_and_are_preserved() -> None:
